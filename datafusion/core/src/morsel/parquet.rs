@@ -549,6 +549,12 @@ impl ParquetScan {
             .map_or(&self.schema, |c| c.file_schema())
     }
 
+    pub(super) fn known_num_rows(&self) -> Option<usize> {
+        self.config
+            .as_ref()
+            .and_then(|c| c.statistics().num_rows.get_value().copied())
+    }
+
     /// Estimate selectivity of interval-analyzable conjuncts over this scan's
     /// Parquet footer column statistics (`min`/`max`), returning
     /// `(interval_selectivity, remaining_non_interval_conjuncts)`.
@@ -557,12 +563,6 @@ impl ParquetScan {
     /// supported by interval analysis (e.g. `Utf8` equality, `LIKE`, `IN`) are
     /// returned in `remaining_non_interval_conjuncts` so heuristic selectivity
     /// (`pipeline_filter_shift`) still accounts for them.
-    pub(super) fn known_num_rows(&self) -> Option<usize> {
-        self.config
-            .as_ref()
-            .and_then(|c| c.statistics().num_rows.get_value().copied())
-    }
-
     pub(super) fn analyze_interval_selectivity(
         &self,
         extra_predicates: &[Arc<dyn PhysicalExpr>],

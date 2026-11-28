@@ -1284,13 +1284,23 @@ impl<'plan> RoundCounter<'plan> {
                 );
             }
             LogicalPlan::Aggregate(agg) => {
-                self.walk(&agg.input, analyzer, already_selected, false, false);
+                // #206 pushes dynamic join filters through grouped aggregates;
+                // only ungrouped scalar aggregates block outer filter pushdown.
+                let propagate = !agg.group_expr.is_empty() && under_filtered_outer_join;
+                self.walk(&agg.input, analyzer, already_selected, propagate, false);
             }
             LogicalPlan::Distinct(Distinct::All(input)) => {
-                self.walk(input, analyzer, already_selected, false, false);
+                self.walk(
+                    input,
+                    analyzer,
+                    already_selected,
+                    under_filtered_outer_join,
+                    false,
+                );
             }
             LogicalPlan::Sort(sort) => {
-                self.walk(&sort.input, analyzer, already_selected, false, false);
+                let propagate = sort.fetch.is_none() && under_filtered_outer_join;
+                self.walk(&sort.input, analyzer, already_selected, propagate, false);
             }
             LogicalPlan::Limit(limit) => {
                 self.walk(&limit.input, analyzer, already_selected, false, false);
@@ -1424,9 +1434,17 @@ impl<'plan> MaximalCollector<'_, 'plan> {
                     false,
                 );
             }
-            LogicalPlan::Aggregate(agg) => self.walk(&agg.input, false, false),
-            LogicalPlan::Distinct(Distinct::All(input)) => self.walk(input, false, false),
-            LogicalPlan::Sort(sort) => self.walk(&sort.input, false, false),
+            LogicalPlan::Aggregate(agg) => {
+                let propagate = !agg.group_expr.is_empty() && under_filtered_outer_join;
+                self.walk(&agg.input, propagate, false);
+            }
+            LogicalPlan::Distinct(Distinct::All(input)) => {
+                self.walk(input, under_filtered_outer_join, false);
+            }
+            LogicalPlan::Sort(sort) => {
+                let propagate = sort.fetch.is_none() && under_filtered_outer_join;
+                self.walk(&sort.input, propagate, false);
+            }
             LogicalPlan::Limit(limit) => self.walk(&limit.input, false, false),
             LogicalPlan::Projection(proj) => self.walk(
                 &proj.input,

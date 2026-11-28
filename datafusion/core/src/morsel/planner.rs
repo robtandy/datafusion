@@ -18,6 +18,7 @@ use datafusion_common::{
     DFSchema, JoinType, NullEquality, Result, ScalarValue, internal_err, plan_err,
     project_schema,
 };
+use datafusion_execution::memory_pool::MemoryLimit;
 use datafusion_expr::expr::physical_name;
 use datafusion_expr::logical_plan::{
     Aggregate, Distinct, EmptyRelation, Join, Limit, MaterializedCteId,
@@ -284,6 +285,11 @@ const CSE_TINY_BLOCKING_BYTES: u64 = 64 * 1024;
 /// at 128 MiB) for CSE candidates under filtered outer joins.
 const CSE_PER_SAVED_CONSUMER_BYTES: u64 = 16 * 1024 * 1024;
 const CSE_MAX_UNDER_FILTERED_JOIN_BYTES: u64 = 128 * 1024 * 1024;
+/// Maximum materialized output budget (64 MiB) for non-blocking `Open` join CSE
+/// candidates even when no consumer sits under a filtered outer join (covers
+/// TPC-H Q11's ~11–18 MiB SF5 stage while preventing unbounded non-spillable
+/// `MorselStageOutput` materialization).
+const CSE_MAX_OPEN_NO_OUTER_FILTER_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum internal selectivity (<= 30%) required to materialize a CSE
 /// candidate when consumers sit under filtered outer joins.
 const CSE_MAX_SELECTIVITY_UNDER_FILTERED_JOIN: f64 = 0.30;
@@ -521,36 +527,58 @@ impl DagBuilder<'_, '_> {
     }
 
     fn should_share_cse_node(&self, node: &LoweredNode, occ: &CseOccurrence<'_>) -> bool {
-        if !occ.any_under_filtered_outer_join {
-            return true;
-        }
-        // When at least one consumer of a blocking stage is unfiltered (e.g.
-        // TPC-DS Q1/Q30/Q81 `AVG` subquery), that consumer already scans and
-        // materializes 100% of the blocking result, so sharing never increases
-        // bytes scanned or peak memory.
-        if !occ.all_under_filtered_outer_join && matches!(node, LoweredNode::Blocking(_))
+        let finite_pool_cap = match self.session.runtime_env().memory_pool.memory_limit()
         {
-            return true;
-        }
-        let Some((est_bytes, sel)) = self.estimate_cse_materialization(node) else {
-            return false;
+            MemoryLimit::Finite(limit) => Some((limit as u64) / 4),
+            MemoryLimit::Infinite | MemoryLimit::Unknown => None,
         };
-        if matches!(node, LoweredNode::Blocking(_))
-            && est_bytes <= CSE_TINY_BLOCKING_BYTES
-        {
-            return true;
-        }
-        if sel > CSE_MAX_SELECTIVITY_UNDER_FILTERED_JOIN {
-            return false;
-        }
+
         match node {
-            LoweredNode::Blocking(_) => est_bytes <= CSE_PER_SAVED_CONSUMER_BYTES,
             LoweredNode::Open(_) => {
+                // Non-blocking joins materialize into non-spillable
+                // `MorselStageOutput`; always require a known bounded output
+                // size and respect finite pool limits even without outer filters.
+                let Some((est_bytes, sel)) = self.estimate_cse_materialization(node)
+                else {
+                    return false;
+                };
+                if let Some(pool_cap) = finite_pool_cap
+                    && est_bytes > pool_cap
+                {
+                    return false;
+                }
+                if !occ.any_under_filtered_outer_join {
+                    return est_bytes <= CSE_MAX_OPEN_NO_OUTER_FILTER_BYTES;
+                }
+                if sel > CSE_MAX_SELECTIVITY_UNDER_FILTERED_JOIN {
+                    return false;
+                }
                 let saved = occ.consumer_count.saturating_sub(1).max(1) as u64;
                 let max_bytes = CSE_PER_SAVED_CONSUMER_BYTES
                     .saturating_mul(saved)
                     .min(CSE_MAX_UNDER_FILTERED_JOIN_BYTES);
                 est_bytes <= max_bytes
+            }
+            LoweredNode::Blocking(_) => {
+                if !occ.any_under_filtered_outer_join {
+                    return true;
+                }
+                // When at least one consumer of a blocking stage is unfiltered
+                // (e.g. TPC-DS Q1/Q30/Q81 `AVG` subquery), that consumer already
+                // scans and materializes 100% of the blocking result, so sharing
+                // never increases bytes scanned or peak memory.
+                if !occ.all_under_filtered_outer_join {
+                    return true;
+                }
+                let Some((est_bytes, sel)) = self.estimate_cse_materialization(node)
+                else {
+                    return false;
+                };
+                if est_bytes <= CSE_TINY_BLOCKING_BYTES {
+                    return true;
+                }
+                sel <= CSE_MAX_SELECTIVITY_UNDER_FILTERED_JOIN
+                    && est_bytes <= CSE_PER_SAVED_CONSUMER_BYTES
             }
         }
     }
@@ -640,19 +668,10 @@ impl DagBuilder<'_, '_> {
                     {
                         existing
                     } else {
-                        let is_rep = std::ptr::eq(node, occ.representative);
                         let stages_before = self.stages.len();
                         let sq_before = self.scalar_subquery_specs.len();
-                        let target_to_lower =
-                            if is_rep || !occ.any_under_filtered_outer_join {
-                                occ.representative
-                            } else {
-                                node
-                            };
-                        let prev_bypass = self
-                            .bypass_cse_ptr
-                            .replace(std::ptr::from_ref(target_to_lower).addr());
-                        let lowered_res = self.lower_node(target_to_lower, false).await?;
+                        let prev_bypass = self.bypass_cse_ptr.replace(node_ptr);
+                        let lowered_res = self.lower_node(node, false).await?;
                         self.bypass_cse_ptr = prev_bypass;
                         let lowered_node = match lowered_res {
                             Ok(n) => n,
@@ -664,28 +683,32 @@ impl DagBuilder<'_, '_> {
                             return self.apply_post_nodes(lowered_node, post_nodes).await;
                         }
 
-                        let rep_node =
-                            if std::ptr::eq(target_to_lower, occ.representative) {
-                                lowered_node
-                            } else if self.stages.len() == stages_before
-                                && self.scalar_subquery_specs.len() == sq_before
-                            {
-                                let prev_bypass = self.bypass_cse_ptr.replace(
-                                    std::ptr::from_ref(occ.representative).addr(),
-                                );
-                                let rep_res =
-                                    self.lower_node(occ.representative, false).await?;
-                                self.bypass_cse_ptr = prev_bypass;
-                                match rep_res {
-                                    Ok(n) => n,
-                                    Err(reason) => return Ok(Err(reason)),
-                                }
-                            } else {
+                        let rep_node = if std::ptr::eq(node, occ.representative) {
+                            lowered_node
+                        } else if self.stages.len() == stages_before
+                            && self.scalar_subquery_specs.len() == sq_before
+                        {
+                            let prev_bypass = self
+                                .bypass_cse_ptr
+                                .replace(std::ptr::from_ref(occ.representative).addr());
+                            let rep_res =
+                                self.lower_node(occ.representative, false).await?;
+                            self.bypass_cse_ptr = prev_bypass;
+                            let candidate = match rep_res {
+                                Ok(n) => n,
+                                Err(reason) => return Ok(Err(reason)),
+                            };
+                            if !self.should_share_cse_node(&candidate, &occ) {
                                 self.rejected_cse_groups.insert(occ.group_id);
                                 return self
                                     .apply_post_nodes(lowered_node, post_nodes)
                                     .await;
-                            };
+                            }
+                            candidate
+                        } else {
+                            self.rejected_cse_groups.insert(occ.group_id);
+                            return self.apply_post_nodes(lowered_node, post_nodes).await;
+                        };
                         let sealed = self.seal_into_stage(
                             rep_node,
                             Some(format!("cse_{}", occ.group_id)),

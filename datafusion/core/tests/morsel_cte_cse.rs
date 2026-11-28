@@ -1691,3 +1691,165 @@ async fn blocking_aggregate_under_selective_outer_joins_preserves_cross_aggregat
     wait_for_zero_reserved(&pool).await;
     Ok(())
 }
+
+#[tokio::test]
+async fn shared_join_beneath_distinct_grouped_aggregates_under_selective_dim_skips_cse()
+-> Result<()> {
+    // Regression test: `under_filtered_outer_join` must propagate through grouped
+    // `Aggregate` (which #206 pushes dynamic filters across). Otherwise a shared
+    // `customer ⋈ store_sales` join beneath two different grouped aggregates
+    // (`SUM` vs `AVG`), each joined to a different selective `date_dim` year,
+    // materializes the full join, loses #206 pruning, and OOMs a bounded pool.
+    let (_dir, cust_path, date_path, ss_path) =
+        build_selective_year_sales_fixture(20_000)?;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
+    let metrics = Arc::new(MorselMetrics::default());
+    let stock = stock_context(4, 2048);
+    let native = morsel_context(
+        4,
+        2048,
+        true,
+        Some(Arc::clone(&pool)),
+        Some(Arc::clone(&metrics)),
+    );
+    for ctx in [&stock, &native] {
+        ctx.register_parquet("customer", &cust_path, ParquetReadOptions::default())
+            .await?;
+        ctx.register_parquet("date_dim", &date_path, ParquetReadOptions::default())
+            .await?;
+        ctx.register_parquet("store_sales", &ss_path, ParquetReadOptions::default())
+            .await?;
+    }
+
+    let shared_shape_sql = "
+        WITH j AS (
+            SELECT c_customer_id AS cid, ss_sold_date_sk, ss_amt
+            FROM customer, store_sales
+            WHERE c_customer_sk = ss_customer_sk
+        )
+        SELECT a.total_sum, b.avg_amt
+        FROM (
+            SELECT SUM(s) AS total_sum
+            FROM (
+                SELECT ss_sold_date_sk, SUM(ss_amt) AS s
+                FROM j
+                GROUP BY ss_sold_date_sk
+            ) g1
+            JOIN date_dim ON ss_sold_date_sk = d_date_sk
+            WHERE d_year = 2001
+        ) a
+        CROSS JOIN (
+            SELECT AVG(av) AS avg_amt
+            FROM (
+                SELECT ss_sold_date_sk, AVG(ss_amt) AS av
+                FROM j
+                GROUP BY ss_sold_date_sk
+            ) g2
+            JOIN date_dim ON ss_sold_date_sk = d_date_sk
+            WHERE d_year = 2002
+        ) b
+    ";
+
+    let baseline_sql = "
+        SELECT a.total_sum, b.avg_amt
+        FROM (
+            SELECT SUM(s) AS total_sum
+            FROM (
+                SELECT ss_sold_date_sk, SUM(ss_amt) AS s
+                FROM customer, store_sales
+                WHERE c_customer_sk = ss_customer_sk
+                GROUP BY ss_sold_date_sk
+            ) g1
+            JOIN date_dim ON ss_sold_date_sk = d_date_sk
+            WHERE d_year = 2001
+        ) a
+        CROSS JOIN (
+            SELECT AVG(av) AS avg_amt
+            FROM (
+                SELECT ss_sold_date_sk, AVG(ss_amt) AS av
+                FROM customer, store_sales
+                WHERE c_customer_sk = ss_customer_sk
+                  AND ss_amt > -1
+                GROUP BY ss_sold_date_sk
+            ) g2
+            JOIN date_dim ON ss_sold_date_sk = d_date_sk
+            WHERE d_year = 2002
+        ) b
+    ";
+
+    let (plan, _) = assert_parity(&stock, &native, shared_shape_sql, false).await?;
+    let explain = displayable(plan.as_ref()).indent(false).to_string();
+    assert!(
+        !explain.contains("(shared, consumers="),
+        "unfiltered join beneath grouped aggregates under selective date_dim must not share a stage, got:\n{explain}"
+    );
+    let shared_runs = metrics.take_runs();
+    assert_eq!(shared_runs.len(), 1);
+    let shared_claims: usize = shared_runs[0]
+        .sum_by_name("morsels_claimed")
+        .map_or(0, |v| v.as_usize());
+    let shared_bytes = plan
+        .metrics()
+        .and_then(|m| m.sum_by_name("bytes_scanned"))
+        .map_or(0, |v| v.as_usize());
+
+    let (base_plan, _) = assert_parity(&stock, &native, baseline_sql, false).await?;
+    let base_runs = metrics.take_runs();
+    assert_eq!(base_runs.len(), 1);
+    let base_claims: usize = base_runs[0]
+        .sum_by_name("morsels_claimed")
+        .map_or(0, |v| v.as_usize());
+    let base_bytes = base_plan
+        .metrics()
+        .and_then(|m| m.sum_by_name("bytes_scanned"))
+        .map_or(0, |v| v.as_usize());
+
+    assert!(
+        shared_claims <= base_claims,
+        "shared join beneath grouped aggregates claimed more morsels ({shared_claims}) than baseline ({base_claims})"
+    );
+    assert!(
+        shared_bytes <= base_bytes,
+        "shared join beneath grouped aggregates scanned more bytes ({shared_bytes}) than baseline ({base_bytes})"
+    );
+
+    wait_for_zero_reserved(&pool).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn streaming_join_without_outer_filter_skips_cse_under_bounded_pool() -> Result<()>
+{
+    // Regression test: even when there is no filtered outer join, materializing
+    // a large streaming join into non-spillable `MorselStageOutput` must respect
+    // the finite `MemoryPool` cap so bounded-memory queries succeed instead of
+    // hitting `ResourcesExhausted`.
+    // 400,000 rows × 8B ss_amt ≈ 3.2 MB (plus batch overhead > 2 MB pool cap).
+    let (_dir, cust_path, _date_path, ss_path) =
+        build_selective_year_sales_fixture(40_000)?;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(2 * 1024 * 1024));
+    let stock = stock_context(4, 2048);
+    let native = morsel_context(4, 2048, true, Some(Arc::clone(&pool)), None);
+    for ctx in [&stock, &native] {
+        ctx.register_parquet("customer", &cust_path, ParquetReadOptions::default())
+            .await?;
+        ctx.register_parquet("store_sales", &ss_path, ParquetReadOptions::default())
+            .await?;
+    }
+
+    let sql = "
+        SELECT
+            (SELECT SUM(ss_amt) FROM customer, store_sales WHERE c_customer_sk = ss_customer_sk) AS s,
+            (SELECT AVG(ss_amt) FROM customer, store_sales WHERE c_customer_sk = ss_customer_sk) AS a
+    ";
+
+    let (plan, _) = assert_parity(&stock, &native, sql, false).await?;
+    let explain = displayable(plan.as_ref()).indent(false).to_string();
+    assert!(
+        !explain.contains("(shared, consumers="),
+        "large streaming join exceeding finite pool cap must not materialize as a shared stage, got:\n{explain}"
+    );
+
+    wait_for_zero_reserved(&pool).await;
+    Ok(())
+}
