@@ -332,10 +332,32 @@ fn for_each_scalar_subquery<'plan>(
 }
 
 /// Returns true if `plan` contains any non-trivial `Filter`, `TableScan` filter,
-/// or `Join` filter — used to detect selective outer join siblings.
-fn subtree_has_filter(plan: &LogicalPlan) -> bool {
+/// or `Join` filter outside already-selected or currently-eligible CSE subplans
+/// — used to detect genuinely external selective outer join siblings (ignoring
+/// filters that live inside another occurrence of a CSE candidate itself, e.g.
+/// TPC-DS Q65's `sa ⋈ Aggregate(avg, sa)`).
+fn subtree_has_outer_filter(
+    plan: &LogicalPlan,
+    analyzer: &Analyzer<'_>,
+    already_selected: &HashMap<usize, CseOccurrence<'_>>,
+    exact_eligible: &HashSet<ExactId>,
+    join_rel_eligible: &HashSet<JoinRelId>,
+) -> bool {
     let mut found = false;
     let _ = plan.apply(|node| {
+        let ptr = plan_ptr(node);
+        if already_selected.contains_key(&ptr) {
+            return Ok(TreeNodeRecursion::Jump);
+        }
+        if let Some(info) = analyzer.nodes.get(&ptr)
+            && (exact_eligible.contains(&info.exact_id)
+                || info
+                    .join_rel
+                    .as_ref()
+                    .is_some_and(|jr| join_rel_eligible.contains(&jr.rel_id)))
+        {
+            return Ok(TreeNodeRecursion::Jump);
+        }
         match node {
             LogicalPlan::Filter(filter)
                 if !is_trivially_true_filter(&filter.predicate) =>
@@ -1265,23 +1287,8 @@ impl<'plan> RoundCounter<'plan> {
 
         match plan {
             LogicalPlan::Join(join) => {
-                let self_join = is_identical_self_join(join, analyzer);
-                let left_has_filt = !self_join && subtree_has_filter(&join.left);
-                let right_has_filt = !self_join && subtree_has_filter(&join.right);
-                self.walk(
-                    &join.left,
-                    analyzer,
-                    already_selected,
-                    under_filtered_outer_join || right_has_filt,
-                    false,
-                );
-                self.walk(
-                    &join.right,
-                    analyzer,
-                    already_selected,
-                    under_filtered_outer_join || left_has_filt,
-                    false,
-                );
+                self.walk(&join.left, analyzer, already_selected, false, false);
+                self.walk(&join.right, analyzer, already_selected, false, false);
             }
             LogicalPlan::Aggregate(agg) => {
                 // #206 pushes dynamic join filters through grouped aggregates;
@@ -1421,8 +1428,22 @@ impl<'plan> MaximalCollector<'_, 'plan> {
         match plan {
             LogicalPlan::Join(join) => {
                 let self_join = is_identical_self_join(join, self.analyzer);
-                let left_has_filt = !self_join && subtree_has_filter(&join.left);
-                let right_has_filt = !self_join && subtree_has_filter(&join.right);
+                let left_has_filt = !self_join
+                    && subtree_has_outer_filter(
+                        &join.left,
+                        self.analyzer,
+                        self.already_selected,
+                        self.exact_eligible,
+                        self.join_rel_eligible,
+                    );
+                let right_has_filt = !self_join
+                    && subtree_has_outer_filter(
+                        &join.right,
+                        self.analyzer,
+                        self.already_selected,
+                        self.exact_eligible,
+                        self.join_rel_eligible,
+                    );
                 self.walk(
                     &join.left,
                     under_filtered_outer_join || right_has_filt,

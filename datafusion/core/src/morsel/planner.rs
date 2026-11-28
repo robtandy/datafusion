@@ -521,7 +521,7 @@ impl DagBuilder<'_, '_> {
                     blocking.source.schema(),
                     &self.stages,
                 )?;
-                Some((input_bytes.max(blocking.estimate.approx_bytes), sel))
+                Some((input_bytes, sel))
             }
         }
     }
