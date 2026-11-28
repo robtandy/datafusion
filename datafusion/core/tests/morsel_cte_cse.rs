@@ -2067,3 +2067,227 @@ async fn selective_duplicated_sibling_still_guards_fact_aggregate_cross_pushdown
     wait_for_zero_reserved(&pool).await;
     Ok(())
 }
+
+#[tokio::test]
+async fn sparse_key_equijoin_spills_stage_cleanly_under_bounded_pool() -> Result<()> {
+    // Regression test: sparse keys `k = (i % 4) * 1_000_000` over 4,000 rows
+    // produce 4M output rows whose min/max span looks wide, so stage output
+    // must spill cleanly instead of failing with `ResourcesExhausted` under an
+    // 8 MB GreedyMemoryPool.
+    let dir = TempDir::new()?;
+    let n = 4_000i64;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(
+                (0..n).map(|i| (i % 4) * 1_000_000).collect::<Vec<_>>(),
+            )) as ArrayRef,
+            Arc::new(Int64Array::from((0..n).collect::<Vec<_>>())),
+        ],
+    )?;
+    let path = write_parquet_table(&dir, "t", &[batch], 1000)?;
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 * 1024 * 1024));
+    let stock = stock_context(4, 2048);
+    let native = morsel_context(4, 2048, true, Some(Arc::clone(&pool)), None);
+    for ctx in [&stock, &native] {
+        ctx.register_parquet("t", &path, ParquetReadOptions::default())
+            .await?;
+    }
+
+    let sql = "
+        SELECT
+            (SELECT SUM(a.v) FROM t a JOIN t b ON a.k = b.k) AS s,
+            (SELECT AVG(a.v) FROM t a JOIN t b ON a.k = b.k) AS avg_v
+    ";
+
+    let (plan, _) = assert_parity(&stock, &native, sql, false).await?;
+    let spills = plan.metrics().and_then(|m| m.spill_count()).unwrap_or(0);
+    assert!(
+        spills > 0,
+        "expected oversized sparse-key shared stage to spill cleanly under 8 MB pool"
+    );
+    drop(plan);
+    wait_for_zero_reserved(&pool).await;
+    let progress = native.runtime_env().disk_manager.spilling_progress();
+    assert_eq!(
+        (progress.active_files_count, progress.current_bytes),
+        (0, 0),
+        "spilled shared stage leaked temp spill files on disk"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn skewed_key_equijoin_spills_stage_cleanly_under_bounded_pool() -> Result<()> {
+    // Regression test: skewed keys (`k = 0` for 2,000 rows, unique keys
+    // otherwise -> 4M+ output rows) must spill cleanly under an 8 MB pool.
+    let dir = TempDir::new()?;
+    let n = 4_000i64;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(
+                (0..n)
+                    .map(|i| if i < 2_000 { 0 } else { i })
+                    .collect::<Vec<_>>(),
+            )) as ArrayRef,
+            Arc::new(Int64Array::from((0..n).collect::<Vec<_>>())),
+        ],
+    )?;
+    let path = write_parquet_table(&dir, "t", &[batch], 1000)?;
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 * 1024 * 1024));
+    let stock = stock_context(4, 2048);
+    let native = morsel_context(4, 2048, true, Some(Arc::clone(&pool)), None);
+    for ctx in [&stock, &native] {
+        ctx.register_parquet("t", &path, ParquetReadOptions::default())
+            .await?;
+    }
+
+    let sql = "
+        SELECT
+            (SELECT SUM(a.v) FROM t a JOIN t b ON a.k = b.k) AS s,
+            (SELECT AVG(a.v) FROM t a JOIN t b ON a.k = b.k) AS avg_v
+    ";
+
+    let (plan, _) = assert_parity(&stock, &native, sql, false).await?;
+    let spills = plan.metrics().and_then(|m| m.spill_count()).unwrap_or(0);
+    assert!(
+        spills > 0,
+        "expected oversized skewed-key shared stage to spill cleanly under 8 MB pool"
+    );
+    drop(plan);
+    wait_for_zero_reserved(&pool).await;
+    let progress = native.runtime_env().disk_manager.spilling_progress();
+    assert_eq!(
+        (progress.active_files_count, progress.current_bytes),
+        (0, 0),
+        "spilled shared stage leaked temp spill files on disk"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn long_string_fk_join_spills_stage_cleanly_under_bounded_pools() -> Result<()> {
+    // Regression test: 40K rows with 300-char string payloads on a 1:1 FK join
+    // (~12 MB materialized output) must succeed cleanly under 6, 10, and 12 MB
+    // GreedyMemoryPools by spilling `MorselStageOutput` to disk instead of OOMing.
+    let dir = TempDir::new()?;
+    let n = 40_000i64;
+    let t_schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("payload", DataType::Utf8, false),
+    ]));
+    let payloads: Vec<String> =
+        (0..n).map(|i| format!("row_{i:06}_{:a>289}", "")).collect();
+    let t_batch = RecordBatch::try_new(
+        t_schema,
+        vec![
+            Arc::new(Int64Array::from(
+                (0..n).map(|i| i % 100).collect::<Vec<_>>(),
+            )) as ArrayRef,
+            Arc::new(StringArray::from(payloads)),
+        ],
+    )?;
+    let d_schema = Arc::new(Schema::new(vec![Field::new("dk", DataType::Int64, false)]));
+    let d_batch = RecordBatch::try_new(
+        d_schema,
+        vec![Arc::new(Int64Array::from((0..100).collect::<Vec<_>>())) as ArrayRef],
+    )?;
+    let t_path = write_parquet_table(&dir, "t", &[t_batch], 4_000)?;
+    let d_path = write_parquet_table(&dir, "d", &[d_batch], 100)?;
+
+    let stock = stock_context(4, 2048);
+    stock
+        .register_parquet("t", &t_path, ParquetReadOptions::default())
+        .await?;
+    stock
+        .register_parquet("d", &d_path, ParquetReadOptions::default())
+        .await?;
+
+    let sql = "
+        SELECT
+            (SELECT MAX(t.payload) FROM t JOIN d ON t.k = d.dk) AS max_p,
+            (SELECT MIN(t.payload) FROM t JOIN d ON t.k = d.dk) AS min_p
+    ";
+
+    for pool_mb in [6usize, 10, 12] {
+        let pool: Arc<dyn MemoryPool> =
+            Arc::new(GreedyMemoryPool::new(pool_mb * 1024 * 1024));
+        let native = morsel_context(4, 2048, true, Some(Arc::clone(&pool)), None);
+        native
+            .register_parquet("t", &t_path, ParquetReadOptions::default())
+            .await?;
+        native
+            .register_parquet("d", &d_path, ParquetReadOptions::default())
+            .await?;
+
+        let (plan, _) = assert_parity(&stock, &native, sql, false).await?;
+        let spills = plan.metrics().and_then(|m| m.spill_count()).unwrap_or(0);
+        assert!(
+            spills > 0,
+            "expected long-string FK join shared stage to spill cleanly under {pool_mb} MB pool"
+        );
+        drop(plan);
+        wait_for_zero_reserved(&pool).await;
+        let progress = native.runtime_env().disk_manager.spilling_progress();
+        assert_eq!(
+            (progress.active_files_count, progress.current_bytes),
+            (0, 0),
+            "spilled shared stage leaked temp spill files under {pool_mb} MB pool"
+        );
+    }
+
+    // Also verify early drop / cancellation of a spilled shared stage releases
+    // both MemoryPool reservations and temporary spill files on disk.
+    let cancel_pool: Arc<dyn MemoryPool> =
+        Arc::new(GreedyMemoryPool::new(6 * 1024 * 1024));
+    let cancel_ctx = morsel_context(4, 2048, true, Some(Arc::clone(&cancel_pool)), None);
+    cancel_ctx
+        .register_parquet("t", &t_path, ParquetReadOptions::default())
+        .await?;
+    cancel_ctx
+        .register_parquet("d", &d_path, ParquetReadOptions::default())
+        .await?;
+    let cancel_sql = "
+        WITH joined AS (
+            SELECT t.k, t.payload FROM t JOIN d ON t.k = d.dk
+        )
+        SELECT a.k, a.payload
+        FROM joined a
+        WHERE a.payload <= (SELECT MAX(payload) FROM joined)
+    ";
+    let cancel_plan = cancel_ctx
+        .sql(cancel_sql)
+        .await?
+        .create_physical_plan()
+        .await?;
+    {
+        let mut stream = execute_stream(Arc::clone(&cancel_plan), cancel_ctx.task_ctx())?;
+        let _ = stream.next().await;
+    }
+    drop(cancel_plan);
+    wait_for_zero_reserved(&cancel_pool).await;
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let p = cancel_ctx.runtime_env().disk_manager.spilling_progress();
+            if p.active_files_count == 0 && p.current_bytes == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("cancelled spilled shared stage leaked temp spill files");
+
+    Ok(())
+}

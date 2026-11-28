@@ -11,21 +11,28 @@ use std::sync::Arc;
 use arrow::array::{ArrayData, RecordBatch};
 use arrow::datatypes::{DataType, SchemaRef};
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion_common::utils::memory::get_record_batch_memory_size;
 use datafusion_common::{
-    Result, ScalarValue, exec_datafusion_err, exec_err, internal_err,
+    DataFusionError, Result, ScalarValue, exec_datafusion_err, exec_err, internal_err,
 };
 use datafusion_common_runtime::JoinSet;
 use datafusion_execution::TaskContext;
-use datafusion_execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+use datafusion_execution::memory_pool::{
+    MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
+};
+use datafusion_execution::spill_file::SpillFile;
 use datafusion_expr::physical_planning_context::{ScalarSubqueryResults, SubqueryIndex};
 use datafusion_expr::{Expr, LogicalPlan, Subquery};
 use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
+use datafusion_physical_plan::spill::SpillManager;
+use futures::StreamExt;
 use indexmap::IndexSet;
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
 
 use super::join_filter::DynamicJoinFilterData;
 use super::metrics::RunMetrics;
+use super::spill::{SpillContext, SyncSpillWriter};
 use super::{BoxFuture, Operator, Pipeline, SideEstimate, Source, abort_and_drain};
 
 /// Identifier of an upstream materialized stage in a morsel DAG.
@@ -124,7 +131,7 @@ impl ScalarSubqueryState {
             else {
                 return Ok(false);
             };
-            let value = extract_scalar_value(&stage, &spec.data_type)?;
+            let value = extract_scalar_value(&stage, &spec.data_type).await?;
             drop(stage);
             dag.release_consumer(spec.stage_id);
             self.results.set(spec.index, value)?;
@@ -147,19 +154,32 @@ impl Drop for ScalarSubqueryRunGuard {
     }
 }
 
-fn extract_scalar_value(
+async fn extract_scalar_value(
     stage: &MaterializedStage,
     data_type: &DataType,
 ) -> Result<ScalarValue> {
     let mut value: Option<ScalarValue> = None;
-    for batch in &stage.batches {
-        if batch.num_rows() == 0 {
-            continue;
+    if let (Some(sf), Some(mgr)) = (&stage.spill_file, &stage.spill_manager) {
+        let mut stream = mgr.read_spill_as_stream_unbuffered(Arc::clone(sf), None)?;
+        while let Some(batch) = stream.next().await.transpose()? {
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            if value.is_some() || batch.num_rows() > 1 {
+                return exec_err!("Scalar subquery returned more than one row");
+            }
+            value = Some(ScalarValue::try_from_array(batch.column(0), 0)?);
         }
-        if value.is_some() || batch.num_rows() > 1 {
-            return exec_err!("Scalar subquery returned more than one row");
+    } else {
+        for batch in &stage.batches {
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            if value.is_some() || batch.num_rows() > 1 {
+                return exec_err!("Scalar subquery returned more than one row");
+            }
+            value = Some(ScalarValue::try_from_array(batch.column(0), 0)?);
         }
-        value = Some(ScalarValue::try_from_array(batch.column(0), 0)?);
     }
     match value {
         Some(v) => Ok(v),
@@ -254,8 +274,11 @@ impl SharedStageMemory {
     pub(super) fn new(
         seed_buffers: Option<Arc<HashSet<usize>>>,
         pool: &Arc<dyn MemoryPool>,
+        can_spill: bool,
     ) -> Arc<Self> {
-        let reservation = MemoryConsumer::new("MorselStageOutput").register(pool);
+        let reservation = MemoryConsumer::new("MorselStageOutput")
+            .with_can_spill(can_spill)
+            .register(pool);
         Arc::new(Self {
             seed_buffers,
             inner: Mutex::new(SharedStageMemoryInner {
@@ -263,6 +286,10 @@ impl SharedStageMemory {
                 reservation,
             }),
         })
+    }
+
+    fn reserved(&self) -> usize {
+        self.inner.lock().reservation.size()
     }
 
     fn is_seeded(&self, addr: usize) -> bool {
@@ -329,25 +356,53 @@ impl SharedStageMemory {
     }
 }
 
-/// Finalized, pool-accounted output batches of an intermediate DAG stage.
-#[derive(Debug)]
+/// Finalized, pool-accounted (or spill-backed) output batches of an
+/// intermediate DAG stage.
 pub(super) struct MaterializedStage {
     pub(super) batches: Vec<RecordBatch>,
+    pub(super) spill_file: Option<Arc<dyn SpillFile>>,
+    pub(super) spill_manager: Option<SpillManager>,
     memory: Arc<SharedStageMemory>,
+}
+
+impl std::fmt::Debug for MaterializedStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MaterializedStage")
+            .field("batches", &self.batches.len())
+            .field("spilled", &self.spill_file.is_some())
+            .finish()
+    }
 }
 
 impl MaterializedStage {
     fn new(memory: Arc<SharedStageMemory>) -> Self {
         Self {
             batches: Vec::new(),
+            spill_file: None,
+            spill_manager: None,
             memory,
         }
     }
 
-    fn try_push(&mut self, batch: RecordBatch) -> Result<()> {
-        self.memory.try_add_batch(&batch)?;
+    fn memory_reserved(&self) -> usize {
+        self.memory.reserved()
+    }
+
+    fn try_push(
+        &mut self,
+        batch: RecordBatch,
+    ) -> std::result::Result<(), (DataFusionError, RecordBatch)> {
+        if let Err(err) = self.memory.try_add_batch(&batch) {
+            return Err((err, batch));
+        }
         self.batches.push(batch);
         Ok(())
+    }
+
+    fn drain_for_spill(&mut self) -> Vec<RecordBatch> {
+        let drained = std::mem::take(&mut self.batches);
+        self.memory.release_batches(&drained);
+        drained
     }
 }
 
@@ -373,9 +428,11 @@ impl DagRuntime {
         consumer_counts: Vec<usize>,
         seed_buffers: Option<Arc<HashSet<usize>>>,
         pool: &Arc<dyn MemoryPool>,
+        can_spill: bool,
     ) -> Self {
         let n = stages.len();
-        let memory = (n > 0).then(|| SharedStageMemory::new(seed_buffers, pool));
+        let memory =
+            (n > 0).then(|| SharedStageMemory::new(seed_buffers, pool, can_spill));
         Self {
             stages,
             outputs: vec![None; n],
@@ -763,8 +820,62 @@ pub(super) fn ensure_stage<'a>(
                 .as_ref()
                 .expect("SharedStageMemory present when stages are non-empty"),
         );
+        let stage_output_schema = Arc::clone(&dag.stages[stage_id.0].output_schema);
+        let spill_ctx = SpillContext::try_new(context, plan_metrics, stage_output_schema);
+        // Proactively transition a stage output to disk at 25% of a finite pool
+        // so producer operators (e.g. HashJoinProbe) and downstream consumers
+        // retain headroom instead of hitting OOM before MorselStageOutput spills.
+        let proactive_spill_limit =
+            spill_ctx
+                .as_ref()
+                .and_then(|_| match context.memory_pool().memory_limit() {
+                    MemoryLimit::Finite(limit) => Some((limit / 4).max(256 * 1024)),
+                    MemoryLimit::Infinite | MemoryLimit::Unknown => None,
+                });
         let mut stage = MaterializedStage::new(memory);
+        let mut spill_writer: Option<SyncSpillWriter> = None;
         let mut task_done = false;
+
+        let ingest_batch = |batch: RecordBatch,
+                            stage: &mut MaterializedStage,
+                            spill_writer: &mut Option<SyncSpillWriter>|
+         -> Result<()> {
+            if let Some(writer) = spill_writer.as_mut() {
+                writer.append_batch(&batch)?;
+                return Ok(());
+            }
+            let batch_bytes = get_record_batch_memory_size(&batch);
+            let proactive = proactive_spill_limit.is_some_and(|lim| {
+                stage.memory_reserved().saturating_add(batch_bytes) > lim
+            });
+            if proactive && let Some(sc) = spill_ctx.as_ref() {
+                let mut writer =
+                    SyncSpillWriter::try_new(&sc.manager, "morsel_stage_output")?;
+                let drained = stage.drain_for_spill();
+                writer.append_batches(&drained)?;
+                writer.append_batch(&batch)?;
+                sc.mark_spilled();
+                *spill_writer = Some(writer);
+                return Ok(());
+            }
+            match stage.try_push(batch) {
+                Ok(()) => Ok(()),
+                Err((DataFusionError::ResourcesExhausted(_), batch))
+                    if spill_ctx.is_some() =>
+                {
+                    let sc = spill_ctx.as_ref().unwrap();
+                    let mut writer =
+                        SyncSpillWriter::try_new(&sc.manager, "morsel_stage_output")?;
+                    let drained = stage.drain_for_spill();
+                    writer.append_batches(&drained)?;
+                    writer.append_batch(&batch)?;
+                    sc.mark_spilled();
+                    *spill_writer = Some(writer);
+                    Ok(())
+                }
+                Err((err, _)) => Err(err),
+            }
+        };
 
         loop {
             if !task_done {
@@ -773,6 +884,7 @@ pub(super) fn ensure_stage<'a>(
                     _ = cancel_tx.closed() => {
                         drop(stage_rx);
                         abort_and_drain(&mut stage_tasks).await;
+                        drop(spill_writer);
                         drop(stage);
                         return Ok(None);
                     }
@@ -782,16 +894,19 @@ pub(super) fn ensure_stage<'a>(
                             Some(Ok(Ok(()))) | None => {}
                             Some(Ok(Err(err))) => {
                                 drop(stage_rx);
+                                drop(spill_writer);
                                 drop(stage);
                                 return Err(err);
                             }
                             Some(Err(err)) if err.is_panic() => {
                                 drop(stage_rx);
+                                drop(spill_writer);
                                 drop(stage);
                                 std::panic::resume_unwind(err.into_panic())
                             }
                             Some(Err(err)) => {
                                 drop(stage_rx);
+                                drop(spill_writer);
                                 drop(stage);
                                 return Err(exec_datafusion_err!(
                                     "Morsel stage task failed: {err}"
@@ -806,9 +921,10 @@ pub(super) fn ensure_stage<'a>(
                         if batch.num_rows() == 0 {
                             continue;
                         }
-                        if let Err(err) = stage.try_push(batch) {
+                        if let Err(err) = ingest_batch(batch, &mut stage, &mut spill_writer) {
                             drop(stage_rx);
                             abort_and_drain(&mut stage_tasks).await;
+                            drop(spill_writer);
                             drop(stage);
                             return Err(err);
                         }
@@ -822,11 +938,15 @@ pub(super) fn ensure_stage<'a>(
                         }
                         if cancel_tx.is_closed() {
                             drop(stage_rx);
+                            drop(spill_writer);
                             drop(stage);
                             return Ok(None);
                         }
-                        if let Err(err) = stage.try_push(batch) {
+                        if let Err(err) =
+                            ingest_batch(batch, &mut stage, &mut spill_writer)
+                        {
                             drop(stage_rx);
+                            drop(spill_writer);
                             drop(stage);
                             return Err(err);
                         }
@@ -841,14 +961,17 @@ pub(super) fn ensure_stage<'a>(
                 match result {
                     Ok(Ok(())) => {}
                     Ok(Err(err)) => {
+                        drop(spill_writer);
                         drop(stage);
                         return Err(err);
                     }
                     Err(err) if err.is_panic() => {
+                        drop(spill_writer);
                         drop(stage);
                         std::panic::resume_unwind(err.into_panic())
                     }
                     Err(err) => {
+                        drop(spill_writer);
                         drop(stage);
                         return Err(exec_datafusion_err!(
                             "Morsel stage task failed: {err}"
@@ -859,8 +982,15 @@ pub(super) fn ensure_stage<'a>(
         }
 
         if cancel_tx.is_closed() {
+            drop(spill_writer);
             drop(stage);
             return Ok(None);
+        }
+
+        if let Some(mut writer) = spill_writer {
+            let finished = writer.finish()?.map(|(f, _)| f);
+            stage.spill_file = finished;
+            stage.spill_manager = spill_ctx.as_ref().map(|sc| sc.manager.clone());
         }
 
         let artifact = Arc::new(stage);

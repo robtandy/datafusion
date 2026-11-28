@@ -40,6 +40,7 @@ use datafusion_physical_plan::execution_plan::{
 use datafusion_physical_plan::metrics::{
     ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
 };
+use datafusion_physical_plan::spill::SpillManager;
 use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion_physical_plan::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning,
@@ -2051,6 +2052,65 @@ impl Pipeline {
         self.finish_worker(sink, &output, worker).await
     }
 
+    async fn run_spilled_stage_worker(
+        &self,
+        spill_manager: SpillManager,
+        spill_file: Arc<dyn SpillFile>,
+        output: WorkerOutput,
+        sink_memory: Option<WorkerSinkMemory>,
+        join_context: Option<JoinContext>,
+        mut worker: WorkerMetrics,
+    ) -> Result<WorkerState> {
+        let mut sink = self.worker_sink(output.batch_size, sink_memory)?;
+        let mut join_state = join_context.map(|jc| {
+            JoinWorkerState::new(jc.tables, jc.probe_reservation, jc.probe_spill_env)
+        });
+        let mut filters = WorkerFilterState::default();
+        let tx = &output.tx;
+        let mut stream =
+            spill_manager.read_spill_as_stream_unbuffered(spill_file, None)?;
+        while let Some(batch_res) = stream.next().await {
+            if tx.is_closed() {
+                return Ok(WorkerState::None);
+            }
+            let batch = batch_res?;
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            worker.claim();
+            let cont = if let Some(js) = join_state.as_mut() {
+                self.consume_with_joins(
+                    batch,
+                    tx,
+                    output.batch_size,
+                    &mut sink,
+                    js,
+                    &mut worker,
+                )
+                .await?
+            } else {
+                self.consume_view(
+                    BatchView::all(batch),
+                    tx,
+                    &mut sink,
+                    &mut filters,
+                    &mut worker,
+                )
+                .await?
+            };
+            if !cont {
+                return Ok(WorkerState::None);
+            }
+            worker.complete();
+            tokio::task::yield_now().await;
+        }
+        if let Some(js) = join_state.as_mut() {
+            js.finish_probe_spills()?;
+        }
+        drop(join_state);
+        self.finish_worker(sink, &output, worker).await
+    }
+
     #[cfg(feature = "parquet")]
     async fn run_parquet_worker(
         &self,
@@ -2818,6 +2878,7 @@ impl Pipeline {
                                 Vec::new(),
                                 None,
                                 ctx.memory_pool(),
+                                false,
                             );
                             let res = Self::run_single_build_pipeline(
                                 &bp,
@@ -3189,8 +3250,8 @@ impl Pipeline {
         probe: &'a HashJoinProbe,
         build_files: Vec<Arc<dyn SpillFile>>,
         probe_files: Vec<Arc<dyn SpillFile>>,
-        build_mgr: &'a datafusion_physical_plan::spill::SpillManager,
-        probe_mgr: Option<&'a datafusion_physical_plan::spill::SpillManager>,
+        build_mgr: &'a SpillManager,
+        probe_mgr: Option<&'a SpillManager>,
         meta: &'a RadixBuildMetadata,
         shift: u32,
         depth: usize,
@@ -4185,28 +4246,27 @@ impl Pipeline {
                             .as_ref()
                             .expect("bound upstream build stage artifact"),
                     );
-                    let next = Arc::new(AtomicUsize::new(0));
-                    let morsels = stage_data.batches.len().div_ceil(BATCHES_PER_MORSEL);
-                    for id in 0..build_pipeline.workers.get().min(morsels) {
-                        let (pipeline, stage_data, next, output) = (
+                    if let (Some(spill_file), Some(spill_manager)) =
+                        (&stage_data.spill_file, &stage_data.spill_manager)
+                    {
+                        let (pipeline, spill_file, spill_manager, output) = (
                             Arc::clone(build_pipeline),
-                            Arc::clone(&stage_data),
-                            Arc::clone(&next),
+                            Arc::clone(spill_file),
+                            spill_manager.clone(),
                             build_output.clone(),
                         );
                         let reservation = make_build_worker_mem();
                         let join_ctx = make_nested_join_ctx();
                         let worker = WorkerMetrics::for_pipeline(
                             measurement.cloned(),
-                            id,
+                            0,
                             build_label,
                         );
                         tasks.spawn(async move {
                             pipeline
-                                .run_stage_worker(
-                                    &stage_data.batches,
-                                    &next,
-                                    false,
+                                .run_spilled_stage_worker(
+                                    spill_manager,
+                                    spill_file,
                                     output,
                                     reservation,
                                     join_ctx,
@@ -4214,6 +4274,38 @@ impl Pipeline {
                                 )
                                 .await
                         });
+                    } else {
+                        let next = Arc::new(AtomicUsize::new(0));
+                        let morsels =
+                            stage_data.batches.len().div_ceil(BATCHES_PER_MORSEL);
+                        for id in 0..build_pipeline.workers.get().min(morsels) {
+                            let (pipeline, stage_data, next, output) = (
+                                Arc::clone(build_pipeline),
+                                Arc::clone(&stage_data),
+                                Arc::clone(&next),
+                                build_output.clone(),
+                            );
+                            let reservation = make_build_worker_mem();
+                            let join_ctx = make_nested_join_ctx();
+                            let worker = WorkerMetrics::for_pipeline(
+                                measurement.cloned(),
+                                id,
+                                build_label,
+                            );
+                            tasks.spawn(async move {
+                                pipeline
+                                    .run_stage_worker(
+                                        &stage_data.batches,
+                                        &next,
+                                        false,
+                                        output,
+                                        reservation,
+                                        join_ctx,
+                                        worker,
+                                    )
+                                    .await
+                            });
+                        }
                     }
                 }
                 #[cfg(feature = "parquet")]
@@ -5216,32 +5308,23 @@ impl Pipeline {
                             .as_ref()
                             .expect("bound upstream stage artifact"),
                     );
-                    let sequential = stage_src.ordered
-                        && matches!(self.sink, Sink::Result | Sink::Limit { .. });
-                    let next = Arc::new(AtomicUsize::new(0));
-                    let worker_count = if sequential {
-                        usize::from(!stage_data.batches.is_empty())
-                    } else {
-                        let morsels =
-                            stage_data.batches.len().div_ceil(BATCHES_PER_MORSEL);
-                        self.workers.get().min(morsels)
-                    };
-                    for id in 0..worker_count {
-                        let (pipeline, stage_data, next, output) = (
+                    if let (Some(spill_file), Some(spill_manager)) =
+                        (&stage_data.spill_file, &stage_data.spill_manager)
+                    {
+                        let (pipeline, spill_file, spill_manager, output) = (
                             Arc::clone(&self),
-                            Arc::clone(&stage_data),
-                            Arc::clone(&next),
+                            Arc::clone(spill_file),
+                            spill_manager.clone(),
                             output.clone(),
                         );
                         let sink_memory = make_sink_memory();
                         let join_ctx = make_join_ctx();
-                        let worker = make_worker_metrics(id);
+                        let worker = make_worker_metrics(0);
                         tasks.spawn(async move {
                             pipeline
-                                .run_stage_worker(
-                                    &stage_data.batches,
-                                    &next,
-                                    sequential,
+                                .run_spilled_stage_worker(
+                                    spill_manager,
+                                    spill_file,
                                     output,
                                     sink_memory,
                                     join_ctx,
@@ -5249,6 +5332,41 @@ impl Pipeline {
                                 )
                                 .await
                         });
+                    } else {
+                        let sequential = stage_src.ordered
+                            && matches!(self.sink, Sink::Result | Sink::Limit { .. });
+                        let next = Arc::new(AtomicUsize::new(0));
+                        let worker_count = if sequential {
+                            usize::from(!stage_data.batches.is_empty())
+                        } else {
+                            let morsels =
+                                stage_data.batches.len().div_ceil(BATCHES_PER_MORSEL);
+                            self.workers.get().min(morsels)
+                        };
+                        for id in 0..worker_count {
+                            let (pipeline, stage_data, next, output) = (
+                                Arc::clone(&self),
+                                Arc::clone(&stage_data),
+                                Arc::clone(&next),
+                                output.clone(),
+                            );
+                            let sink_memory = make_sink_memory();
+                            let join_ctx = make_join_ctx();
+                            let worker = make_worker_metrics(id);
+                            tasks.spawn(async move {
+                                pipeline
+                                    .run_stage_worker(
+                                        &stage_data.batches,
+                                        &next,
+                                        sequential,
+                                        output,
+                                        sink_memory,
+                                        join_ctx,
+                                        worker,
+                                    )
+                                    .await
+                            });
+                        }
                     }
                 }
                 #[cfg(feature = "parquet")]
@@ -5671,6 +5789,7 @@ impl Pipeline {
                 consumer_counts,
                 stage_seed_buffers,
                 context.memory_pool(),
+                context.runtime_env().disk_manager.tmp_files_enabled(),
             );
 
             if let Some(sq_state) = &scalar_subqueries {

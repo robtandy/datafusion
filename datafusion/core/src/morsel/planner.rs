@@ -486,6 +486,7 @@ fn stage_keys_are_unique(stage: &StageSpec, source_key_indices: &[usize]) -> boo
 
 /// Estimate `(raw_rows, filter_selectivity)` for a pipeline prefix up to its
 /// first `HashProbe`.
+#[cfg_attr(not(feature = "parquet"), expect(clippy::unused_async))]
 async fn estimate_source_rows_and_selectivity(
     source: &Source,
     leading_filters: &[Arc<dyn PhysicalExpr>],
