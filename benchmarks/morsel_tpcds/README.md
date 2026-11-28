@@ -243,13 +243,23 @@ git worktree remove --force "$work/pinned"
 #### Degenerate SF=1 Query Caveat (15 / 62 Admitted Queries)
 
 **15 of the 62 admitted queries return degenerate results at SF=1**, so their
-parity check only confirms `empty == empty` and their timings largely measure
-empty-input short-circuiting rather than full query work:
+parity check only confirms `empty == empty`:
 
 - **13 queries return 0 rows:** `q01`, `q08`, `q24`, `q25`, `q29`, `q34`,
   `q37`, `q41`, `q43`, `q46`, `q58`, `q68`, `q73`.
 - **2 queries return a single all-0/NULL aggregate row:** `q16`
   (`[0, NULL, NULL]`) and `q61` (`[NULL, NULL, NULL]`).
+
+Execution splits into two distinct regimes across those 15 queries:
+
+- **10 queries trigger empty-build short-circuits**
+  (`join_empty_build_short_circuits > 0`): `q01`, `q08`, `q16`, `q34`, `q37`,
+  `q43`, `q46`, `q61`, `q68`, `q73`. These finish **1.5–3.9× faster** than
+  DuckDB.
+- **5 queries report 0 short-circuits and scan their inputs** (`q24`: 168
+  morsels claimed, `q25`: 59, `q29`: 58, `q41`: 2, `q58`: 77). On `q24`, `q25`,
+  and `q29`, Morsel is **1.31× / 1.40× / 1.49× slower** than DuckDB (and
+  0.85× / 0.88× on `q41` / `q58`).
 
 The cause is that DataFusion's checked-in TPC-DS query parameters were not
 generated for SF=1 `dsdgen` data: for example, `q01` filters `s_state = 'SD'`,
@@ -274,12 +284,14 @@ non-empty results at SF=1):
   non-degenerate admitted queries):** **0.46×** geomean (**2.19× faster**,
   95.2 ms vs. 208.7 ms, winning **39 / 40** queries).
 
-Across **all 62 admitted queries** (including the 15 degenerate queries where
-Morsel's empty-build short-circuits run 2–4× faster than DuckDB), geomeans
-shift to `morsel_pushdown` **68.2 ms** vs. `stock_default` **85.7 ms** (0.80×,
-48/62 wins), `stock_pushdown` **75.3 ms** (0.91×, 48/62 wins),
-`duckdb_default` **67.7 ms** (1.01×, 24/62 wins), and `clickhouse_default`
-**181.1 ms** (0.41× across 52 compatible admitted queries, 51/52 wins).
+Across **all 62 admitted queries** (including the 15 degenerate queries —
+driven by the 10 empty-build short-circuit queries that run 1.5–3.9× faster
+than DuckDB, partially offset by full-scan degenerate queries `q24`/`q25`/`q29`
+where Morsel is 1.31–1.49× slower), geomeans shift to `morsel_pushdown`
+**68.2 ms** vs. `stock_default` **85.7 ms** (0.80×, 48/62 wins),
+`stock_pushdown` **75.3 ms** (0.91×, 48/62 wins), `duckdb_default` **67.7 ms**
+(1.01×, 24/62 wins), and `clickhouse_default` **181.1 ms** (0.41× across 52
+compatible admitted queries, 51/52 wins).
 
 ### 1. 99-Query Morsel Admission and Rejection Breakdown
 
@@ -576,19 +588,21 @@ filtering in `q27`/`q36`):
   `stock_pushdown` **95.1 ms** (0.92×, 36/47 wins), `duckdb_default`
   **73.1 ms** (1.20×, 12/47 wins), and `clickhouse_default` **208.7 ms**
   (0.46× across 40 compatible non-degenerate queries, 39/40 wins). Including
-  the 15 degenerate SF=1 queries narrows the apparent DuckDB gap to 1.01×
-  (68.2 ms vs. 67.7 ms) because Morsel's empty-build short-circuits finish
-  those queries 2–4× faster than DuckDB.
+  all 15 degenerate SF=1 queries narrows the apparent DuckDB gap to 1.01×
+  (68.2 ms vs. 67.7 ms) because 10 of them (`q01`, `q08`, `q16`, `q34`, `q37`,
+  `q43`, `q46`, `q61`, `q68`, `q73`) trigger empty-build short-circuits and
+  finish 1.5–3.9× faster than DuckDB (while the other 5 — `q24`, `q25`, `q29`,
+  `q41`, `q58` — scan their inputs with 0 short-circuits, with `q24`/`q25`/`q29`
+  1.31–1.49× slower than DuckDB).
 - **Standout Morsel wins (non-degenerate queries):** `q72` (187.3 ms vs.
   `stock_default` 3,068.2 ms = **16.4×** faster; vs. `stock_pushdown` 243.8 ms
   = 1.30× faster), `q78` (279.0 ms vs. 679.7 ms `stock_default` / 655.4 ms
   `stock_pushdown` = **2.35–2.44×** faster), `q07` (83.3 ms vs. 133.6 ms
   `stock_default` / 108.9 ms DuckDB), `q26` (53.7 ms vs. 73.6 ms
   `stock_default` / 75.4 ms DuckDB), `q59` (111.4 ms vs. 173.2 ms
-  `stock_pushdown`), and `q94` (45.9 ms vs. 63.2 ms DuckDB). _(Empty-input
-  short-circuits on degenerate SF=1 queries `q01`, `q08`, `q16`, `q34`, `q58`,
-  `q61`, `q68`, `q73` are excluded here since they test empty builds rather
-  than full execution.)_
+  `stock_pushdown`), and `q94` (45.9 ms vs. 63.2 ms DuckDB). _(The 15
+  degenerate SF=1 queries are excluded from standout wins because their parity
+  check only verifies empty outputs.)_
 - **Optimization targets exposed by the 47 non-degenerate admitted queries:**
   - `q84` (95.9 ms vs. 45.1 ms `stock_default` / 42.6 ms DuckDB — 2.13× slower
     than Stock),

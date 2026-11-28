@@ -171,6 +171,18 @@ class TableComparisonTests(unittest.TestCase):
             harness.compare_tables(
                 oracle, actual, ordered=True, case_name="t", arm_name="a"
             )
+        # Non-strict mode must compare large ints exactly (never via float rel_tol=1e-6).
+        large_oracle = pa.table({"cnt": [2_880_404]})
+        large_actual = pa.table({"cnt": [2_880_403]})
+        with self.assertRaises(ValueError):
+            harness.compare_tables(
+                large_oracle,
+                large_actual,
+                ordered=True,
+                case_name="store_sales_count",
+                arm_name="stock_default",
+                strict=False,
+            )
 
     def test_strict_mode_exact_decimals_names_and_floats(self):
         # Exact Decimals, matching column names, and 1e-10 float tolerance pass.

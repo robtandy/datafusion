@@ -1082,6 +1082,10 @@ def _values_equal(expected, actual, *, strict: bool = False) -> bool:
         scale = max(-expected.as_tuple().exponent, 0)
         tol = max(10.0 ** (-scale), 1e-6 * max(abs(actual), 1.0))
         return math.isclose(float(expected), actual, rel_tol=1e-6, abs_tol=tol)
+    if isinstance(expected, bool) or isinstance(actual, bool):
+        return type(expected) is type(actual) and expected == actual
+    if isinstance(expected, int) and isinstance(actual, int):
+        return expected == actual
     if isinstance(expected, float) and isinstance(actual, float):
         return math.isclose(expected, actual, rel_tol=1e-6, abs_tol=1e-6)
     if isinstance(expected, (int, float)) and isinstance(actual, (int, float)):
