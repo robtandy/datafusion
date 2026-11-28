@@ -58,7 +58,8 @@ directory so no `default.hits` catalog state leaks across trials or into
   at the official 100M-row thresholds; `test_harness.py` additionally runs
   fixture-sized variants (`HAVING COUNT(*) > 100` for `q27`/`q28` and `OFFSET
 100` for `q41`) through all 5 arms (plus a negative ClickHouse `q28` test
-  without `(?-s)`) so every dialect adaptation is exercised on non-empty rows.
+  without the `/[^\n]*$` rewrite) so every dialect adaptation is exercised on
+  non-empty rows.
 
 ## Controlled Arms, Timing Boundaries, and Parity
 
@@ -117,16 +118,16 @@ DataFusion executes all 43 official SQL files from
 following explicitly documented dialect adaptations are applied for DuckDB and
 ClickHouse so all 4 engines compute identical semantics:
 
-| Query | Engine     | Adaptation & Reason                                                                                                                                                                                                       |
-| ----- | ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `q3`  | ClickHouse | `AVG("UserID")` -> `AVG(toFloat64("UserID"))`: ClickHouse `avg(Int64)` accumulates in 64-bit integer and silently overflows on 64-bit `UserID`s; `Float64` matches DataFusion/DuckDB.                                     |
-| `q18` | DuckDB     | `to_timestamp_seconds("EventTime")` -> `to_timestamp("EventTime")` with `SET TimeZone = 'UTC'`.                                                                                                                           |
-| `q18` | ClickHouse | `to_timestamp_seconds("EventTime")` -> `toDateTime("EventTime", 'UTC')`.                                                                                                                                                  |
-| `q27` | DuckDB     | `octet_length("URL")` -> `strlen("URL")`: DuckDB `octet_length` requires `BLOB`; `strlen(VARCHAR)` returns UTF-8 byte length matching DataFusion/ClickHouse.                                                              |
-| `q28` | DuckDB     | `octet_length("Referer")` -> `strlen("Referer")` (same UTF-8 byte-length semantics as `q27`).                                                                                                                             |
-| `q28` | ClickHouse | `REGEXP_REPLACE` pattern prefixed with `(?-s)`: ClickHouse RE2 enables `dot_nl=true` by default (`.` matches `\n`), whereas DataFusion Rust `regex` and DuckDB RE2 default to `dot_nl=false`.                             |
-| `q42` | DuckDB     | `to_timestamp_seconds("EventTime")` -> `CAST(to_timestamp("EventTime") AS TIMESTAMP)` with `SET TimeZone = 'UTC'` (timezone-naive UTC matching DataFusion).                                                               |
-| `q42` | ClickHouse | `to_timestamp_seconds("EventTime")` -> `toDateTime64("EventTime", 0, 'UTC')`: ClickHouse `ArrowStream` encodes `DateTime` as `uint32` epoch seconds, whereas `DateTime64(0, 'UTC')` exports Arrow `timestamp[s, tz=UTC]`. |
+| Query | Engine     | Adaptation & Reason                                                                                                                                                                                                                                                                |
+| ----- | ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `q3`  | ClickHouse | `AVG("UserID")` -> `AVG(toFloat64("UserID"))`: ClickHouse `avg(Int64)` accumulates in 64-bit integer and silently overflows on 64-bit `UserID`s; `Float64` matches DataFusion/DuckDB.                                                                                              |
+| `q18` | DuckDB     | `to_timestamp_seconds("EventTime")` -> `make_timestamp("EventTime" * 1000000)`: plain timezone-naive `TIMESTAMP` matches DataFusion while avoiding `TIMESTAMPTZ`/ICU overhead.                                                                                                     |
+| `q18` | ClickHouse | `to_timestamp_seconds("EventTime")` -> `toDateTime("EventTime", 'UTC')`.                                                                                                                                                                                                           |
+| `q27` | DuckDB     | `octet_length("URL")` -> `strlen("URL")`: DuckDB `octet_length` requires `BLOB`; `strlen(VARCHAR)` returns UTF-8 byte length matching DataFusion/ClickHouse.                                                                                                                       |
+| `q28` | DuckDB     | `octet_length("Referer")` -> `strlen("Referer")` (same UTF-8 byte-length semantics as `q27`).                                                                                                                                                                                      |
+| `q28` | ClickHouse | Rewrite trailing `/.*$` in `REGEXP_REPLACE` pattern to `/[^\n]*$`: ClickHouse RE2 enables `dot_nl=true` by default (`.` matches `\n`), whereas DataFusion Rust `regex` and DuckDB RE2 default to `dot_nl=false`; `/[^\n]*$` preserves ClickHouse's fast RE2 path (unlike `(?-s)`). |
+| `q42` | DuckDB     | `to_timestamp_seconds("EventTime")` -> `make_timestamp("EventTime" * 1000000)`: plain timezone-naive `TIMESTAMP` matches DataFusion while avoiding `TIMESTAMPTZ`/ICU overhead.                                                                                                     |
+| `q42` | ClickHouse | `to_timestamp_seconds("EventTime")` -> `toDateTime64("EventTime", 0, 'UTC')`: ClickHouse `ArrowStream` encodes `DateTime` as `uint32` epoch seconds, whereas `DateTime64(0, 'UTC')` exports Arrow `timestamp[s, tz=UTC]`.                                                          |
 
 ### Lossless Arrow Parity and Warm Page Cache (`mincore`)
 
@@ -230,8 +231,9 @@ git worktree remove --force "$work/pinned"
 63.78 GiB`).
 - **CPU pinning and threads:** `taskset -c 0-7` (8 dedicated logical CPUs),
   `--threads 8`, batch size `8,192`.
-- **Host idle check (`vmstat -y 1 3`):** 73–81% idle immediately before the run;
-  82–93% idle immediately after (no concurrent Rust builds).
+- **Host idle check (`vmstat -y 1 3`):** 93% idle across all 3 samples
+  immediately before the run; 90–100% idle immediately after (no concurrent
+  builds).
 - **Engine versions & build:**
   - DataFusion revision: `1663c620eede06cfde33ebb0fa1beeef0868b714`
     (`release-nonlto`, `--locked --no-default-features --features
@@ -267,67 +269,67 @@ parquet,sql,datetime_expressions,string_expressions,unicode_expressions,regex_ex
 
 | Query                               | Rows | `morsel_pushdown` ms | `stock_default` ms | `stock_pushdown` ms | `duckdb_default` ms | `clickhouse_default` ms | Morsel / Stock-PD | Morsel / DuckDB | Morsel / ClickHouse |
 | ----------------------------------- | ---: | -------------------: | -----------------: | ------------------: | ------------------: | ----------------------: | ----------------: | --------------: | ------------------: |
-| `q0`                                |    1 |                 18.9 |               16.6 |                16.9 |                22.6 |                    44.0 |             1.12x |           0.84x |               0.43x |
-| `q1`                                |    1 |                 26.6 |               28.1 |                28.3 |                29.0 |                    44.0 |             0.94x |           0.92x |               0.60x |
-| `q2`                                |    1 |                 43.3 |               55.4 |                46.7 |                49.0 |                    53.0 |             0.93x |           0.88x |               0.82x |
-| `q3`                                |    1 |                 53.5 |               45.7 |                47.5 |                54.8 |                    63.0 |             1.13x |           0.98x |               0.85x |
-| `q4`                                |    1 |                186.3 |              203.1 |               201.0 |               157.4 |                    75.0 |             0.93x |           1.18x |               2.48x |
-| `q5`                                |    1 |                251.7 |              307.4 |               326.1 |               285.4 |                   133.0 |             0.77x |           0.88x |               1.89x |
-| `q6`                                |    1 |                 24.4 |               17.2 |                23.0 |                43.6 |                    48.0 |             1.06x |           0.56x |               0.51x |
-| `q7`                                |   12 |                 27.3 |               29.1 |                35.2 |                33.5 |                    54.0 |             0.77x |           0.81x |               0.50x |
-| `q8`                                |   10 |                243.7 |              276.6 |               277.0 |               208.6 |                   215.0 |             0.88x |           1.17x |               1.13x |
-| `q9`                                |   10 |                314.2 |              323.4 |               325.7 |               277.9 |                   299.0 |             0.96x |           1.13x |               1.05x |
-| `q10`                               |   10 |                 79.3 |               79.5 |               128.6 |                82.3 |                   100.0 |             0.62x |           0.96x |               0.79x |
-| `q11`                               |   10 |                 83.7 |               89.5 |               119.3 |                91.3 |                   104.0 |             0.70x |           0.92x |               0.80x |
-| `q12`                               |   10 |                249.8 |              280.3 |               287.3 |               252.8 |                   210.0 |             0.87x |           0.99x |               1.19x |
-| `q13`                               |   10 |                436.7 |              416.1 |               415.5 |               393.5 |                   268.0 |             1.05x |           1.11x |               1.63x |
-| `q14`                               |   10 |                237.5 |              288.8 |               296.0 |               294.4 |                   217.0 |             0.80x |           0.81x |               1.09x |
-| `q15`                               |   10 |                173.7 |              241.6 |               231.2 |               177.0 |                   121.0 |             0.75x |           0.98x |               1.44x |
-| `q16`                               |   10 |                558.0 |              956.9 |               641.8 |               465.3 |                   431.0 |             0.87x |           1.20x |               1.29x |
-| `q17`                               |   10 |                575.8 |              628.0 |               535.1 |               386.2 |                   160.0 |             1.08x |           1.49x |               3.60x |
-| `q18`                               |   10 |                886.3 |             1113.0 |              1092.8 |              1068.4 |                   693.0 |             0.81x |           0.83x |               1.28x |
-| `q19`                               |    0 |                 46.3 |               42.4 |                49.2 |                35.9 |                    46.0 |             0.94x |           1.29x |               1.01x |
-| `q20`                               |    1 |                335.2 |              354.5 |               360.0 |               427.8 |                   366.0 |             0.93x |           0.78x |               0.92x |
-| `q21`                               |   10 |                371.6 |              341.5 |               434.8 |               383.8 |                   367.0 |             0.85x |           0.97x |               1.01x |
-| `q22`                               |   10 |                749.0 |              785.1 |               916.3 |               873.8 |                   610.0 |             0.82x |           0.86x |               1.23x |
-| `q23`                               |   10 |               1344.2 |             2239.4 |               310.1 |               395.0 |                   428.0 |             4.33x |           3.40x |               3.14x |
-| `q24`                               |   10 |                137.3 |               98.4 |                89.5 |               121.0 |                    97.0 |             1.53x |           1.13x |               1.42x |
-| `q25`                               |   10 |                 95.1 |              126.6 |               130.4 |               153.9 |                   200.0 |             0.73x |           0.62x |               0.48x |
-| `q26`                               |   10 |                158.6 |               89.7 |               105.3 |               111.1 |                    95.0 |             1.51x |           1.43x |               1.67x |
-| `q27`                               |   25 |                269.7 |              303.1 |               328.7 |               300.8 |                   231.0 |             0.82x |           0.90x |               1.17x |
-| `q28`                               |   25 |               1663.9 |             1852.5 |              1832.6 |              4733.7 |                  5313.0 |             0.91x |           0.35x |               0.31x |
-| `q29`                               |    1 |                 48.0 |               58.8 |                58.1 |                68.8 |                    73.0 |             0.83x |           0.70x |               0.66x |
-| `q30`                               |   10 |                176.8 |              228.8 |               219.3 |               253.1 |                   209.0 |             0.81x |           0.70x |               0.85x |
-| `q31`                               |   10 |                223.0 |              233.8 |               227.8 |               291.1 |                   248.0 |             0.98x |           0.77x |               0.90x |
-| `q32`                               |   10 |                871.3 |              833.7 |               848.4 |               687.1 |                   841.0 |             1.03x |           1.27x |               1.04x |
-| `q33`                               |   10 |                800.4 |              863.8 |               894.2 |               717.4 |                   536.0 |             0.90x |           1.12x |               1.49x |
-| `q34`                               |   10 |                826.2 |              874.9 |               898.6 |               758.2 |                   539.0 |             0.92x |           1.09x |               1.53x |
-| `q35`                               |   10 |                124.9 |              196.3 |               196.5 |               151.6 |                    98.0 |             0.64x |           0.82x |               1.27x |
-| `q36`                               |   10 |                159.1 |              172.2 |               165.4 |               139.4 |                   131.0 |             0.96x |           1.14x |               1.21x |
-| `q37`                               |   10 |                 96.8 |               86.9 |                99.5 |               119.7 |                    89.0 |             0.97x |           0.81x |               1.09x |
-| `q38`                               |   10 |                 89.6 |               94.4 |                84.6 |                68.9 |                    78.0 |             1.06x |           1.30x |               1.15x |
-| `q39`                               |   10 |                288.1 |              331.8 |               314.0 |               268.7 |                   219.0 |             0.92x |           1.07x |               1.32x |
-| `q40`                               |   10 |                 52.1 |               44.1 |                51.4 |                40.1 |                    63.0 |             1.01x |           1.30x |               0.83x |
-| `q41`                               |    0 |                 51.0 |               41.9 |                47.5 |                41.4 |                    56.0 |             1.07x |           1.23x |               0.91x |
-| `q42`                               |   10 |                 41.1 |               40.8 |                42.3 |                98.0 |                    55.0 |             0.97x |           0.42x |               0.75x |
-| **GeoMean (43/43 Morsel-admitted)** |    — |            **169.7** |          **180.2** |           **178.6** |           **176.7** |               **161.9** |         **0.95x** |       **0.96x** |           **1.05x** |
-| **Sum (43/43 Morsel-admitted)**     |    — |          **13489.9** |        **15731.8** |         **13779.4** |         **15613.1** |             **14320.0** |         **0.98x** |       **0.86x** |           **0.94x** |
+| `q0`                                |    1 |                 18.4 |               16.3 |                16.5 |                21.0 |                    46.0 |             1.11x |           0.88x |               0.40x |
+| `q1`                                |    1 |                 25.1 |               26.1 |                27.7 |                27.6 |                    41.0 |             0.90x |           0.91x |               0.61x |
+| `q2`                                |    1 |                 38.9 |               41.4 |                41.0 |                47.1 |                    49.0 |             0.95x |           0.83x |               0.79x |
+| `q3`                                |    1 |                 42.2 |               40.8 |                41.5 |                50.8 |                    56.0 |             1.02x |           0.83x |               0.75x |
+| `q4`                                |    1 |                147.3 |              172.1 |               173.4 |               133.8 |                    72.0 |             0.85x |           1.10x |               2.05x |
+| `q5`                                |    1 |                223.4 |              246.4 |               245.5 |               215.6 |                   125.0 |             0.91x |           1.04x |               1.79x |
+| `q6`                                |    1 |                 22.9 |               16.7 |                17.1 |                39.2 |                    38.0 |             1.34x |           0.58x |               0.60x |
+| `q7`                                |   12 |                 25.8 |               28.7 |                33.6 |                27.9 |                    46.0 |             0.77x |           0.92x |               0.56x |
+| `q8`                                |   10 |                229.9 |              237.8 |               237.6 |               180.0 |                   192.0 |             0.97x |           1.28x |               1.20x |
+| `q9`                                |   10 |                259.7 |              285.8 |               282.1 |               245.5 |                   235.0 |             0.92x |           1.06x |               1.11x |
+| `q10`                               |   10 |                 71.4 |               72.8 |                96.3 |                72.8 |                    86.0 |             0.74x |           0.98x |               0.83x |
+| `q11`                               |   10 |                 79.3 |               81.5 |               103.9 |                79.0 |                    95.0 |             0.76x |           1.00x |               0.84x |
+| `q12`                               |   10 |                194.8 |              251.7 |               235.5 |               220.3 |                   166.0 |             0.83x |           0.88x |               1.17x |
+| `q13`                               |   10 |                343.4 |              330.0 |               320.8 |               315.0 |                   218.0 |             1.07x |           1.09x |               1.58x |
+| `q14`                               |   10 |                213.2 |              248.9 |               253.1 |               241.8 |                   193.0 |             0.84x |           0.88x |               1.10x |
+| `q15`                               |   10 |                131.1 |              190.0 |               188.2 |               153.4 |                   101.0 |             0.70x |           0.85x |               1.30x |
+| `q16`                               |   10 |                390.5 |              462.6 |               467.2 |               386.7 |                   353.0 |             0.84x |           1.01x |               1.11x |
+| `q17`                               |   10 |                523.3 |              443.6 |               462.8 |               342.2 |                   147.0 |             1.13x |           1.53x |               3.56x |
+| `q18`                               |   10 |                754.7 |              938.2 |               944.2 |               708.7 |                   564.0 |             0.80x |           1.06x |               1.34x |
+| `q19`                               |    0 |                 40.6 |               38.0 |                43.2 |                30.6 |                    45.0 |             0.94x |           1.33x |               0.90x |
+| `q20`                               |    1 |                283.9 |              299.1 |               294.3 |               353.0 |                   306.0 |             0.96x |           0.80x |               0.93x |
+| `q21`                               |   10 |                301.1 |              298.0 |               411.9 |               327.8 |                   330.0 |             0.73x |           0.92x |               0.91x |
+| `q22`                               |   10 |                653.1 |              681.4 |               801.6 |               724.7 |                   531.0 |             0.81x |           0.90x |               1.23x |
+| `q23`                               |   10 |               1198.9 |             1938.4 |               267.1 |               361.2 |                   382.0 |             4.49x |           3.32x |               3.14x |
+| `q24`                               |   10 |                116.8 |               80.2 |                71.7 |               101.6 |                    90.0 |             1.63x |           1.15x |               1.30x |
+| `q25`                               |   10 |                 91.4 |              110.3 |               121.6 |               138.4 |                   155.0 |             0.75x |           0.66x |               0.59x |
+| `q26`                               |   10 |                119.1 |               80.3 |                87.7 |               103.4 |                    86.0 |             1.36x |           1.15x |               1.39x |
+| `q27`                               |   25 |                267.1 |              300.1 |               324.8 |               294.7 |                   233.0 |             0.82x |           0.91x |               1.15x |
+| `q28`                               |   25 |               1648.0 |             1794.3 |              1825.9 |              4708.8 |                   760.0 |             0.90x |           0.35x |               2.17x |
+| `q29`                               |    1 |                 48.2 |               55.4 |                57.6 |                67.8 |                    71.0 |             0.84x |           0.71x |               0.68x |
+| `q30`                               |   10 |                176.1 |              225.8 |               219.0 |               248.3 |                   206.0 |             0.80x |           0.71x |               0.86x |
+| `q31`                               |   10 |                213.0 |              229.7 |               230.0 |               283.1 |                   251.0 |             0.93x |           0.75x |               0.85x |
+| `q32`                               |   10 |                844.3 |              809.7 |               820.7 |               675.0 |                   817.0 |             1.03x |           1.25x |               1.03x |
+| `q33`                               |   10 |                800.7 |              867.8 |               870.3 |               716.6 |                   535.0 |             0.92x |           1.12x |               1.50x |
+| `q34`                               |   10 |                812.7 |              873.4 |               857.4 |               739.0 |                   524.0 |             0.95x |           1.10x |               1.55x |
+| `q35`                               |   10 |                131.4 |              189.1 |               189.5 |               152.9 |                    96.0 |             0.69x |           0.86x |               1.37x |
+| `q36`                               |   10 |                155.5 |              174.8 |               169.7 |               138.2 |                   126.0 |             0.92x |           1.13x |               1.23x |
+| `q37`                               |   10 |                 97.7 |               86.7 |                98.5 |               119.6 |                    90.0 |             0.99x |           0.82x |               1.09x |
+| `q38`                               |   10 |                 89.0 |               94.0 |                85.5 |                68.0 |                    76.0 |             1.04x |           1.31x |               1.17x |
+| `q39`                               |   10 |                286.0 |              331.6 |               317.8 |               270.7 |                   224.0 |             0.90x |           1.06x |               1.28x |
+| `q40`                               |   10 |                 52.4 |               44.0 |                51.2 |                40.2 |                    64.0 |             1.02x |           1.30x |               0.82x |
+| `q41`                               |    0 |                 50.4 |               41.9 |                47.8 |                39.9 |                    56.0 |             1.05x |           1.26x |               0.90x |
+| `q42`                               |   10 |                 41.3 |               40.5 |                42.2 |                48.7 |                    54.0 |             0.98x |           0.85x |               0.76x |
+| **GeoMean (43/43 Morsel-admitted)** |    — |            **154.1** |          **161.5** |           **160.9** |           **157.6** |               **142.1** |         **0.96x** |       **0.98x** |           **1.08x** |
+| **Sum (43/43 Morsel-admitted)**     |    — |          **12254.1** |        **13815.9** |         **12495.3** |         **14260.3** |              **8931.0** |         **0.98x** |       **0.86x** |           **1.37x** |
 
 #### Execution-Only Geometric Mean Breakdown
 
-Median per-query view/footer registration (`register_seconds`) was `12.6 ms` for
-DataFusion (`+4.9–6.2 ms` planning), `3.2 ms` for DuckDB, and `15.0 ms` for
+Median per-query view/footer registration (`register_seconds`) was `12.4 ms` for
+DataFusion (`+4.6–5.5 ms` planning), `3.2 ms` for DuckDB, and `15.0 ms` for
 ClickHouse. Excluding registration and planning:
 
-- **All 43 queries (`exec_seconds` GeoMean):** `stock_default` = `110.6 ms`,
-  `stock_pushdown` = `111.3 ms`, `morsel_pushdown` = `128.2 ms`,
-  `clickhouse_default` = `138.8 ms`, `duckdb_default` = `170.7 ms`. (Stock's
+- **All 43 queries (`exec_seconds` GeoMean):** `stock_default` = `98.4 ms`,
+  `stock_pushdown` = `99.9 ms`, `morsel_pushdown` = `115.0 ms`,
+  `clickhouse_default` = `120.3 ms`, `duckdb_default` = `152.0 ms`. (Stock's
   all-43 `exec_seconds` GeoMean is pulled down by `q0` and `q6`, which Stock
-  folds at plan time into `PlaceholderRowExec` with `0.05–0.07 ms` exec time.)
+  folds at plan time into `PlaceholderRowExec` with `0.05–0.06 ms` exec time.)
 - **41 non-metadata-folded queries (`q0`, `q6` excluded; `exec_seconds`
-  GeoMean):** `clickhouse_default` = `149.5 ms`, `morsel_pushdown` = `151.3 ms`
-  (**1.01x vs ClickHouse**, **0.94x vs `stock_default` (`160.4 ms`)**, **0.94x
-  vs `stock_pushdown` (`161.1 ms`)**, **0.81x vs DuckDB (`186.4 ms`)**).
+  GeoMean):** `clickhouse_default` = `129.4 ms`, `morsel_pushdown` = `135.9 ms`
+  (**1.05x vs ClickHouse**, **0.96x vs `stock_default` (`141.9 ms`)**, **0.94x
+  vs `stock_pushdown` (`144.1 ms`)**, **0.82x vs DuckDB (`165.9 ms`)**).
 
 ### Morsel (`morsel_mode=required`) Admission & Grouped Rejection Matrix
 
@@ -338,41 +340,43 @@ ClickHouse. Excluding registration and planning:
 
 ### Key Observations and ClickBench Optimization Roadmap for Morsel
 
-- **Overall competitiveness:** `morsel_pushdown` wins on **30/43** queries vs
-  `stock_default`, **31/43** vs `stock_pushdown`, **25/43** vs DuckDB `2.0.1`,
-  and **17/43** vs ClickHouse `26.11.5.8`, achieving the **lowest total sum of
-  medians (`13,489.9 ms`)** of all 4 engines and beating Stock and DuckDB on
-  43-query geometric mean (`169.7 ms` vs `178.6 ms` / `176.7 ms`).
+- **Overall competitiveness:** ClickHouse `26.11.5.8` leads overall on both
+  43-query geometric mean (`142.1 ms`) and sum of medians (`8,931.0 ms`).
+  `morsel_pushdown` (`154.1 ms` GeoMean, `12,254.1 ms` sum) ranks second across
+  both metrics, ahead of `duckdb_default` (`157.6 ms` GeoMean, `14,260.3 ms`
+  sum), `stock_pushdown` (`160.9 ms` GeoMean, `12,495.3 ms` sum), and
+  `stock_default` (`161.5 ms` GeoMean, `13,815.9 ms` sum), winning on **29/43**
+  queries vs `stock_default`, **31/43** vs `stock_pushdown`, **22/43** vs DuckDB
+  `2.0.1`, and **18/43** vs ClickHouse `26.11.5.8`.
 - **Top optimization opportunity — `q23` (`SELECT * WHERE "URL" LIKE '%google%'
-ORDER BY "EventTime" LIMIT 10`, `1344.2 ms` vs `stock_pushdown` `310.1 ms`,
-  `4.33x`):** `morsel_pushdown` scanned `2,673,595,281` bytes across all 105
-  columns (`adaptive_row_filter_rgs=48`, `adaptive_bulk_decode_rgs=13`,
-  `morsel_decode_work_ms=7,787 ms`), whereas `stock_pushdown` scanned only
+ORDER BY "EventTime" LIMIT 10`, `1,198.9 ms` vs `stock_pushdown` `267.1 ms`,
+  `4.49x`):** `morsel_pushdown` scanned `2,673,595,281` bytes across all 105
+  columns (`adaptive_row_filter_rgs=43`, `adaptive_bulk_decode_rgs=18`,
+  `morsel_decode_work_ms=7,697 ms`), whereas `stock_pushdown` scanned only
   `479,069,642` bytes (`5.6x` less) by lazily fetching non-predicate columns
   only after the `URL` `RowFilter` succeeds. Avoiding eager wide-projection
-  column fetch on selective `RowFilter` scans would cut ~1 second off `q23`
+  column fetch on selective `RowFilter` scans would save ~0.9 seconds on `q23`
   alone.
-- **Dynamic TopK filter pushdown — `q24` (`137.3` vs `89.5 ms`, `1.53x`) and
-  `q26` (`158.6` vs `105.3 ms`, `1.51x`):** Stock DataFusion pushes dynamic
-  TopK `EventTime` bounds back into the Parquet scan; wiring dynamic TopN
-  threshold pushdown into `NativeParquet` + `TopNSink` would close this gap.
-- **Early limit termination — `q17` (`GROUP BY ... LIMIT 10`, `575.8 ms` vs
-  ClickHouse `160.0 ms`, `3.60x`):** `MorselExec` materializes all
-  `(UserID, SearchPhrase)` groups in `stage_0` (`AggregateSink`) before
-  `LimitSink[10]`.
-- **Metadata-only statistics folding — `q0` (`18.9` vs `16.6 ms`) and `q6`
-  (`24.4` vs `17.2 ms`):** Stock folds `COUNT(*)` and `MIN`/`MAX` via
+- **Dynamic TopK filter pushdown — `q24` (`116.8` vs `71.7 ms`, `1.63x`) and
+  `q26` (`119.1` vs `87.7 ms`, `1.36x`):** Stock DataFusion pushes dynamic TopK
+  `EventTime` bounds back into the Parquet scan; wiring dynamic TopN threshold
+  pushdown into `NativeParquet` + `TopNSink` would close this gap.
+- **Early limit termination — `q17` (`GROUP BY ... LIMIT 10`, `523.3 ms` vs
+  ClickHouse `147.0 ms`, `3.56x`):** `MorselExec` materializes all `(UserID,
+SearchPhrase)` groups in `stage_0` (`AggregateSink`) before `LimitSink[10]`.
+- **Metadata-only statistics folding — `q0` (`18.4` vs `16.3 ms`) and `q6`
+  (`22.9` vs `16.7 ms`):** Stock folds `COUNT(*)` and `MIN`/`MAX` via
   `AggregateStatistics` (`PlaceholderRowExec`), whereas `morsel_mode=required`
   executes `NativeParquet -> CountSink`/`AggregateSink`.
 - **High-cardinality `COUNT(DISTINCT)` and `GROUP BY` queries:**
-  `morsel_pushdown` outperforms `stock_pushdown` on `q4` (`0.93x`), `q5`
-  (`0.77x`), `q10` (`0.62x`), `q11` (`0.70x`), `q15` (`0.75x`), `q16` (`0.87x`),
-  `q33` (`0.90x`), `q34` (`0.92x`), and `q35` (`0.64x`), while trailing slightly
-  on `q13` (`436.7` vs `415.5 ms`, `1.05x`) and `q32` (`871.3` vs `848.4 ms`,
-  `1.03x`). ClickHouse's specialized `uniq` and string hash tables still lead on
-  `q4` (`75 ms` vs `186 ms`), `q5` (`133 ms` vs `252 ms`), `q13` (`268 ms` vs
-  `437 ms`), and `q33`/`q34` (`536–539 ms` vs `800–826 ms`).
-- **Regex throughput — `q28` (`REGEXP_REPLACE`):** DataFusion (`morsel_pushdown`
-  `1,663.9 ms`, `stock_pushdown` `1,832.6 ms`) is `2.8–3.2x` faster than DuckDB
-  (`4,733.7 ms`) and ClickHouse (`5,313.0 ms`) thanks to Rust `regex` SIMD vs
-  RE2.
+  `morsel_pushdown` outperforms `stock_pushdown` on `q4` (`0.85x`), `q5`
+  (`0.91x`), `q10` (`0.74x`), `q11` (`0.76x`), `q15` (`0.70x`), `q16` (`0.84x`),
+  `q33` (`0.92x`), `q34` (`0.95x`), and `q35` (`0.69x`), while trailing slightly
+  on `q13` (`343.4` vs `320.8 ms`, `1.07x`) and `q32` (`844.3` vs `820.7 ms`,
+  `1.03x`). ClickHouse's specialized `uniq` and string hash tables lead on `q4`
+  (`72 ms` vs `147 ms`), `q5` (`125 ms` vs `223 ms`), `q13` (`218 ms` vs
+  `343 ms`), and `q33`/`q34` (`524–535 ms` vs `801–813 ms`).
+- **Regex throughput — `q28` (`REGEXP_REPLACE`):** ClickHouse leads at
+  `760.0 ms` (preserving its fast RE2 path via `/[^\n]*$`), while DataFusion
+  (`morsel_pushdown` `1,648.0 ms`, `stock_pushdown` `1,825.9 ms`) is `2.17x`
+  slower than ClickHouse and `2.86x` faster than DuckDB (`4,708.8 ms`, `0.35x`).

@@ -289,14 +289,14 @@ QUERIES: dict[str, QuerySpec] = _build_queries()
 # Explicit, documented per-query dialect adaptations for DuckDB and ClickHouse.
 DUCKDB_DIALECT_NOTES: dict[str, str] = {
     "q18": (
-        'to_timestamp_seconds("EventTime") -> to_timestamp("EventTime") '
-        "with SET TimeZone = 'UTC'"
+        'to_timestamp_seconds("EventTime") -> make_timestamp("EventTime" * 1000000) '
+        "(plain timezone-naive TIMESTAMP avoids TIMESTAMPTZ/ICU overhead)"
     ),
     "q27": 'octet_length("URL") -> strlen("URL") (UTF-8 byte length on VARCHAR)',
     "q28": 'octet_length("Referer") -> strlen("Referer") (UTF-8 byte length on VARCHAR)',
     "q42": (
-        'to_timestamp_seconds("EventTime") -> CAST(to_timestamp("EventTime") AS TIMESTAMP) '
-        "with SET TimeZone = 'UTC'"
+        'to_timestamp_seconds("EventTime") -> make_timestamp("EventTime" * 1000000) '
+        "(plain timezone-naive TIMESTAMP matches DataFusion without TIMESTAMPTZ/ICU overhead)"
     ),
 }
 
@@ -308,9 +308,10 @@ CLICKHOUSE_DIALECT_NOTES: dict[str, str] = {
     ),
     "q18": ('to_timestamp_seconds("EventTime") -> toDateTime("EventTime", \'UTC\')'),
     "q28": (
-        "Add RE2 (?-s) flag in REGEXP_REPLACE pattern so '.' does not match '\\n' "
-        "(ClickHouse RE2 defaults to dot_nl=true, while DataFusion Rust regex and "
-        "DuckDB RE2 default to dot_nl=false)"
+        "Rewrite trailing '/.*$' in REGEXP_REPLACE pattern to '/[^\\n]*$' so it does not "
+        "match across '\\n' while preserving ClickHouse's fast RE2 path (ClickHouse RE2 "
+        "defaults to dot_nl=true, while DataFusion Rust regex and DuckDB RE2 default to "
+        "dot_nl=false; using (?-s) disables ClickHouse's fast path)"
     ),
     "q42": (
         'to_timestamp_seconds("EventTime") -> toDateTime64("EventTime", 0, \'UTC\') '
@@ -321,19 +322,15 @@ CLICKHOUSE_DIALECT_NOTES: dict[str, str] = {
 
 
 def adapt_sql_for_duckdb(query_name: str, sql: str) -> str:
-    if query_name == "q18":
+    if query_name in ("q18", "q42"):
         return sql.replace(
-            'to_timestamp_seconds("EventTime")', 'to_timestamp("EventTime")'
+            'to_timestamp_seconds("EventTime")',
+            'make_timestamp("EventTime" * 1000000)',
         )
     if query_name == "q27":
         return sql.replace('octet_length("URL")', 'strlen("URL")')
     if query_name == "q28":
         return sql.replace('octet_length("Referer")', 'strlen("Referer")')
-    if query_name == "q42":
-        return sql.replace(
-            'to_timestamp_seconds("EventTime")',
-            'CAST(to_timestamp("EventTime") AS TIMESTAMP)',
-        )
     return sql
 
 
@@ -353,7 +350,7 @@ def adapt_sql_for_clickhouse(query_name: str, sql: str) -> str:
     if query_name == "q28":
         return sql.replace(
             "'^https?://(?:www\\.)?([^/]+)/.*$'",
-            "'(?-s)^https?://(?:www\\.)?([^/]+)/.*$'",
+            "'^https?://(?:www\\.)?([^/]+)/[^\\n]*$'",
         )
     return sql
 
@@ -686,7 +683,7 @@ def generate_smoke(
             )
         elif i <= 15:
             # Distinct lengths and paired non-newline / newline URLs for the same
-            # host exercise ClickHouse RE2 (?-s) parity on smoke-sized q28.
+            # host exercise ClickHouse RE2 /[^\n]*$ parity on smoke-sized q28.
             pad = "x" * ((i - 10) * 6)
             ref_pool.append(
                 f"http://nlhost{i}.org/path/{pad}\nsecond_line_{i}".encode("utf-8")

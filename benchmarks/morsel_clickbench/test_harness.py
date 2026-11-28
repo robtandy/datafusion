@@ -151,7 +151,16 @@ class ClickBenchUnitTests(unittest.TestCase):
                 self.assertEqual(
                     ch, spec.sql, f"unexpected ClickHouse adaptation for {qname}"
                 )
-        self.assertIn("(?-s)", adapt_sql_for_clickhouse("q28", QUERIES["q28"].sql))
+        self.assertIn("/[^\\n]*$", adapt_sql_for_clickhouse("q28", QUERIES["q28"].sql))
+        self.assertNotIn("(?-s)", adapt_sql_for_clickhouse("q28", QUERIES["q28"].sql))
+        self.assertIn(
+            'make_timestamp("EventTime" * 1000000)',
+            adapt_sql_for_duckdb("q18", QUERIES["q18"].sql),
+        )
+        self.assertIn(
+            'make_timestamp("EventTime" * 1000000)',
+            adapt_sql_for_duckdb("q42", QUERIES["q42"].sql),
+        )
 
     def test_generate_smoke_schema_and_determinism(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -652,7 +661,7 @@ class ClickBenchEndToEndSmokeTests(unittest.TestCase):
 
         # Official q27/q28 (HAVING COUNT(*) > 100000) and q41 (OFFSET 10000) return
         # 0 rows on the 50K smoke fixture. Exercise fixture-sized thresholds through
-        # all 5 arms to actively test DuckDB strlen, ClickHouse (?-s), and q41 OFFSET.
+        # all 5 arms to actively test DuckDB strlen, ClickHouse /[^\n]*$, and q41 OFFSET.
         scaled_specs = [
             replace(
                 QUERIES["q27"],
@@ -714,7 +723,7 @@ class ClickBenchEndToEndSmokeTests(unittest.TestCase):
                         oracle_lookup=oracle_db.lookup_candidates,
                     )
 
-            # Negative check: running ClickHouse on scaled q28 WITHOUT the (?-s)
+            # Negative check: running ClickHouse on scaled q28 WITHOUT the /[^\n]*$
             # rewrite must produce different results and be rejected by compare_tables.
             q28_spec = scaled_specs[1]
             self.assertIsNotNone(q28_oracle)
