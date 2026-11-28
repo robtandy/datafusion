@@ -388,15 +388,12 @@ impl MaterializedStage {
         self.memory.reserved()
     }
 
-    fn try_push(
-        &mut self,
-        batch: RecordBatch,
-    ) -> std::result::Result<(), (DataFusionError, RecordBatch)> {
-        if let Err(err) = self.memory.try_add_batch(&batch) {
-            return Err((err, batch));
-        }
+    fn try_reserve_batch(&self, batch: &RecordBatch) -> Result<()> {
+        self.memory.try_add_batch(batch)
+    }
+
+    fn push_reserved(&mut self, batch: RecordBatch) {
         self.batches.push(batch);
-        Ok(())
     }
 
     fn drain_for_spill(&mut self) -> Vec<RecordBatch> {
@@ -858,11 +855,12 @@ pub(super) fn ensure_stage<'a>(
                 *spill_writer = Some(writer);
                 return Ok(());
             }
-            match stage.try_push(batch) {
-                Ok(()) => Ok(()),
-                Err((DataFusionError::ResourcesExhausted(_), batch))
-                    if spill_ctx.is_some() =>
-                {
+            match stage.try_reserve_batch(&batch) {
+                Ok(()) => {
+                    stage.push_reserved(batch);
+                    Ok(())
+                }
+                Err(DataFusionError::ResourcesExhausted(_)) if spill_ctx.is_some() => {
                     let sc = spill_ctx.as_ref().unwrap();
                     let mut writer =
                         SyncSpillWriter::try_new(&sc.manager, "morsel_stage_output")?;
@@ -873,7 +871,7 @@ pub(super) fn ensure_stage<'a>(
                     *spill_writer = Some(writer);
                     Ok(())
                 }
-                Err((err, _)) => Err(err),
+                Err(err) => Err(err),
             }
         };
 
