@@ -1853,3 +1853,217 @@ async fn streaming_join_without_outer_filter_skips_cse_under_bounded_pool() -> R
     wait_for_zero_reserved(&pool).await;
     Ok(())
 }
+
+#[tokio::test]
+async fn many_to_many_equijoin_skips_cse_under_bounded_pool() -> Result<()> {
+    // Regression test: many-to-many equi-joins (4,000 rows with 4 distinct keys
+    // -> 4M output rows) must scale the open-join CSE estimate by build fan-out
+    // (`build_rows / distinct_bound`) instead of assuming 1:1 probe cardinality,
+    // so bounded-pool streaming queries succeed instead of OOMing in
+    // `MorselStageOutput`.
+    let dir = TempDir::new()?;
+    let n = 4_000i64;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from((0..n).map(|i| i % 4).collect::<Vec<_>>()))
+                as ArrayRef,
+            Arc::new(Int64Array::from((0..n).collect::<Vec<_>>())),
+        ],
+    )?;
+    let path = write_parquet_table(&dir, "t", &[batch], 1000)?;
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 * 1024 * 1024));
+    let stock = stock_context(4, 2048);
+    let native = morsel_context(4, 2048, true, Some(Arc::clone(&pool)), None);
+    for ctx in [&stock, &native] {
+        ctx.register_parquet("t", &path, ParquetReadOptions::default())
+            .await?;
+    }
+
+    let sql = "
+        SELECT
+            (SELECT SUM(a.v) FROM t a JOIN t b ON a.k = b.k) AS s,
+            (SELECT AVG(a.v) FROM t a JOIN t b ON a.k = b.k) AS avg_v
+    ";
+
+    let (plan, _) = assert_parity(&stock, &native, sql, false).await?;
+    let explain = displayable(plan.as_ref()).indent(false).to_string();
+    assert!(
+        !explain.contains("(shared, consumers="),
+        "high-fanout many-to-many equi-join must not materialize as a shared stage, got:\n{explain}"
+    );
+
+    wait_for_zero_reserved(&pool).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cross_join_skips_cse_under_bounded_pool() -> Result<()> {
+    // Regression test: CROSS JOINs must never be materialized as shared open
+    // stages (1,000 × 1,000 = 1M rows would OOM a 4 MB pool in MorselStageOutput).
+    let dir = TempDir::new()?;
+    let n = 1_000i64;
+    let u_schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+    let v_schema = Arc::new(Schema::new(vec![Field::new("y", DataType::Int64, false)]));
+    let u_batch = RecordBatch::try_new(
+        u_schema,
+        vec![Arc::new(Int64Array::from((0..n).collect::<Vec<_>>())) as ArrayRef],
+    )?;
+    let v_batch = RecordBatch::try_new(
+        v_schema,
+        vec![Arc::new(Int64Array::from((0..n).collect::<Vec<_>>())) as ArrayRef],
+    )?;
+    let u_path = write_parquet_table(&dir, "u", &[u_batch], 500)?;
+    let v_path = write_parquet_table(&dir, "v", &[v_batch], 500)?;
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
+    let stock = stock_context(4, 2048);
+    let native = morsel_context(4, 2048, true, Some(Arc::clone(&pool)), None);
+    for ctx in [&stock, &native] {
+        ctx.register_parquet("u", &u_path, ParquetReadOptions::default())
+            .await?;
+        ctx.register_parquet("v", &v_path, ParquetReadOptions::default())
+            .await?;
+    }
+
+    let sql = "
+        SELECT
+            (SELECT SUM(u.x + v.y) FROM u CROSS JOIN v) AS s,
+            (SELECT AVG(u.x + v.y) FROM u CROSS JOIN v) AS avg_xy
+    ";
+
+    let (plan, _) = assert_parity(&stock, &native, sql, false).await?;
+    let explain = displayable(plan.as_ref()).indent(false).to_string();
+    assert!(
+        !explain.contains("(shared, consumers="),
+        "CROSS JOIN must not materialize as a shared stage, got:\n{explain}"
+    );
+
+    wait_for_zero_reserved(&pool).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn selective_duplicated_sibling_still_guards_fact_aggregate_cross_pushdown()
+-> Result<()> {
+    // Regression test: when a selective join sibling (`dd = DISTINCT(date_dim
+    // WHERE d_year = 2001)`) is ITSELF an eligible CSE subplan, its filter must
+    // still be visible when checking whether another candidate (`g = GROUP BY
+    // ss_sold_date_sk`) sits under a filtered outer join; otherwise `g` shares
+    // and loses #206 cross-aggregate pruning.
+    let (_dir, _cust_path, date_path, ss_path) =
+        build_selective_year_sales_fixture(20_000)?;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+    let metrics = Arc::new(MorselMetrics::default());
+    let stock = stock_context(4, 2048);
+    let native = morsel_context(
+        4,
+        2048,
+        true,
+        Some(Arc::clone(&pool)),
+        Some(Arc::clone(&metrics)),
+    );
+    for ctx in [&stock, &native] {
+        ctx.register_parquet("date_dim", &date_path, ParquetReadOptions::default())
+            .await?;
+        ctx.register_parquet("store_sales", &ss_path, ParquetReadOptions::default())
+            .await?;
+    }
+
+    let shared_sibling_sql = "
+        WITH g AS (
+            SELECT ss_sold_date_sk, SUM(ss_amt) AS total
+            FROM store_sales
+            GROUP BY ss_sold_date_sk
+        ),
+        dd AS (
+            SELECT DISTINCT d_date_sk
+            FROM date_dim
+            WHERE d_year = 2001
+        )
+        SELECT a.s, b.m
+        FROM (
+            SELECT SUM(total) AS s
+            FROM g JOIN dd ON ss_sold_date_sk = d_date_sk
+        ) a
+        CROSS JOIN (
+            SELECT MAX(total) AS m
+            FROM g JOIN dd ON ss_sold_date_sk = d_date_sk
+            WHERE total > 0
+        ) b
+    ";
+
+    let baseline_sql = "
+        WITH dd AS (
+            SELECT DISTINCT d_date_sk
+            FROM date_dim
+            WHERE d_year = 2001
+        )
+        SELECT a.s, b.m
+        FROM (
+            SELECT SUM(total) AS s
+            FROM (
+                SELECT ss_sold_date_sk, SUM(ss_amt) AS total
+                FROM store_sales
+                GROUP BY ss_sold_date_sk
+            ) g1
+            JOIN dd ON ss_sold_date_sk = d_date_sk
+        ) a
+        CROSS JOIN (
+            SELECT MAX(total) AS m
+            FROM (
+                SELECT ss_sold_date_sk, SUM(ss_amt) AS total
+                FROM store_sales
+                WHERE ss_amt > -1
+                GROUP BY ss_sold_date_sk
+            ) g2
+            JOIN dd ON ss_sold_date_sk = d_date_sk
+            WHERE total > 0
+        ) b
+    ";
+
+    let (plan, _) = assert_parity(&stock, &native, shared_sibling_sql, false).await?;
+    let explain = displayable(plan.as_ref()).indent(false).to_string();
+    assert_eq!(
+        explain.matches("NativeParquet[store_sales").count(),
+        2,
+        "fact aggregate `g` joined with duplicated selective sibling `dd` must not be shared, got:\n{explain}"
+    );
+    let shared_runs = metrics.take_runs();
+    assert_eq!(shared_runs.len(), 1);
+    let shared_claims: usize = shared_runs[0]
+        .sum_by_name("morsels_claimed")
+        .map_or(0, |v| v.as_usize());
+    let shared_bytes = plan
+        .metrics()
+        .and_then(|m| m.sum_by_name("bytes_scanned"))
+        .map_or(0, |v| v.as_usize());
+
+    let (base_plan, _) = assert_parity(&stock, &native, baseline_sql, false).await?;
+    let base_runs = metrics.take_runs();
+    assert_eq!(base_runs.len(), 1);
+    let base_claims: usize = base_runs[0]
+        .sum_by_name("morsels_claimed")
+        .map_or(0, |v| v.as_usize());
+    let base_bytes = base_plan
+        .metrics()
+        .and_then(|m| m.sum_by_name("bytes_scanned"))
+        .map_or(0, |v| v.as_usize());
+
+    assert!(
+        shared_claims <= base_claims,
+        "fact aggregate with duplicated selective sibling claimed more morsels ({shared_claims}) than baseline ({base_claims})"
+    );
+    assert!(
+        shared_bytes <= base_bytes,
+        "fact aggregate with duplicated selective sibling scanned more bytes ({shared_bytes}) than baseline ({base_bytes})"
+    );
+
+    wait_for_zero_reserved(&pool).await;
+    Ok(())
+}

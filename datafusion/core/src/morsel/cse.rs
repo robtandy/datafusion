@@ -239,22 +239,6 @@ fn is_column_only_projection(proj: &datafusion_expr::logical_plan::Projection) -
         .all(|e| matches!(strip_alias(e), Expr::Column(_)))
 }
 
-fn unwrap_aliases(mut plan: &LogicalPlan) -> &LogicalPlan {
-    while let LogicalPlan::SubqueryAlias(alias) = plan {
-        plan = &alias.input;
-    }
-    plan
-}
-
-fn is_identical_self_join(
-    join: &datafusion_expr::logical_plan::Join,
-    analyzer: &Analyzer<'_>,
-) -> bool {
-    let l = analyzer.nodes.get(&plan_ptr(unwrap_aliases(&join.left)));
-    let r = analyzer.nodes.get(&plan_ptr(unwrap_aliases(&join.right)));
-    matches!((l, r), (Some(la), Some(ra)) if la.exact_id == ra.exact_id)
-}
-
 fn unwrap_aliases_and_col_projs(mut plan: &LogicalPlan) -> &LogicalPlan {
     loop {
         match plan {
@@ -332,29 +316,23 @@ fn for_each_scalar_subquery<'plan>(
 }
 
 /// Returns true if `plan` contains any non-trivial `Filter`, `TableScan` filter,
-/// or `Join` filter outside already-selected or currently-eligible CSE subplans
-/// — used to detect genuinely external selective outer join siblings (ignoring
-/// filters that live inside another occurrence of a CSE candidate itself, e.g.
-/// TPC-DS Q65's `sa ⋈ Aggregate(avg, sa)`).
-fn subtree_has_outer_filter(
+/// or `Join` filter outside other occurrences of the SAME candidate
+/// (`self_exact_id` / `self_join_rel_id`). Filters inside *other* eligible CSE
+/// subplans (such as a duplicated selective dimension subquery) remain visible.
+fn subtree_has_filter_excluding_candidate(
     plan: &LogicalPlan,
     analyzer: &Analyzer<'_>,
-    already_selected: &HashMap<usize, CseOccurrence<'_>>,
-    exact_eligible: &HashSet<ExactId>,
-    join_rel_eligible: &HashSet<JoinRelId>,
+    self_exact_id: ExactId,
+    self_join_rel_id: Option<JoinRelId>,
 ) -> bool {
     let mut found = false;
     let _ = plan.apply(|node| {
         let ptr = plan_ptr(node);
-        if already_selected.contains_key(&ptr) {
-            return Ok(TreeNodeRecursion::Jump);
-        }
         if let Some(info) = analyzer.nodes.get(&ptr)
-            && (exact_eligible.contains(&info.exact_id)
-                || info
-                    .join_rel
-                    .as_ref()
-                    .is_some_and(|jr| join_rel_eligible.contains(&jr.rel_id)))
+            && (info.exact_id == self_exact_id
+                || self_join_rel_id.is_some_and(|rel_id| {
+                    info.join_rel.as_ref().is_some_and(|jr| jr.rel_id == rel_id)
+                }))
         {
             return Ok(TreeNodeRecursion::Jump);
         }
@@ -1026,7 +1004,7 @@ impl<'plan> Analyzer<'plan> {
                 visited_groups: HashSet::new(),
                 visited_subqueries: HashSet::new(),
             };
-            maximal.walk(root, false, false);
+            maximal.walk(root, &[], false);
             let exact_maximal = maximal.exact_maximal;
             let join_rel_maximal = maximal.join_rel_maximal;
 
@@ -1351,25 +1329,25 @@ impl<'plan> MaximalCollector<'_, 'plan> {
     fn walk(
         &mut self,
         plan: &'plan LogicalPlan,
-        under_filtered_outer_join: bool,
+        outer_join_siblings: &[&'plan LogicalPlan],
         in_join_rel_chain: bool,
     ) {
         if let LogicalPlan::SubqueryAlias(alias) = plan {
-            self.walk(&alias.input, under_filtered_outer_join, in_join_rel_chain);
+            self.walk(&alias.input, outer_join_siblings, in_join_rel_chain);
             return;
         }
         if let LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) = plan {
             if cte.scans().is_ok_and(|s| !s.is_empty()) {
-                self.walk(cte.body(), false, false);
+                self.walk(cte.body(), &[], false);
             }
-            self.walk(cte.continuation(), under_filtered_outer_join, false);
+            self.walk(cte.continuation(), outer_join_siblings, false);
             return;
         }
 
         let ptr = plan_ptr(plan);
         if let Some(occ) = self.already_selected.get(&ptr) {
             if self.visited_groups.insert(occ.group_id) {
-                self.walk_children(occ.representative, false, false);
+                self.walk_children(occ.representative, &[], false);
             }
             return;
         }
@@ -1377,6 +1355,14 @@ impl<'plan> MaximalCollector<'_, 'plan> {
         let mut next_in_join_rel_chain = false;
         if let Some(info) = self.analyzer.nodes.get(&ptr) {
             if self.exact_eligible.contains(&info.exact_id) {
+                let under_filtered_outer_join = outer_join_siblings.iter().any(|sib| {
+                    subtree_has_filter_excluding_candidate(
+                        sib,
+                        self.analyzer,
+                        info.exact_id,
+                        None,
+                    )
+                });
                 self.exact_maximal
                     .entry(info.exact_id)
                     .or_default()
@@ -1390,6 +1376,14 @@ impl<'plan> MaximalCollector<'_, 'plan> {
                 && let Some(jr) = &info.join_rel
                 && self.join_rel_eligible.contains(&jr.rel_id)
             {
+                let under_filtered_outer_join = outer_join_siblings.iter().any(|sib| {
+                    subtree_has_filter_excluding_candidate(
+                        sib,
+                        self.analyzer,
+                        info.exact_id,
+                        Some(jr.rel_id),
+                    )
+                });
                 self.join_rel_maximal
                     .entry(jr.rel_id)
                     .or_default()
@@ -1406,13 +1400,13 @@ impl<'plan> MaximalCollector<'_, 'plan> {
             }
         }
 
-        self.walk_children(plan, under_filtered_outer_join, next_in_join_rel_chain);
+        self.walk_children(plan, outer_join_siblings, next_in_join_rel_chain);
     }
 
     fn walk_children(
         &mut self,
         plan: &'plan LogicalPlan,
-        under_filtered_outer_join: bool,
+        outer_join_siblings: &[&'plan LogicalPlan],
         next_in_join_rel_chain: bool,
     ) {
         let mut sqs: Vec<&'plan Subquery> = Vec::new();
@@ -1421,59 +1415,47 @@ impl<'plan> MaximalCollector<'_, 'plan> {
             if self.visited_subqueries.insert(sq.clone())
                 && let Some(&sub_root) = self.analyzer.subquery_roots.get(sq)
             {
-                self.walk(sub_root, false, false);
+                self.walk(sub_root, &[], false);
             }
         }
 
         match plan {
             LogicalPlan::Join(join) => {
-                let self_join = is_identical_self_join(join, self.analyzer);
-                let left_has_filt = !self_join
-                    && subtree_has_outer_filter(
-                        &join.left,
-                        self.analyzer,
-                        self.already_selected,
-                        self.exact_eligible,
-                        self.join_rel_eligible,
-                    );
-                let right_has_filt = !self_join
-                    && subtree_has_outer_filter(
-                        &join.right,
-                        self.analyzer,
-                        self.already_selected,
-                        self.exact_eligible,
-                        self.join_rel_eligible,
-                    );
-                self.walk(
-                    &join.left,
-                    under_filtered_outer_join || right_has_filt,
-                    false,
-                );
-                self.walk(
-                    &join.right,
-                    under_filtered_outer_join || left_has_filt,
-                    false,
-                );
+                let mut left_sibs = Vec::with_capacity(outer_join_siblings.len() + 1);
+                left_sibs.extend_from_slice(outer_join_siblings);
+                left_sibs.push(&join.right);
+                self.walk(&join.left, &left_sibs, false);
+
+                let mut right_sibs = Vec::with_capacity(outer_join_siblings.len() + 1);
+                right_sibs.extend_from_slice(outer_join_siblings);
+                right_sibs.push(&join.left);
+                self.walk(&join.right, &right_sibs, false);
             }
             LogicalPlan::Aggregate(agg) => {
-                let propagate = !agg.group_expr.is_empty() && under_filtered_outer_join;
-                self.walk(&agg.input, propagate, false);
+                let sibs = if agg.group_expr.is_empty() {
+                    &[]
+                } else {
+                    outer_join_siblings
+                };
+                self.walk(&agg.input, sibs, false);
             }
             LogicalPlan::Distinct(Distinct::All(input)) => {
-                self.walk(input, under_filtered_outer_join, false);
+                self.walk(input, outer_join_siblings, false);
             }
             LogicalPlan::Sort(sort) => {
-                let propagate = sort.fetch.is_none() && under_filtered_outer_join;
-                self.walk(&sort.input, propagate, false);
+                let sibs = if sort.fetch.is_none() {
+                    outer_join_siblings
+                } else {
+                    &[]
+                };
+                self.walk(&sort.input, sibs, false);
             }
-            LogicalPlan::Limit(limit) => self.walk(&limit.input, false, false),
-            LogicalPlan::Projection(proj) => self.walk(
-                &proj.input,
-                under_filtered_outer_join,
-                next_in_join_rel_chain,
-            ),
+            LogicalPlan::Limit(limit) => self.walk(&limit.input, &[], false),
+            LogicalPlan::Projection(proj) => {
+                self.walk(&proj.input, outer_join_siblings, next_in_join_rel_chain)
+            }
             LogicalPlan::Filter(filter) => {
-                self.walk(&filter.input, under_filtered_outer_join, false)
+                self.walk(&filter.input, outer_join_siblings, false)
             }
             _ => {}
         }

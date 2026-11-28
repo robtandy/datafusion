@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use arrow::array::{RecordBatch, RecordBatchOptions, new_null_array};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use arrow::row::{OwnedRow, RowConverter, SortField};
 #[cfg(feature = "parquet")]
 use datafusion_common::DFSchemaRef;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
@@ -381,152 +382,432 @@ fn estimate_non_interval_conjunct_selectivity(expr: &Arc<dyn PhysicalExpr>) -> f
     }
 }
 
-fn estimate_pipeline_selectivity(source: &Source, operators: &[Operator]) -> f64 {
+fn map_key_indices_through_ops(
+    mut indices: Vec<usize>,
+    operators: &[Operator],
+) -> Option<Vec<usize>> {
+    for op in operators.iter().rev() {
+        match op {
+            Operator::Filter {
+                projection: Some(proj),
+                ..
+            } => {
+                for idx in &mut indices {
+                    *idx = *proj.get(*idx)?;
+                }
+            }
+            Operator::Filter {
+                projection: None, ..
+            } => {}
+            Operator::Projection(projector) => {
+                let exprs = projector.projection().as_ref();
+                for idx in &mut indices {
+                    let col = exprs.get(*idx)?.expr.downcast_ref::<Column>()?;
+                    *idx = col.index();
+                }
+            }
+            Operator::HashProbe(_) => return None,
+        }
+    }
+    Some(indices)
+}
+
+fn map_build_keys_to_source_cols(
+    key_exprs: &[Arc<dyn PhysicalExpr>],
+    operators: &[Operator],
+) -> Option<Vec<usize>> {
+    let mut indices = Vec::with_capacity(key_exprs.len());
+    for expr in key_exprs {
+        let col = expr.downcast_ref::<Column>()?;
+        indices.push(col.index());
+    }
+    map_key_indices_through_ops(indices, operators)
+}
+
+fn memory_distinct_key_count(
+    mem: &MemorySource,
+    source_key_indices: &[usize],
+) -> Option<f64> {
+    const MAX_INSPECT_ROWS: usize = 16_384;
+    let total_rows: usize = mem.batches.iter().map(RecordBatch::num_rows).sum();
+    if total_rows == 0 {
+        return Some(1.0);
+    }
+    if total_rows > MAX_INSPECT_ROWS || source_key_indices.is_empty() {
+        return None;
+    }
+    let batch_indices: Vec<usize> = match &mem.projection {
+        Some(proj) => source_key_indices
+            .iter()
+            .map(|&idx| proj.get(idx).copied())
+            .collect::<Option<Vec<_>>>()?,
+        None => source_key_indices.to_vec(),
+    };
+    let sort_fields: Vec<SortField> = source_key_indices
+        .iter()
+        .map(|&idx| SortField::new(mem.schema.field(idx).data_type().clone()))
+        .collect();
+    let converter = RowConverter::new(sort_fields).ok()?;
+    let mut distinct: HashSet<OwnedRow> = HashSet::new();
+    for batch in &mem.batches {
+        if batch.num_rows() == 0 {
+            continue;
+        }
+        let cols: Vec<_> = batch_indices
+            .iter()
+            .map(|&i| Arc::clone(batch.column(i)))
+            .collect();
+        let rows = converter.convert_columns(&cols).ok()?;
+        for row in rows.iter() {
+            distinct.insert(row.owned());
+        }
+    }
+    Some(distinct.len().max(1) as f64)
+}
+
+fn stage_keys_are_unique(stage: &StageSpec, source_key_indices: &[usize]) -> bool {
+    match &stage.pipeline.sink {
+        Sink::GroupCount {
+            result_operators, ..
+        } => map_key_indices_through_ops(source_key_indices.to_vec(), result_operators)
+            .is_some_and(|mapped| mapped.contains(&0)),
+        Sink::Aggregate {
+            sink,
+            result_operators,
+            ..
+        } if sink.is_grouped() => {
+            let n_groups = sink.group_exprs().len();
+            map_key_indices_through_ops(source_key_indices.to_vec(), result_operators)
+                .is_some_and(|mapped| (0..n_groups).all(|g| mapped.contains(&g)))
+        }
+        _ => false,
+    }
+}
+
+/// Estimate `(raw_rows, filter_selectivity)` for a pipeline prefix up to its
+/// first `HashProbe`.
+async fn estimate_source_rows_and_selectivity(
+    source: &Source,
+    leading_filters: &[Arc<dyn PhysicalExpr>],
+    stages: &[StageSpec],
+    session: &dyn Session,
+) -> Option<(f64, f64)> {
     let mut sel = 1.0_f64;
-
-    let mut leading_filters: Vec<Arc<dyn PhysicalExpr>> = Vec::new();
-    let mut first_join_idx = operators.len();
-    for (idx, op) in operators.iter().enumerate() {
-        match op {
-            Operator::Filter { predicate, .. } => {
-                leading_filters.push(Arc::clone(predicate));
-            }
-            Operator::HashProbe(_) => {
-                first_join_idx = idx;
-                break;
-            }
-            Operator::Projection(_) => {}
-        }
-    }
-
-    #[cfg(feature = "parquet")]
-    if let Source::Parquet(pq) = source {
-        let (interval_sel, remaining) =
-            pq.analyze_interval_selectivity_inclusive(&leading_filters);
-        if let Some(s) = interval_sel {
-            sel *= s.clamp(1e-6, 1.0);
-        }
-        for pred in &remaining {
-            for c in split_conjunction(pred) {
-                sel *= estimate_non_interval_conjunct_selectivity(c);
-            }
-        }
-    } else {
-        for pred in &leading_filters {
-            for c in split_conjunction(pred) {
-                sel *= estimate_non_interval_conjunct_selectivity(c);
-            }
-        }
-    }
-    #[cfg(not(feature = "parquet"))]
-    {
-        let _ = source;
-        for pred in &leading_filters {
-            for c in split_conjunction(pred) {
-                sel *= estimate_non_interval_conjunct_selectivity(c);
-            }
-        }
-    }
-
-    for op in &operators[first_join_idx..] {
-        match op {
-            Operator::Filter { predicate, .. } => {
-                for c in split_conjunction(predicate) {
+    let raw_rows = match source {
+        Source::Memory(mem) => {
+            for pred in leading_filters {
+                for c in split_conjunction(pred) {
                     sel *= estimate_non_interval_conjunct_selectivity(c);
                 }
             }
-            Operator::HashProbe(probe)
-                if matches!(
-                    probe.kind,
-                    ProbeJoinKind::Inner
-                        | ProbeJoinKind::ProbeSemi
-                        | ProbeJoinKind::BuildSemi
-                ) =>
-            {
-                let build_sel = estimate_pipeline_selectivity(
-                    &probe.build_pipeline.source,
-                    &probe.build_pipeline.operators,
-                );
-                sel *= build_sel;
-            }
-            _ => {}
-        }
-    }
-
-    sel.clamp(1e-6, 1.0)
-}
-
-fn estimate_open_cse_materialization(
-    source: &Source,
-    operators: &[Operator],
-    output_schema: &SchemaRef,
-    stages: &[StageSpec],
-) -> Option<(u64, f64)> {
-    let sel = estimate_pipeline_selectivity(source, operators);
-    let base_bytes = match source {
-        Source::Memory(mem) => {
-            let rows: usize = mem.batches.iter().map(RecordBatch::num_rows).sum();
-            let row_bytes = estimate_schema_row_bytes(output_schema);
-            (rows as u64).saturating_mul(row_bytes)
+            mem.batches.iter().map(RecordBatch::num_rows).sum::<usize>() as f64
         }
         #[cfg(feature = "parquet")]
         Source::Parquet(pq) => {
             if pq.is_empty() {
-                return Some((0, 0.0));
+                return Some((0.0, 0.0));
             }
-            let out_width = estimate_schema_row_bytes(output_schema);
-            if let Some(rows) = pq.known_num_rows() {
-                (rows as u64).saturating_mul(out_width)
-            } else {
-                let file_bytes = pq.total_file_bytes();
-                if file_bytes == 0 {
-                    return None;
+            let stats = pq.effective_statistics(session).await?;
+            let rows = *stats.num_rows.get_value()? as f64;
+            let (interval_sel, remaining) =
+                pq.analyze_interval_selectivity_inclusive(Some(&stats), leading_filters);
+            if let Some(s) = interval_sel {
+                sel *= s.clamp(1e-6, 1.0);
+            }
+            for pred in &remaining {
+                for c in split_conjunction(pred) {
+                    sel *= estimate_non_interval_conjunct_selectivity(c);
                 }
-                let file_width =
-                    estimate_schema_row_bytes(pq.file_schema()).max(out_width);
-                file_bytes.saturating_mul(out_width) / file_width
             }
+            rows
         }
         Source::Stage(stage_src) => {
-            let est = stages.get(stage_src.stage_id.0)?.estimate;
-            if let Some(rows) = est.mem_rows {
-                (rows as u64).saturating_mul(estimate_schema_row_bytes(output_schema))
+            for pred in leading_filters {
+                for c in split_conjunction(pred) {
+                    sel *= estimate_non_interval_conjunct_selectivity(c);
+                }
+            }
+            let stage = stages.get(stage_src.stage_id.0)?;
+            if stage.estimate.is_empty {
+                0.0
+            } else if let Some(rows) = stage.estimate.mem_rows {
+                rows as f64
+            } else if stage.estimate.approx_bytes > 0 {
+                let row_w = estimate_schema_row_bytes(&stage.output_schema).max(1);
+                (stage.estimate.approx_bytes / row_w).max(1) as f64
             } else {
-                est.approx_bytes
+                return None;
             }
         }
     };
-    let est_bytes = ((base_bytes as f64) * sel).round() as u64;
-    Some((est_bytes, sel))
+    #[cfg(not(feature = "parquet"))]
+    let _ = session;
+    Some((raw_rows, sel.clamp(1e-6, 1.0)))
+}
+
+/// Estimate `(filtered_build_rows, build_selectivity, per_key_fanout)` for an
+/// equi-join build pipeline. Returns `None` if fan-out cannot be bounded.
+async fn estimate_equijoin_build_fanout(
+    build_pipeline: &Pipeline,
+    build_sink: &HashJoinBuildSink,
+    stages: &[StageSpec],
+    session: &dyn Session,
+) -> Option<(f64, f64, f64)> {
+    let key_exprs = build_sink.key_exprs();
+    if key_exprs.is_empty() {
+        return None;
+    }
+    let source_key_indices =
+        map_build_keys_to_source_cols(key_exprs, &build_pipeline.operators)?;
+    let leading_filters: Vec<Arc<dyn PhysicalExpr>> = build_pipeline
+        .operators
+        .iter()
+        .filter_map(|op| match op {
+            Operator::Filter { predicate, .. } => Some(Arc::clone(predicate)),
+            _ => None,
+        })
+        .collect();
+
+    match &build_pipeline.source {
+        Source::Memory(mem) => {
+            let (raw_rows, sel) = estimate_source_rows_and_selectivity(
+                &build_pipeline.source,
+                &leading_filters,
+                stages,
+                session,
+            )
+            .await?;
+            if raw_rows == 0.0 {
+                return Some((0.0, 0.0, 0.0));
+            }
+            let distinct = memory_distinct_key_count(mem, &source_key_indices)?;
+            let per_key_fanout = (raw_rows / distinct).max(1.0);
+            Some((raw_rows * sel, sel, per_key_fanout))
+        }
+        #[cfg(feature = "parquet")]
+        Source::Parquet(pq) => {
+            if pq.is_empty() {
+                return Some((0.0, 0.0, 0.0));
+            }
+            let stats = pq.effective_statistics(session).await?;
+            let raw_rows = *stats.num_rows.get_value()? as f64;
+            if raw_rows == 0.0 {
+                return Some((0.0, 0.0, 0.0));
+            }
+            let mut sel = 1.0_f64;
+            let (interval_sel, remaining) =
+                pq.analyze_interval_selectivity_inclusive(Some(&stats), &leading_filters);
+            if let Some(s) = interval_sel {
+                sel *= s.clamp(1e-6, 1.0);
+            }
+            for pred in &remaining {
+                for c in split_conjunction(pred) {
+                    sel *= estimate_non_interval_conjunct_selectivity(c);
+                }
+            }
+            sel = sel.clamp(1e-6, 1.0);
+            let key_names: Vec<&str> = source_key_indices
+                .iter()
+                .map(|&idx| pq.schema.field(idx).name().as_str())
+                .collect();
+            let distinct = pq.bound_key_distinct_count(&stats, &key_names)?;
+            let per_key_fanout = (raw_rows / distinct).max(1.0);
+            Some((raw_rows * sel, sel, per_key_fanout))
+        }
+        Source::Stage(stage_src) => {
+            let stage = stages.get(stage_src.stage_id.0)?;
+            if !stage_keys_are_unique(stage, &source_key_indices) {
+                return None;
+            }
+            let (raw_rows, sel) = estimate_source_rows_and_selectivity(
+                &build_pipeline.source,
+                &leading_filters,
+                stages,
+                session,
+            )
+            .await?;
+            Some((raw_rows * sel, sel, 1.0))
+        }
+    }
+}
+
+/// Estimate `(materialized_output_bytes, effective_selectivity)` for an open
+/// pipeline (accounting for join fan-out on equi-joins and rejecting CROSS JOINs
+/// and unbounded many-to-many joins).
+fn estimate_open_cse_materialization_async<'a>(
+    source: &'a Source,
+    operators: &'a [Operator],
+    output_schema: &'a SchemaRef,
+    stages: &'a [StageSpec],
+    session: &'a dyn Session,
+) -> BoxFuture<'a, Option<(u64, f64)>> {
+    Box::pin(async move {
+        let mut leading_filters: Vec<Arc<dyn PhysicalExpr>> = Vec::new();
+        let mut first_join_idx = operators.len();
+        for (idx, op) in operators.iter().enumerate() {
+            match op {
+                Operator::Filter { predicate, .. } => {
+                    leading_filters.push(Arc::clone(predicate));
+                }
+                Operator::HashProbe(_) => {
+                    first_join_idx = idx;
+                    break;
+                }
+                Operator::Projection(_) => {}
+            }
+        }
+
+        let (base_rows, probe_sel) = estimate_source_rows_and_selectivity(
+            source,
+            &leading_filters,
+            stages,
+            session,
+        )
+        .await?;
+        if base_rows == 0.0 {
+            return Some((0, 0.0));
+        }
+
+        let mut est_rows = base_rows * probe_sel;
+        let mut eff_sel = probe_sel;
+
+        for op in &operators[first_join_idx..] {
+            match op {
+                Operator::Filter { predicate, .. } => {
+                    for c in split_conjunction(predicate) {
+                        let s = estimate_non_interval_conjunct_selectivity(c);
+                        est_rows *= s;
+                        eff_sel *= s;
+                    }
+                }
+                Operator::Projection(_) => {}
+                Operator::HashProbe(probe) => match probe.kind {
+                    ProbeJoinKind::Cross => return None,
+                    ProbeJoinKind::ProbeSemi => {
+                        let (_, build_sel) = estimate_open_cse_materialization_async(
+                            &probe.build_pipeline.source,
+                            &probe.build_pipeline.operators,
+                            probe.build_pipeline.source.schema(),
+                            stages,
+                            session,
+                        )
+                        .await?;
+                        let s = build_sel.clamp(1e-6, 1.0);
+                        est_rows *= s;
+                        eff_sel *= s;
+                    }
+                    ProbeJoinKind::ProbeAnti { .. } => {}
+                    ProbeJoinKind::BuildSemi | ProbeJoinKind::BuildAnti => {
+                        let (build_bytes, build_sel) =
+                            estimate_open_cse_materialization_async(
+                                &probe.build_pipeline.source,
+                                &probe.build_pipeline.operators,
+                                probe.build_pipeline.source.schema(),
+                                stages,
+                                session,
+                            )
+                            .await?;
+                        let build_row_w = estimate_schema_row_bytes(
+                            probe.build_pipeline.source.schema(),
+                        ) as f64;
+                        let build_rows = (build_bytes as f64) / build_row_w.max(1.0);
+                        est_rows = est_rows.min(build_rows);
+                        eff_sel = (est_rows / base_rows).min(build_sel.clamp(1e-6, 1.0));
+                    }
+                    ProbeJoinKind::Inner
+                    | ProbeJoinKind::ProbeOuter
+                    | ProbeJoinKind::BuildOuter
+                    | ProbeJoinKind::FullOuter => {
+                        let Sink::HashJoinBuild(build_sink) = &probe.build_pipeline.sink
+                        else {
+                            return None;
+                        };
+                        let (build_rows_after_filter, build_sel, per_key_fanout) =
+                            estimate_equijoin_build_fanout(
+                                &probe.build_pipeline,
+                                build_sink,
+                                stages,
+                                session,
+                            )
+                            .await?;
+                        let join_factor = build_sel * per_key_fanout;
+                        match probe.kind {
+                            ProbeJoinKind::Inner => {
+                                est_rows *= join_factor;
+                                eff_sel *= join_factor;
+                            }
+                            ProbeJoinKind::ProbeOuter => {
+                                let factor = join_factor.max(1.0);
+                                est_rows *= factor;
+                                eff_sel *= factor;
+                            }
+                            ProbeJoinKind::BuildOuter => {
+                                est_rows =
+                                    est_rows * join_factor + build_rows_after_filter;
+                                eff_sel = est_rows / base_rows;
+                            }
+                            ProbeJoinKind::FullOuter => {
+                                est_rows = est_rows * join_factor.max(1.0)
+                                    + build_rows_after_filter;
+                                eff_sel = est_rows / base_rows;
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                },
+            }
+        }
+
+        let row_bytes = estimate_schema_row_bytes(output_schema) as f64;
+        let est_bytes_f = (est_rows * row_bytes).round();
+        let est_bytes = if !est_bytes_f.is_finite() || est_bytes_f >= u64::MAX as f64 {
+            u64::MAX
+        } else {
+            est_bytes_f.max(0.0) as u64
+        };
+        Some((est_bytes, eff_sel.max(1e-6)))
+    })
 }
 
 impl DagBuilder<'_, '_> {
-    fn estimate_cse_materialization(&self, node: &LoweredNode) -> Option<(u64, f64)> {
+    async fn estimate_cse_materialization(
+        &self,
+        node: &LoweredNode,
+    ) -> Option<(u64, f64)> {
         match node {
-            LoweredNode::Open(open) => estimate_open_cse_materialization(
-                &open.source,
-                &open.operators,
-                &open.schema,
-                &self.stages,
-            ),
+            LoweredNode::Open(open) => {
+                estimate_open_cse_materialization_async(
+                    &open.source,
+                    &open.operators,
+                    &open.schema,
+                    &self.stages,
+                    self.session,
+                )
+                .await
+            }
             LoweredNode::Blocking(blocking) => {
                 if matches!(blocking.sink, Sink::Count { .. })
                     || matches!(&blocking.sink, Sink::Aggregate { sink, .. } if !sink.is_grouped())
                 {
                     return Some((64, 0.0));
                 }
-                let (input_bytes, sel) = estimate_open_cse_materialization(
+                estimate_open_cse_materialization_async(
                     &blocking.source,
                     &blocking.operators,
                     blocking.source.schema(),
                     &self.stages,
-                )?;
-                Some((input_bytes, sel))
+                    self.session,
+                )
+                .await
             }
         }
     }
 
-    fn should_share_cse_node(&self, node: &LoweredNode, occ: &CseOccurrence<'_>) -> bool {
+    async fn should_share_cse_node(
+        &self,
+        node: &LoweredNode,
+        occ: &CseOccurrence<'_>,
+    ) -> bool {
         let finite_pool_cap = match self.session.runtime_env().memory_pool.memory_limit()
         {
             MemoryLimit::Finite(limit) => Some((limit as u64) / 4),
@@ -536,9 +817,10 @@ impl DagBuilder<'_, '_> {
         match node {
             LoweredNode::Open(_) => {
                 // Non-blocking joins materialize into non-spillable
-                // `MorselStageOutput`; always require a known bounded output
+                // `MorselStageOutput`; require a known, fan-out-bounded output
                 // size and respect finite pool limits even without outer filters.
-                let Some((est_bytes, sel)) = self.estimate_cse_materialization(node)
+                let Some((est_bytes, sel)) =
+                    self.estimate_cse_materialization(node).await
                 else {
                     return false;
                 };
@@ -570,7 +852,8 @@ impl DagBuilder<'_, '_> {
                 if !occ.all_under_filtered_outer_join {
                     return true;
                 }
-                let Some((est_bytes, sel)) = self.estimate_cse_materialization(node)
+                let Some((est_bytes, sel)) =
+                    self.estimate_cse_materialization(node).await
                 else {
                     return false;
                 };
@@ -678,7 +961,7 @@ impl DagBuilder<'_, '_> {
                             Err(reason) => return Ok(Err(reason)),
                         };
 
-                        if !self.should_share_cse_node(&lowered_node, &occ) {
+                        if !self.should_share_cse_node(&lowered_node, &occ).await {
                             self.rejected_cse_groups.insert(occ.group_id);
                             return self.apply_post_nodes(lowered_node, post_nodes).await;
                         }
@@ -698,7 +981,7 @@ impl DagBuilder<'_, '_> {
                                 Ok(n) => n,
                                 Err(reason) => return Ok(Err(reason)),
                             };
-                            if !self.should_share_cse_node(&candidate, &occ) {
+                            if !self.should_share_cse_node(&candidate, &occ).await {
                                 self.rejected_cse_groups.insert(occ.group_id);
                                 return self
                                     .apply_post_nodes(lowered_node, post_nodes)

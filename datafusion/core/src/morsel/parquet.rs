@@ -11,7 +11,8 @@ use arrow::datatypes::SchemaRef;
 use datafusion_catalog::{ScanArgs, TableProvider};
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{
-    DFSchema, NullEquality, Result, ScalarValue, internal_datafusion_err, internal_err,
+    DFSchema, NullEquality, Result, ScalarValue, Statistics, internal_datafusion_err,
+    internal_err,
 };
 use datafusion_common_runtime::JoinSet;
 use datafusion_datasource::PartitionedFile;
@@ -22,7 +23,8 @@ use datafusion_datasource::morsel::Morselizer;
 use datafusion_datasource::source::{DataSource, DataSourceExec};
 use datafusion_datasource_parquet::{
     AdaptiveRowFilterConfig, AdaptiveRowFilterContext, AdaptiveRowFilterMode,
-    RowFilterSkipPredicate, file_format::ParquetFormat, source::ParquetSource,
+    RowFilterSkipPredicate, file_format::ParquetFormat, metadata::DFParquetMetadata,
+    source::ParquetSource,
 };
 use datafusion_execution::TaskContext;
 use datafusion_expr::expr_rewriter::unnormalize_cols;
@@ -98,6 +100,24 @@ pub(super) struct ParquetScan {
     bulk_scan_plan: Option<BulkScanPlan>,
     dynamic_join_filters: Vec<JoinFilterBinding>,
     pub(super) metrics: ExecutionPlanMetricsSet,
+}
+
+fn scalar_to_i128(v: &ScalarValue) -> Option<i128> {
+    match v {
+        ScalarValue::Int8(Some(x)) => Some(i128::from(*x)),
+        ScalarValue::Int16(Some(x)) => Some(i128::from(*x)),
+        ScalarValue::Int32(Some(x)) | ScalarValue::Date32(Some(x)) => {
+            Some(i128::from(*x))
+        }
+        ScalarValue::Int64(Some(x)) | ScalarValue::Date64(Some(x)) => {
+            Some(i128::from(*x))
+        }
+        ScalarValue::UInt8(Some(x)) => Some(i128::from(*x)),
+        ScalarValue::UInt16(Some(x)) => Some(i128::from(*x)),
+        ScalarValue::UInt32(Some(x)) => Some(i128::from(*x)),
+        ScalarValue::UInt64(Some(x)) => Some(i128::from(*x)),
+        _ => None,
+    }
 }
 
 impl ParquetScan {
@@ -549,10 +569,89 @@ impl ParquetScan {
             .map_or(&self.schema, |c| c.file_schema())
     }
 
-    pub(super) fn known_num_rows(&self) -> Option<usize> {
-        self.config
-            .as_ref()
-            .and_then(|c| c.statistics().num_rows.get_value().copied())
+    /// Return Parquet statistics for this scan, fetching cached footer
+    /// metadata when `collect_statistics` was disabled during table registration
+    /// (bounded to scans with at most 16 files).
+    pub(super) async fn effective_statistics(
+        &self,
+        session: &dyn Session,
+    ) -> Option<Statistics> {
+        let config = self.config.as_ref()?;
+        let stats = config.statistics();
+        if stats.num_rows.get_value().is_some() {
+            return Some(stats.clone());
+        }
+        if self.files.is_empty() || self.files.len() > 16 {
+            return None;
+        }
+        let store = session
+            .runtime_env()
+            .object_store(&config.object_store_url)
+            .ok()?;
+        let cache = session
+            .runtime_env()
+            .cache_manager
+            .get_file_metadata_cache();
+        let file_schema = config.file_schema();
+        let mut per_file = Vec::with_capacity(self.files.len());
+        for file in self.files.iter() {
+            let file_stats = DFParquetMetadata::new(&store, &file.object_meta)
+                .with_file_metadata_cache(Some(Arc::clone(&cache)))
+                .fetch_statistics(file_schema)
+                .await
+                .ok()?;
+            per_file.push(file_stats);
+        }
+        Statistics::try_merge_iter(per_file.iter(), file_schema).ok()
+    }
+
+    /// Bound the distinct key count for equi-join build keys using Parquet
+    /// statistics (`distinct_count`, or integer/date `max - min + 1` span).
+    /// Returns `None` when fan-out cannot be bounded.
+    pub(super) fn bound_key_distinct_count(
+        &self,
+        stats: &Statistics,
+        key_col_names: &[&str],
+    ) -> Option<f64> {
+        let raw_rows = *stats.num_rows.get_value()? as f64;
+        if raw_rows <= 0.0 || key_col_names.is_empty() {
+            return None;
+        }
+        let file_schema = self.file_schema();
+        if stats.column_statistics.len() != file_schema.fields().len() {
+            return None;
+        }
+        let mut combined_ndv: Option<f64> = None;
+        for &name in key_col_names {
+            let Ok(idx) = file_schema.index_of(name) else {
+                continue;
+            };
+            let cs = &stats.column_statistics[idx];
+            let col_ndv = if let Some(&ndv) = cs.distinct_count.get_value()
+                && ndv > 0
+            {
+                Some((ndv as f64).min(raw_rows))
+            } else if let (Some(min_sv), Some(max_sv)) =
+                (cs.min_value.get_value(), cs.max_value.get_value())
+                && let (Some(lo), Some(hi)) =
+                    (scalar_to_i128(min_sv), scalar_to_i128(max_sv))
+                && hi >= lo
+            {
+                let span = (hi - lo).saturating_add(1) as f64;
+                Some(span.min(raw_rows).max(1.0))
+            } else {
+                None
+            };
+            if let Some(ndv) = col_ndv {
+                combined_ndv = Some(
+                    combined_ndv
+                        .map_or(ndv, |prev| prev * ndv)
+                        .min(raw_rows)
+                        .max(1.0),
+                );
+            }
+        }
+        combined_ndv
     }
 
     /// Estimate selectivity of interval-analyzable conjuncts over this scan's
@@ -567,22 +666,24 @@ impl ParquetScan {
         &self,
         extra_predicates: &[Arc<dyn PhysicalExpr>],
     ) -> (Option<f64>, Vec<Arc<dyn PhysicalExpr>>) {
-        self.analyze_interval_selectivity_inner(extra_predicates, false)
+        self.analyze_interval_selectivity_inner(None, extra_predicates, false)
     }
 
-    /// Variant of [`Self::analyze_interval_selectivity`] that also returns
-    /// `Some(1.0)` when statistics prove a predicate passes all rows (e.g.
-    /// `ss_amt > 0` on strictly positive data), so callers can distinguish
-    /// genuinely selective filters from weak/no-op predicates.
+    /// Variant of [`Self::analyze_interval_selectivity`] that accepts explicit
+    /// `stats_override` (e.g. fetched footer metadata) and returns `Some(1.0)`
+    /// when statistics prove a predicate passes all rows (e.g. `ss_amt > 0` on
+    /// strictly positive data).
     pub(super) fn analyze_interval_selectivity_inclusive(
         &self,
+        stats_override: Option<&Statistics>,
         extra_predicates: &[Arc<dyn PhysicalExpr>],
     ) -> (Option<f64>, Vec<Arc<dyn PhysicalExpr>>) {
-        self.analyze_interval_selectivity_inner(extra_predicates, true)
+        self.analyze_interval_selectivity_inner(stats_override, extra_predicates, true)
     }
 
     fn analyze_interval_selectivity_inner(
         &self,
+        stats_override: Option<&Statistics>,
         extra_predicates: &[Arc<dyn PhysicalExpr>],
         allow_one: bool,
     ) -> (Option<f64>, Vec<Arc<dyn PhysicalExpr>>) {
@@ -610,7 +711,14 @@ impl ParquetScan {
         if all_conjuncts.is_empty() {
             return (None, all_conjuncts);
         }
-        let stats = config.statistics();
+        let owned_stats;
+        let stats = match stats_override {
+            Some(s) => s,
+            None => {
+                owned_stats = config.statistics();
+                &owned_stats
+            }
+        };
         if stats.column_statistics.len() != file_schema.fields().len() {
             return (None, all_conjuncts);
         }
