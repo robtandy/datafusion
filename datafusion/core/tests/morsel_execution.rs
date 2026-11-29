@@ -1056,9 +1056,6 @@ async fn unsupported_group_by_shapes_reject_in_required_and_fallback_in_prefer()
         "SELECT id, COUNT(DISTINCT threshold), SUM(DISTINCT threshold) FROM t GROUP BY id",
         "SELECT id, COUNT(*) FILTER (WHERE threshold > 0) FROM t GROUP BY id",
         "SELECT id, MEDIAN(threshold) FROM t GROUP BY id",
-        "SELECT id, COUNT(*) FROM t GROUP BY GROUPING SETS ((id), ())",
-        "SELECT id, COUNT(*) FROM t GROUP BY ROLLUP(id)",
-        "SELECT id, COUNT(*) FROM t GROUP BY CUBE(id)",
     ] {
         let err = physical(&required, sql).await.unwrap_err().to_string();
         assert!(err.contains("morsel_mode=required"), "{sql}: {err}");

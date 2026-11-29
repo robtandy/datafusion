@@ -517,7 +517,7 @@ fn stage_keys_are_unique(stage: &StageSpec, source_key_indices: &[usize]) -> boo
             result_operators,
             ..
         } if sink.is_grouped() => {
-            let n_groups = sink.group_exprs().len();
+            let n_groups = sink.num_output_group_cols();
             map_key_indices_through_ops(source_key_indices.to_vec(), result_operators)
                 .is_some_and(|mapped| (0..n_groups).all(|g| mapped.contains(&g)))
         }
@@ -2565,10 +2565,18 @@ impl DagBuilder<'_, '_> {
                     Err(reason) => return Ok(Err(reason)),
                 };
                 let est = if sink.is_grouped() {
+                    let has_empty_set = sink.has_empty_grouping_set();
+                    let mult = sink.grouping_set_count().max(1);
                     SideEstimate {
-                        is_empty: input_est.is_empty,
-                        mem_rows: input_est.mem_rows.map(|r| (r / 4).max(1)),
-                        approx_bytes: (input_est.approx_bytes / 4).max(64),
+                        is_empty: input_est.is_empty && !has_empty_set,
+                        mem_rows: input_est
+                            .mem_rows
+                            .map(|r| (r.saturating_mul(mult) / 4).max(1)),
+                        approx_bytes: (input_est
+                            .approx_bytes
+                            .saturating_mul(mult as u64)
+                            / 4)
+                        .max(64),
                     }
                 } else {
                     SideEstimate {
@@ -2915,7 +2923,12 @@ impl DagBuilder<'_, '_> {
                     break (cur_limit.input.as_ref(), all_post);
                 }
                 LogicalPlan::Aggregate(aggregate)
-                    if combined_fetch.is_some() && !aggregate.group_expr.is_empty() =>
+                    if combined_fetch.is_some()
+                        && !aggregate.group_expr.is_empty()
+                        && !matches!(
+                            aggregate.group_expr.as_slice(),
+                            [Expr::GroupingSet(_)]
+                        ) =>
                 {
                     let fetch = combined_fetch.unwrap();
                     if let Some(target) = combined_skip.checked_add(fetch) {

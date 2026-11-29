@@ -1304,9 +1304,11 @@ impl<'plan> RoundCounter<'plan> {
                 self.walk(&join.right, analyzer, already_selected, false, false);
             }
             LogicalPlan::Aggregate(agg) => {
-                // #206 pushes dynamic join filters through grouped aggregates;
-                // only ungrouped scalar aggregates block outer filter pushdown.
-                let propagate = !agg.group_expr.is_empty() && under_filtered_outer_join;
+                // #206 pushes dynamic join filters through plain grouped aggregates;
+                // ungrouped scalar aggregates and grouping sets block outer filter pushdown.
+                let propagate = !agg.group_expr.is_empty()
+                    && !matches!(agg.group_expr.as_slice(), [Expr::GroupingSet(_)])
+                    && under_filtered_outer_join;
                 self.walk(&agg.input, analyzer, already_selected, propagate, false);
             }
             LogicalPlan::Distinct(Distinct::All(input)) => {
@@ -1478,7 +1480,9 @@ impl<'plan> MaximalCollector<'_, 'plan> {
                 self.walk(&join.right, &right_sibs, false);
             }
             LogicalPlan::Aggregate(agg) => {
-                let sibs = if agg.group_expr.is_empty() {
+                let sibs = if agg.group_expr.is_empty()
+                    || matches!(agg.group_expr.as_slice(), [Expr::GroupingSet(_)])
+                {
                     &[]
                 } else {
                     outer_join_siblings

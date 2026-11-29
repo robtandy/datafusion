@@ -2942,7 +2942,7 @@ fn remap_keys_through_stage_sink(
             result_operators,
             post_sort,
         } => {
-            if !agg_sink.is_grouped() {
+            if !agg_sink.is_grouped() || agg_sink.has_grouping_set() {
                 return Ok(None);
             }
             let Some(after_agg_keys) = remap_post_sort(post_sort, stage_out_keys)? else {
