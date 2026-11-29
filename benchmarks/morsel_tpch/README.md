@@ -42,7 +42,7 @@ Three common scale modes are supported (or any positive `--sf`):
   353 row groups (1,400,570,073 bytes / 1.30 GiB on disk; 29,999,795 `lineitem`
   rows across 16 files / 240 row groups; see
   [sf5_22q_4way_clickhouse.md](sf5_22q_4way_clickhouse.md) for the idle-`dduck2`
-  **22/22 4-way SF5 scorecard** adding ClickHouse `clickhouse-local` 26.11.1.833
+  **22/22 4-way SF5 scorecard** adding ClickHouse `clickhouse-local` 26.11.1.2942
   (`#232`), [sf5_22q_wave6_scorecard.md](sf5_22q_wave6_scorecard.md) for the
   Wave-6 post-`#228` Materialized CTE / Stage CSE idle-`dduck2` **22/22 3-way
   SF5 scorecard**,
@@ -100,7 +100,7 @@ natively under `MorselExec` with zero fallbacks and verified DuckDB parity:
 - See [sf5_22q_4way_clickhouse.md](sf5_22q_4way_clickhouse.md) for the
   idle-`dduck2` **22/22 SF5 4-way warm-cache scorecard** comparing
   `morsel_pushdown` vs. `stock_default`, `stock_pushdown`, DuckDB 2.0.1, and
-  ClickHouse `clickhouse-local` 26.11.1.833 (`#232`).
+  ClickHouse `clickhouse-local` 26.11.1.2942 (`#232`).
 - See [sf5_22q_wave6_scorecard.md](sf5_22q_wave6_scorecard.md) for the Wave-6
   post-`#228` Materialized CTE / Stage CSE idle-`dduck2` **22/22 SF5 3-way
   warm-cache scorecard** comparing single-config `morsel_pushdown` vs.
@@ -228,9 +228,11 @@ defaults.
 FROM read_parquet(...)` views for the queried tables, and starts the clock
   immediately before draining `con.sql(sql).to_arrow_reader(batch_size=8192)`.
 - **ClickHouse (`harness.py ClickHouseRunner`)**: Spawns a fresh
-  `clickhouse local --max_threads <N>` process per trial (binary auto-discovered
-  from `--clickhouse-bin`, `CLICKHOUSE_BIN`, `PATH`, or
-  `~/.cache/clickhouse/clickhouse`), registers lazy
+  `clickhouse local --path <fresh temp dir> --max_threads <N>` process per
+  invocation (binary auto-discovered from `--clickhouse-bin`, `CLICKHOUSE_BIN`,
+  `PATH`, or `~/.cache/clickhouse/clickhouse`; each call uses a freshly created
+  empty `--path` directory removed in `finally` so `ClickHouse#116042`+ builds
+  do not persist views in `~/.local/share/clickhouse-local`), registers lazy
   `CREATE VIEW ... AS SELECT * FROM file('.../part-*.parquet', Parquet)` views
   for the queried tables, executes `<sql> FORMAT ArrowStream` with
   `--time --print-profile-events --profile-events-delay-ms -1`, and drains all
