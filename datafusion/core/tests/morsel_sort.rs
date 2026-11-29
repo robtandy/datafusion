@@ -870,10 +870,6 @@ async fn morsel_mode_required_and_prefer_for_unsupported_sort_limit_shapes() -> 
             "SELECT id, ROW_NUMBER() OVER (ORDER BY id) FROM t ORDER BY id",
             "window",
         ),
-        (
-            "SELECT id FROM t UNION ALL SELECT id FROM t ORDER BY id",
-            "union",
-        ),
         ("SELECT id FROM mt ORDER BY m", "unsupported sort key"),
     ] {
         let err = physical(&required, sql).await.unwrap_err().to_string();

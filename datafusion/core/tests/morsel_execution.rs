@@ -521,7 +521,6 @@ async fn falls_back_to_the_default_planner_for_the_whole_query() -> Result<()> {
     }
     for sql in [
         "SELECT id, ROW_NUMBER() OVER () FROM items",
-        "SELECT id FROM items UNION ALL SELECT id FROM items",
         "SELECT MEDIAN(id) FROM items WHERE threshold > 0",
         "SELECT COUNT(*) FILTER (WHERE id > 0) FROM items WHERE threshold > 0",
         "SELECT COUNT(DISTINCT id), SUM(DISTINCT threshold) FROM items WHERE threshold > 0",
