@@ -4266,10 +4266,10 @@ impl Pipeline {
                             .as_ref()
                             .expect("bound upstream build stage artifact"),
                     );
+                    let next = Arc::new(AtomicUsize::new(0));
                     if !stage_data.spill_files.is_empty()
                         && let Some(spill_manager) = &stage_data.spill_manager
                     {
-                        let next = Arc::new(AtomicUsize::new(0));
                         let worker_count = build_pipeline
                             .workers
                             .get()
@@ -4305,7 +4305,6 @@ impl Pipeline {
                             });
                         }
                     } else {
-                        let next = Arc::new(AtomicUsize::new(0));
                         let morsels =
                             stage_data.batches.len().div_ceil(BATCHES_PER_MORSEL);
                         for id in 0..build_pipeline.workers.get().min(morsels) {
@@ -5340,10 +5339,10 @@ impl Pipeline {
                     );
                     let sequential = stage_src.ordered
                         && matches!(self.sink, Sink::Result | Sink::Limit { .. });
+                    let next = Arc::new(AtomicUsize::new(0));
                     if !stage_data.spill_files.is_empty()
                         && let Some(spill_manager) = &stage_data.spill_manager
                     {
-                        let next = Arc::new(AtomicUsize::new(0));
                         let worker_count = if sequential {
                             1
                         } else {
@@ -5376,7 +5375,6 @@ impl Pipeline {
                             });
                         }
                     } else {
-                        let next = Arc::new(AtomicUsize::new(0));
                         let worker_count = if sequential {
                             usize::from(!stage_data.batches.is_empty())
                         } else {

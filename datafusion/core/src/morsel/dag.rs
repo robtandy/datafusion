@@ -870,10 +870,11 @@ pub(super) fn ensure_stage<'a>(
                     *written > 0
                         && written.saturating_add(batch_bytes) > STAGE_SPILL_SHARD_BYTES
                 });
-                if rotate && let Some((mut prev, _)) = spill_writer.take() {
-                    if let Some((f, _)) = prev.finish()? {
-                        stage.spill_files.push(f);
-                    }
+                if rotate
+                    && let Some((mut prev, _)) = spill_writer.take()
+                    && let Some((f, _)) = prev.finish()?
+                {
+                    stage.spill_files.push(f);
                 }
                 if spill_writer.is_none() {
                     *spill_writer = Some((
