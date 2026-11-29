@@ -676,8 +676,10 @@ async fn unsupported_joins_reject_in_required_and_fallback_in_prefer() -> Result
     }
 
     let unsupported_queries = [
-        // Mark join (disjunctive EXISTS)
-        "SELECT a.k FROM a WHERE a.k > 0 OR EXISTS (SELECT 1 FROM b WHERE a.k = b.k)",
+        // Non-equi mark join without equi-join keys
+        "SELECT a.k FROM a WHERE a.k > 0 OR EXISTS (SELECT 1 FROM b WHERE a.v < b.v)",
+        // Correlated null-aware mark join
+        "SELECT a.k FROM a WHERE a.k > 0 OR a.k NOT IN (SELECT b.k FROM b WHERE b.v = a.v)",
         // Non-equi outer / semi join without equi-join keys
         "SELECT a.k, b.v FROM a LEFT JOIN b ON a.v < b.v",
         "SELECT a.k FROM a WHERE EXISTS (SELECT 1 FROM b WHERE a.v < b.v)",
@@ -5472,5 +5474,732 @@ async fn concurrent_independent_builds_short_circuit_and_narrow_payload_parity()
         metric(null_plan.as_ref(), "join_null_aware_short_circuits"),
         1
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn left_mark_or_exists_stacked_filter_and_both_build_sides_parity() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("k", DataType::Int32, true),
+        Field::new("v", DataType::Int32, true),
+        Field::new("flag", DataType::Int32, false),
+    ]));
+
+    // Small table (12 rows) with NULL keys, duplicate keys, and edge flags
+    let small_batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from((0..12).collect::<Vec<_>>())),
+            Arc::new(Int32Array::from(vec![
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(4),
+                Some(5),
+                None,
+                Some(2),
+                Some(6),
+                Some(7),
+                None,
+                Some(8),
+                Some(9),
+            ])),
+            Arc::new(Int32Array::from(vec![
+                Some(10),
+                Some(20),
+                Some(30),
+                Some(40),
+                Some(50),
+                Some(60),
+                Some(5),
+                Some(100),
+                None,
+                None,
+                Some(80),
+                Some(15),
+            ])),
+            Arc::new(Int32Array::from(vec![0, 1, 0, 1, 0, 1, 0, 0, 1, 0, 0, 1])),
+        ],
+    )?;
+
+    // Large table (60 rows across 4 partitions) with duplicate keys so chains
+    // span multiple small batches (batch_size = 2) when evaluating Join::filter.
+    let mut big_parts = Vec::new();
+    for p in 0..4i32 {
+        let mut ids = Vec::new();
+        let mut ks = Vec::new();
+        let mut vs = Vec::new();
+        let mut flags = Vec::new();
+        for i in 0..15i32 {
+            let g = p * 15 + i;
+            ids.push(g);
+            ks.push(if g % 9 == 0 { None } else { Some((g % 10) + 1) });
+            vs.push(if g % 11 == 0 {
+                None
+            } else {
+                Some((g % 7) * 15)
+            });
+            flags.push(i32::from(g % 4 == 0));
+        }
+        big_parts.push(vec![RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(ids)),
+                Arc::new(Int32Array::from(ks)),
+                Arc::new(Int32Array::from(vs)),
+                Arc::new(Int32Array::from(flags)),
+            ],
+        )?]);
+    }
+
+    // Second subquery table for stacked `EXISTS (...) OR EXISTS (...)` (q10/q35 pattern)
+    let sub2_batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(vec![100, 101, 102, 103, 104])),
+            Arc::new(Int32Array::from(vec![
+                Some(3),
+                Some(5),
+                Some(8),
+                None,
+                Some(10),
+            ])),
+            Arc::new(Int32Array::from(vec![
+                Some(50),
+                Some(10),
+                Some(90),
+                Some(1),
+                Some(20),
+            ])),
+            Arc::new(Int32Array::from(vec![0, 1, 0, 1, 0])),
+        ],
+    )?;
+
+    let empty_table = Arc::new(MemTable::try_new(Arc::clone(&schema), vec![vec![]])?);
+    let all_null_batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(vec![1, 2, 3])),
+            Arc::new(Int32Array::from(vec![None, None, None])),
+            Arc::new(Int32Array::from(vec![Some(10), Some(20), Some(30)])),
+            Arc::new(Int32Array::from(vec![1, 0, 1])),
+        ],
+    )?;
+
+    // Use tiny batch_size = 2 to exercise multi-chunk hash chain continuation!
+    let stock = stock_context(4, 2);
+    let native = morsel_context(4, 2, MorselMode::Required, false);
+
+    for ctx in [&stock, &native] {
+        ctx.register_table(
+            "small_t",
+            Arc::new(MemTable::try_new(
+                Arc::clone(&schema),
+                vec![vec![small_batch.clone()]],
+            )?),
+        )?;
+        ctx.register_table(
+            "big_t",
+            Arc::new(MemTable::try_new(Arc::clone(&schema), big_parts.clone())?),
+        )?;
+        ctx.register_table(
+            "sub2",
+            Arc::new(MemTable::try_new(
+                Arc::clone(&schema),
+                vec![vec![sub2_batch.clone()]],
+            )?),
+        )?;
+        ctx.register_table("empty_t", Arc::clone(&empty_table) as _)?;
+        ctx.register_table(
+            "all_null_t",
+            Arc::new(MemTable::try_new(
+                Arc::clone(&schema),
+                vec![vec![all_null_batch.clone()]],
+            )?),
+        )?;
+    }
+
+    let queries = [
+        // ProbeMark (large left, small right) equi-only
+        "SELECT b.id, b.k FROM big_t b WHERE b.flag = 1 OR EXISTS (SELECT 1 FROM small_t s WHERE s.k = b.k)",
+        // BuildMark (small left, large right) equi-only
+        "SELECT s.id, s.k FROM small_t s WHERE s.flag = 1 OR EXISTS (SELECT 1 FROM big_t b WHERE b.k = s.k)",
+        // Stacked disjunctive EXISTS OR EXISTS (TPC-DS q10 / q35 pattern) - both orientations
+        "SELECT b.id, b.k FROM big_t b WHERE EXISTS (SELECT 1 FROM small_t s WHERE s.k = b.k) OR EXISTS (SELECT 1 FROM sub2 u WHERE u.k = b.k)",
+        "SELECT s.id, s.k FROM small_t s WHERE EXISTS (SELECT 1 FROM big_t b WHERE b.k = s.k) OR EXISTS (SELECT 1 FROM sub2 u WHERE u.k = s.k)",
+        // Residual Join::filter with duplicate-key chains on BOTH ProbeMark and BuildMark
+        "SELECT b.id, b.k, b.v FROM big_t b WHERE b.flag = 1 OR EXISTS (SELECT 1 FROM small_t s WHERE s.k = b.k AND s.v > b.v)",
+        "SELECT s.id, s.k, s.v FROM small_t s WHERE s.flag = 1 OR EXISTS (SELECT 1 FROM big_t b WHERE b.k = s.k AND b.v > s.v)",
+        // Stacked EXISTS OR EXISTS with residual filters
+        "SELECT b.id FROM big_t b WHERE EXISTS (SELECT 1 FROM small_t s WHERE s.k = b.k AND s.v >= b.v) OR EXISTS (SELECT 1 FROM sub2 u WHERE u.k = b.k AND u.v > b.v)",
+        // Negated disjunctive EXISTS (`flag = 1 OR NOT EXISTS (...)`)
+        "SELECT b.id, b.k FROM big_t b WHERE b.flag = 1 OR NOT EXISTS (SELECT 1 FROM small_t s WHERE s.k = b.k)",
+        "SELECT s.id, s.k FROM small_t s WHERE s.flag = 1 OR NOT EXISTS (SELECT 1 FROM big_t b WHERE b.k = s.k)",
+        // Empty subquery side (ProbeMark empty build fast path)
+        "SELECT b.id, b.k FROM big_t b WHERE b.flag = 1 OR EXISTS (SELECT 1 FROM empty_t e WHERE e.k = b.k)",
+        "SELECT b.id, b.k FROM big_t b WHERE b.flag = 1 OR NOT EXISTS (SELECT 1 FROM empty_t e WHERE e.k = b.k)",
+        // Empty outer side
+        "SELECT e.id, e.k FROM empty_t e WHERE e.flag = 1 OR EXISTS (SELECT 1 FROM big_t b WHERE b.k = e.k)",
+        // All-NULL subquery side & all-NULL outer side
+        "SELECT b.id, b.k FROM big_t b WHERE b.flag = 1 OR EXISTS (SELECT 1 FROM all_null_t n WHERE n.k = b.k)",
+        "SELECT n.id, n.k FROM all_null_t n WHERE n.flag = 1 OR EXISTS (SELECT 1 FROM big_t b WHERE b.k = n.k)",
+        // Count-only (empty projection) over LeftMark
+        "SELECT COUNT(*) FROM big_t b WHERE b.flag = 1 OR EXISTS (SELECT 1 FROM small_t s WHERE s.k = b.k)",
+        "SELECT COUNT(*) FROM small_t s WHERE s.flag = 1 OR EXISTS (SELECT 1 FROM big_t b WHERE b.k = s.k)",
+    ];
+
+    let mut saw_probe_mark = false;
+    let mut saw_build_mark = false;
+    for sql in queries {
+        let (plan, _) = assert_native_parity(&stock, &native, sql).await?;
+        let text = displayable(plan.as_ref()).indent(true).to_string();
+        if text.contains("type=LeftMark") {
+            if text.contains("build=Right") {
+                saw_probe_mark = true;
+            }
+            if text.contains("build=Left") {
+                saw_build_mark = true;
+            }
+        }
+    }
+    assert!(
+        saw_probe_mark,
+        "expected at least one ProbeMark (build=Right) plan"
+    );
+    assert!(
+        saw_build_mark,
+        "expected at least one BuildMark (build=Left) plan"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn left_mark_null_aware_in_and_not_in_three_valued_logic_parity() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("k", DataType::Int32, true),
+        Field::new("s", DataType::Utf8, true),
+        Field::new("flag", DataType::Boolean, true),
+    ]));
+
+    let outer = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(vec![1, 2, 3, 4, 5, 6, 7, 8])),
+            Arc::new(Int32Array::from(vec![
+                Some(1),
+                Some(2),
+                Some(99),
+                None,
+                Some(1),
+                Some(99),
+                None,
+                Some(3),
+            ])),
+            Arc::new(StringArray::from(vec![
+                Some("a"),
+                Some("b"),
+                Some("z"),
+                None,
+                Some("a"),
+                Some("z"),
+                None,
+                Some("c"),
+            ])),
+            Arc::new(BooleanArray::from(vec![
+                Some(false),
+                Some(false),
+                Some(false),
+                Some(false),
+                Some(true),
+                Some(true),
+                Some(true),
+                None,
+            ])),
+        ],
+    )?;
+
+    let sub_no_null = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(vec![1, 2])),
+            Arc::new(Int32Array::from(vec![Some(1), Some(2)])),
+            Arc::new(StringArray::from(vec![Some("a"), Some("b")])),
+            Arc::new(BooleanArray::from(vec![Some(true), Some(true)])),
+        ],
+    )?;
+
+    let sub_with_null = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(vec![1, 2, 3])),
+            Arc::new(Int32Array::from(vec![Some(1), Some(2), None])),
+            Arc::new(StringArray::from(vec![Some("a"), Some("b"), None])),
+            Arc::new(BooleanArray::from(vec![Some(true), Some(true), Some(true)])),
+        ],
+    )?;
+
+    let sub_only_null = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(vec![1, 2])),
+            Arc::new(Int32Array::from(vec![None, None])),
+            Arc::new(StringArray::from(vec![None::<&str>, None])),
+            Arc::new(BooleanArray::from(vec![Some(true), Some(true)])),
+        ],
+    )?;
+
+    let sub_empty = Arc::new(MemTable::try_new(Arc::clone(&schema), vec![vec![]])?);
+
+    let stock = stock_context(4, 3);
+    let native = morsel_context(4, 3, MorselMode::Required, false);
+
+    for ctx in [&stock, &native] {
+        ctx.register_table(
+            "outer_t",
+            Arc::new(MemTable::try_new(
+                Arc::clone(&schema),
+                vec![vec![outer.clone()]],
+            )?),
+        )?;
+        ctx.register_table(
+            "sub_no_null",
+            Arc::new(MemTable::try_new(
+                Arc::clone(&schema),
+                vec![vec![sub_no_null.clone()]],
+            )?),
+        )?;
+        ctx.register_table(
+            "sub_with_null",
+            Arc::new(MemTable::try_new(
+                Arc::clone(&schema),
+                vec![vec![sub_with_null.clone()]],
+            )?),
+        )?;
+        ctx.register_table(
+            "sub_only_null",
+            Arc::new(MemTable::try_new(
+                Arc::clone(&schema),
+                vec![vec![sub_only_null.clone()]],
+            )?),
+        )?;
+        ctx.register_table("sub_empty", Arc::clone(&sub_empty) as _)?;
+    }
+
+    for sub in ["sub_no_null", "sub_with_null", "sub_only_null", "sub_empty"] {
+        // TPC-DS q45 pattern: `flag OR k IN (SELECT k FROM sub)`
+        let q_or_in =
+            format!("SELECT id, k FROM outer_t WHERE flag OR k IN (SELECT k FROM {sub})");
+        assert_native_parity(&stock, &native, &q_or_in).await?;
+
+        // Utf8 key (like TPC-DS q45 `i_item_id IN (...)`)
+        let q_or_in_str =
+            format!("SELECT id, s FROM outer_t WHERE flag OR s IN (SELECT s FROM {sub})");
+        assert_native_parity(&stock, &native, &q_or_in_str).await?;
+
+        // `flag OR k NOT IN (SELECT k FROM sub)` — directly distinguishes FALSE vs NULL!
+        let q_or_not_in = format!(
+            "SELECT id, k FROM outer_t WHERE flag OR k NOT IN (SELECT k FROM {sub})"
+        );
+        assert_native_parity(&stock, &native, &q_or_not_in).await?;
+
+        // `NOT (flag OR k IN (SELECT k FROM sub))` — directly tests 3-valued UNKNOWN!
+        let q_neg = format!(
+            "SELECT id, k FROM outer_t WHERE NOT (flag OR k IN (SELECT k FROM {sub}))"
+        );
+        assert_native_parity(&stock, &native, &q_neg).await?;
+
+        // Direct mark inspection in SELECT via CASE (exposes TRUE vs FALSE vs NULL)
+        let q_case = format!(
+            "SELECT id, CASE WHEN k IN (SELECT k FROM {sub}) THEN 'T' \
+             WHEN NOT (k IN (SELECT k FROM {sub})) THEN 'F' ELSE 'U' END AS m \
+             FROM outer_t"
+        );
+        assert_native_parity(&stock, &native, &q_case).await?;
+    }
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_left_and_right_mark_logical_plan_parity() -> Result<()> {
+    use datafusion::common::NullEquality;
+    use datafusion::logical_expr::{LogicalPlanBuilder, col};
+
+    let l_schema = Arc::new(Schema::new(vec![
+        Field::new("lk", DataType::Int32, true),
+        Field::new("lv", DataType::Int32, false),
+    ]));
+    let r_schema = Arc::new(Schema::new(vec![
+        Field::new("rk", DataType::Int32, true),
+        Field::new("rv", DataType::Int32, false),
+    ]));
+
+    let l_batch = RecordBatch::try_new(
+        Arc::clone(&l_schema),
+        vec![
+            Arc::new(Int32Array::from(vec![
+                Some(1),
+                Some(2),
+                Some(3),
+                None,
+                Some(2),
+            ])),
+            Arc::new(Int32Array::from(vec![10, 20, 30, 40, 5])),
+        ],
+    )?;
+    let r_batch = RecordBatch::try_new(
+        Arc::clone(&r_schema),
+        vec![
+            Arc::new(Int32Array::from(vec![Some(2), Some(4), None])),
+            Arc::new(Int32Array::from(vec![15, 25, 35])),
+        ],
+    )?;
+
+    let stock = stock_context(2, 2);
+    let native = morsel_context(2, 2, MorselMode::Required, false);
+
+    for ctx in [&stock, &native] {
+        ctx.register_table(
+            "l",
+            Arc::new(MemTable::try_new(
+                Arc::clone(&l_schema),
+                vec![vec![l_batch.clone()]],
+            )?),
+        )?;
+        ctx.register_table(
+            "r",
+            Arc::new(MemTable::try_new(
+                Arc::clone(&r_schema),
+                vec![vec![r_batch.clone()]],
+            )?),
+        )?;
+    }
+
+    let cases: Vec<(JoinType, NullEquality, bool, bool)> = vec![
+        (
+            JoinType::LeftMark,
+            NullEquality::NullEqualsNothing,
+            false,
+            false,
+        ),
+        (
+            JoinType::LeftMark,
+            NullEquality::NullEqualsNull,
+            false,
+            false,
+        ),
+        (
+            JoinType::LeftMark,
+            NullEquality::NullEqualsNothing,
+            true,
+            false,
+        ),
+        (
+            JoinType::LeftMark,
+            NullEquality::NullEqualsNothing,
+            false,
+            true,
+        ),
+        (
+            JoinType::RightMark,
+            NullEquality::NullEqualsNothing,
+            false,
+            false,
+        ),
+        (
+            JoinType::RightMark,
+            NullEquality::NullEqualsNull,
+            false,
+            false,
+        ),
+        (
+            JoinType::RightMark,
+            NullEquality::NullEqualsNothing,
+            false,
+            true,
+        ),
+    ];
+
+    async fn build_mark_plan(
+        ctx: &SessionContext,
+        join_type: JoinType,
+        null_eq: NullEquality,
+        null_aware: bool,
+        with_filter: bool,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let l_df = ctx.table("l").await?;
+        let r_df = ctx.table("r").await?;
+        let filter = with_filter.then(|| col("l.lv").gt(col("r.rv")));
+        let mut plan = LogicalPlanBuilder::from(l_df.into_unoptimized_plan())
+            .join_detailed_with_options(
+                r_df.into_unoptimized_plan(),
+                join_type,
+                (vec!["l.lk"], vec!["r.rk"]),
+                filter,
+                null_eq,
+                null_aware,
+            )?
+            .build()?;
+        plan = ctx.state().optimize(&plan)?;
+        ctx.state().create_physical_plan(&plan).await
+    }
+
+    for (join_type, null_eq, null_aware, with_filter) in cases {
+        let stock_plan =
+            build_mark_plan(&stock, join_type, null_eq, null_aware, with_filter).await?;
+        let expected = collect(stock_plan, stock.task_ctx()).await?;
+
+        let native_plan =
+            build_mark_plan(&native, join_type, null_eq, null_aware, with_filter).await?;
+        assert_eq!(
+            native_plan.name(),
+            "MorselExec",
+            "expected MorselExec for ({join_type:?}, {null_eq:?}, null_aware={null_aware}, filter={with_filter})"
+        );
+        let actual = collect(native_plan, native.task_ctx()).await?;
+        assert_eq!(
+            sorted_rows(&actual)?,
+            sorted_rows(&expected)?,
+            "mismatch for ({join_type:?}, {null_eq:?}, null_aware={null_aware}, filter={with_filter})"
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn left_mark_parquet_dynamic_filter_safety() -> Result<()> {
+    // Large Parquet probe table with keys 0..5000 across 5 row groups;
+    // small Parquet build table with keys 0..10 only.
+    // On a LeftMark join (`flag = 1 OR EXISTS (...)` / `flag = 1 OR k IN (...)`),
+    // probe rows with keys 10..5000 MUST NOT be pruned by dynamic join filters!
+    let probe_schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, true),
+        Field::new("flag", DataType::Int32, false),
+    ]));
+    let build_schema =
+        Arc::new(Schema::new(vec![Field::new("bk", DataType::Int64, true)]));
+
+    let probe_batches: Vec<RecordBatch> = (0..5i64)
+        .map(|rg| {
+            let start = rg * 1000;
+            let ks: Vec<Option<i64>> = (start..start + 1000)
+                .map(|v| if v % 250 == 0 { None } else { Some(v) })
+                .collect();
+            let flags: Vec<i32> = (start..start + 1000)
+                .map(|v| i32::from(v % 10 == 0))
+                .collect();
+            RecordBatch::try_new(
+                Arc::clone(&probe_schema),
+                vec![
+                    Arc::new(Int64Array::from(ks)),
+                    Arc::new(Int32Array::from(flags)),
+                ],
+            )
+            .unwrap()
+        })
+        .collect();
+    let build_batch = RecordBatch::try_new(
+        Arc::clone(&build_schema),
+        vec![Arc::new(Int64Array::from(
+            (0..10i64).map(Some).collect::<Vec<_>>(),
+        ))],
+    )?;
+
+    let probe_dir = write_parquet_files(&probe_batches, 2, 500)?;
+    let build_dir = write_parquet_files(&[build_batch], 1, 100)?;
+
+    let stock = stock_context(4, 256);
+    let native = morsel_context(4, 256, MorselMode::Required, true);
+
+    for ctx in [&stock, &native] {
+        ctx.register_parquet(
+            "p",
+            probe_dir.path().to_str().unwrap(),
+            ParquetReadOptions::default(),
+        )
+        .await?;
+        ctx.register_parquet(
+            "b",
+            build_dir.path().to_str().unwrap(),
+            ParquetReadOptions::default(),
+        )
+        .await?;
+    }
+
+    for sql in [
+        "SELECT COUNT(*), SUM(k) FROM p WHERE p.flag = 1 OR EXISTS (SELECT 1 FROM b WHERE b.bk = p.k)",
+        "SELECT COUNT(*), SUM(k) FROM p WHERE p.flag = 1 OR p.k IN (SELECT b.bk FROM b)",
+        "SELECT COUNT(*), SUM(k) FROM p WHERE p.flag = 1 OR p.k NOT IN (SELECT b.bk FROM b)",
+    ] {
+        let (plan, _) = assert_native_parity(&stock, &native, sql).await?;
+        assert_eq!(
+            metric(plan.as_ref(), "join_dynamic_filters_pushed"),
+            0,
+            "LeftMark ProbeMark must never push dynamic join filters onto probe scan: {sql}"
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn left_mark_radix_spill_and_bnl_skew_parity() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, true),
+        Field::new("v", DataType::Int64, false),
+        Field::new("pad", DataType::Utf8, false),
+        Field::new("flag", DataType::Int32, false),
+    ]));
+
+    let make_side = |rows: usize,
+                     key_mod: i64,
+                     include_nulls: bool,
+                     pad_len: usize|
+     -> Result<Vec<Vec<RecordBatch>>> {
+        let pad_str = "x".repeat(pad_len);
+        let num_parts = 4usize;
+        let per = rows / num_parts;
+        let mut parts = Vec::with_capacity(num_parts);
+        for p in 0..num_parts {
+            let mut ks = Vec::with_capacity(per);
+            let mut vs = Vec::with_capacity(per);
+            let mut pads = Vec::with_capacity(per);
+            let mut flags = Vec::with_capacity(per);
+            for i in 0..per {
+                let g = (p * per + i) as i64;
+                ks.push(if include_nulls && g % 23 == 0 {
+                    None
+                } else {
+                    Some(g % key_mod)
+                });
+                vs.push(g % 50);
+                pads.push(pad_str.as_str());
+                flags.push(i32::from(g % 7 == 0));
+            }
+            parts.push(vec![RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(ks)),
+                    Arc::new(Int64Array::from(vs)),
+                    Arc::new(StringArray::from(pads)),
+                    Arc::new(Int32Array::from(flags)),
+                ],
+            )?]);
+        }
+        Ok(parts)
+    };
+
+    // High-cardinality tables that exceed RADIX_JOIN_THRESHOLD_ROWS and spill under tight pool.
+    let big_a = Arc::new(MemTable::try_new(
+        Arc::clone(&schema),
+        make_side(24_000, 18_000, true, 64)?,
+    )?);
+    let big_b_no_null = Arc::new(MemTable::try_new(
+        Arc::clone(&schema),
+        make_side(20_000, 15_000, false, 64)?,
+    )?);
+    let big_b_with_null = Arc::new(MemTable::try_new(
+        Arc::clone(&schema),
+        make_side(20_000, 15_000, true, 64)?,
+    )?);
+    // Heavily skewed table (all rows share key=1 or key=2) to exercise BNL slice fallback!
+    let skew_a = Arc::new(MemTable::try_new(
+        Arc::clone(&schema),
+        make_side(4_000, 3, true, 128)?,
+    )?);
+    let skew_b = Arc::new(MemTable::try_new(
+        Arc::clone(&schema),
+        make_side(6_000, 2, false, 128)?,
+    )?);
+
+    let stock = stock_context(4, 1024);
+    for (name, tbl) in [
+        ("big_a", &big_a),
+        ("big_b_no_null", &big_b_no_null),
+        ("big_b_with_null", &big_b_with_null),
+        ("skew_a", &skew_a),
+        ("skew_b", &skew_b),
+    ] {
+        stock.register_table(name, Arc::clone(tbl) as _)?;
+    }
+
+    let spill_cases: &[(&str, usize)] = &[
+        // ProbeMark equi-only (big_b smaller -> build=Right)
+        (
+            "SELECT COUNT(*), SUM(a.v) FROM big_a a WHERE a.flag = 1 OR EXISTS (SELECT 1 FROM big_b_no_null b WHERE b.k = a.k)",
+            768 * 1024,
+        ),
+        // ProbeMark with residual Join::filter
+        (
+            "SELECT COUNT(*), SUM(a.v) FROM big_a a WHERE a.flag = 1 OR EXISTS (SELECT 1 FROM big_b_no_null b WHERE b.k = a.k AND b.v > a.v)",
+            768 * 1024,
+        ),
+        // BuildMark (big_b_no_null smaller -> build=Left) with NULL build keys & residual filter
+        (
+            "SELECT COUNT(*), SUM(b.v) FROM big_b_with_null b WHERE b.flag = 1 OR EXISTS (SELECT 1 FROM big_a a WHERE a.k = b.k AND a.v > b.v)",
+            768 * 1024,
+        ),
+        // Null-aware ProbeMark WITHOUT NULL build keys
+        (
+            "SELECT COUNT(*), SUM(a.v) FROM big_a a WHERE a.flag = 1 OR a.k NOT IN (SELECT b.k FROM big_b_no_null b)",
+            768 * 1024,
+        ),
+        // Null-aware ProbeMark WITH NULL build keys
+        (
+            "SELECT COUNT(*), SUM(a.v) FROM big_a a WHERE a.flag = 1 OR a.k NOT IN (SELECT b.k FROM big_b_with_null b)",
+            768 * 1024,
+        ),
+        // Heavily skewed ProbeMark & BuildMark forcing BNL slice fallback
+        (
+            "SELECT COUNT(*), SUM(a.v) FROM skew_a a WHERE a.flag = 1 OR EXISTS (SELECT 1 FROM skew_b b WHERE b.k = a.k AND b.v > a.v)",
+            256 * 1024,
+        ),
+        (
+            "SELECT COUNT(*), SUM(b.v) FROM skew_b b WHERE b.flag = 1 OR EXISTS (SELECT 1 FROM skew_a a WHERE a.k = b.k AND a.v > b.v)",
+            256 * 1024,
+        ),
+    ];
+
+    for &(sql, pool_bytes) in spill_cases {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(pool_bytes));
+        let spill_dir = TempDir::new()?;
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool))
+            .with_temp_file_path(spill_dir.path())
+            .build_arc()?;
+        let mut cfg = SessionConfig::new()
+            .with_target_partitions(4)
+            .with_batch_size(1024);
+        cfg.options_mut().execution.morsel_mode = MorselMode::Required;
+        let state = SessionStateBuilder::new_with_default_features()
+            .with_config(cfg)
+            .with_runtime_env(runtime)
+            .with_query_planner(Arc::new(MorselQueryPlanner::new(
+                NonZeroUsize::new(4).unwrap(),
+            )))
+            .build();
+        let native = SessionContext::new_with_state(state);
+        for (name, tbl) in [
+            ("big_a", &big_a),
+            ("big_b_no_null", &big_b_no_null),
+            ("big_b_with_null", &big_b_with_null),
+            ("skew_a", &skew_a),
+            ("skew_b", &skew_b),
+        ] {
+            native.register_table(name, Arc::clone(tbl) as _)?;
+        }
+
+        let (plan, _) = assert_native_parity(&stock, &native, sql).await?;
+        let spills = plan.metrics().and_then(|m| m.spill_count()).unwrap_or(0);
+        assert!(
+            spills > 0,
+            "expected spill_count > 0 for `{sql}` with pool={pool_bytes}"
+        );
+        assert_eq!(pool.reserved(), 0, "memory leak after spill for `{sql}`");
+    }
+
     Ok(())
 }
