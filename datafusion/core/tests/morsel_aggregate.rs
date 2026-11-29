@@ -1113,15 +1113,6 @@ async fn unsupported_aggregates_reject_in_required_and_fallback_in_prefer() -> R
             "SELECT k, COUNT(*) FILTER (WHERE v > 10) FROM t GROUP BY k",
             "FILTER",
         ),
-        (
-            "SELECT k, SUM(v) FROM t GROUP BY GROUPING SETS ((k), ())",
-            "GROUPING SETS",
-        ),
-        (
-            "SELECT k, SUM(v) FROM t GROUP BY ROLLUP(k)",
-            "GROUPING SETS",
-        ),
-        ("SELECT k, SUM(v) FROM t GROUP BY CUBE(k)", "GROUPING SETS"),
         ("SELECT MEDIAN(v) FROM t", "median"),
         ("SELECT k, ARRAY_AGG(v) FROM t GROUP BY k", "array_agg"),
         ("SELECT custom_sum(v) FROM t", "custom_sum"),
@@ -3565,5 +3556,470 @@ async fn stddev_and_variance_radix_spill_parity() -> Result<()> {
         "memory leak after stddev/variance spill"
     );
     assert_float_batch_parity(&expected, &actual, 1e-11, "stddev_variance_spill")?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn grouping_sets_rollup_cube_parity() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("a", DataType::Utf8, true),
+        Field::new("b", DataType::Int32, true),
+        Field::new("c", DataType::Utf8, true),
+        Field::new("v", DataType::Int64, true),
+        Field::new("f", DataType::Float64, true),
+    ]));
+    let batch1 = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(StringArray::from(vec![
+                Some("x"),
+                Some("x"),
+                Some("y"),
+                None,
+                Some("x"),
+                None,
+            ])),
+            Arc::new(Int32Array::from(vec![
+                Some(1),
+                Some(2),
+                Some(1),
+                Some(1),
+                None,
+                None,
+            ])),
+            Arc::new(StringArray::from(vec![
+                Some("p"),
+                Some("q"),
+                Some("p"),
+                Some("q"),
+                Some("p"),
+                None,
+            ])),
+            Arc::new(Int64Array::from(vec![
+                Some(10),
+                Some(20),
+                Some(30),
+                Some(40),
+                None,
+                Some(50),
+            ])),
+            Arc::new(Float64Array::from(vec![
+                Some(1.5),
+                Some(2.5),
+                Some(3.5),
+                None,
+                Some(5.5),
+                Some(6.5),
+            ])),
+        ],
+    )?;
+    let batch2 = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(StringArray::from(vec![
+                Some("x"),
+                Some("y"),
+                None,
+                Some("z"),
+            ])),
+            Arc::new(Int32Array::from(vec![Some(1), None, Some(2), Some(3)])),
+            Arc::new(StringArray::from(vec![
+                Some("q"),
+                Some("p"),
+                None,
+                Some("r"),
+            ])),
+            Arc::new(Int64Array::from(vec![
+                Some(15),
+                Some(25),
+                Some(35),
+                Some(45),
+            ])),
+            Arc::new(Float64Array::from(vec![
+                Some(1.0),
+                Some(2.0),
+                Some(3.0),
+                Some(4.0),
+            ])),
+        ],
+    )?;
+    let table = Arc::new(MemTable::try_new(
+        Arc::clone(&schema),
+        vec![vec![batch1], vec![batch2]],
+    )?);
+
+    let stock =
+        SessionContext::new_with_config(SessionConfig::new().with_target_partitions(2));
+    stock.register_table("t", Arc::clone(&table) as _)?;
+
+    let mut cfg = SessionConfig::new().with_target_partitions(2);
+    cfg.options_mut().execution.morsel_mode = datafusion::config::MorselMode::Required;
+    let native = morsel_context_with_config(4, cfg);
+    native.register_table("t", Arc::clone(&table) as _)?;
+
+    for sql in [
+        "SELECT a, b, COUNT(*), SUM(v), AVG(f) FROM t GROUP BY ROLLUP(a, b)",
+        "SELECT a, b, GROUPING(a) AS ga, GROUPING(b) AS gb, GROUPING(a, b) AS gab, GROUPING(b, a) AS gba, COUNT(*), SUM(v) FROM t GROUP BY ROLLUP(a, b) ORDER BY gab, a, b",
+        "SELECT a, b, c, GROUPING(a, b, c) AS gid, COUNT(*), COUNT(v), SUM(v), MIN(v), MAX(v) FROM t GROUP BY CUBE(a, b, c)",
+        "SELECT a, b, GROUPING(a), GROUPING(b), SUM(v), COUNT(*) FROM t GROUP BY GROUPING SETS ((a, b), (a), (b), ())",
+        "SELECT a, b, GROUPING(a, b), COUNT(*), SUM(v) FROM t GROUP BY GROUPING SETS ((a, b), (a), (a), (), ())",
+        "SELECT a, b, COUNT(DISTINCT c), SUM(v) FROM t GROUP BY ROLLUP(a, b) HAVING COUNT(*) >= 1 ORDER BY a, b",
+        "SELECT a, b, GROUPING(a) AS ga, SUM(v) FROM t GROUP BY CUBE(a, b) HAVING GROUPING(a) = 1 OR SUM(v) > 20",
+        "SELECT a, b, c, SUM(v) FROM t GROUP BY a, ROLLUP(b, c)",
+        "SELECT a, b, SUM(v) FROM t GROUP BY ROLLUP(a), ROLLUP(b)",
+        "SELECT COUNT(*), SUM(v), AVG(f) FROM t GROUP BY GROUPING SETS (())",
+        "SELECT COUNT(*), SUM(v) FROM t GROUP BY GROUPING SETS ((), ())",
+        "SELECT a, b, GROUPING(a, b) FROM t GROUP BY ROLLUP(a, b)",
+        "SELECT a || '_s' AS a2, b + 1 AS b2, GROUPING(a || '_s', b + 1), COUNT(*), SUM(v) FROM t GROUP BY ROLLUP(a || '_s', b + 1)",
+        "SELECT a, b, COUNT(*), COUNT(v), SUM(v), AVG(f), SUM(f), STDDEV_SAMP(f), VAR_POP(f) FROM t GROUP BY ROLLUP(a, b) ORDER BY a, b LIMIT 5",
+        "SELECT a, b, COUNT(*) FROM t GROUP BY GROUPING SETS ((a), (b)) LIMIT 3",
+    ] {
+        let plan = physical(&native, sql).await?;
+        assert_eq!(plan.name(), "MorselExec", "{sql}");
+        let actual = collect(plan, native.task_ctx()).await?;
+        let expected = stock.sql(sql).await?.collect().await?;
+        if sql.ends_with("LIMIT 3") {
+            let actual_rows: usize = actual.iter().map(RecordBatch::num_rows).sum();
+            let expected_rows: usize = expected.iter().map(RecordBatch::num_rows).sum();
+            assert_eq!(actual_rows, expected_rows, "{sql}");
+        } else {
+            assert_float_batch_parity(&expected, &actual, 1e-12, sql)?;
+        }
+    }
+
+    // Decimal128 + shared SUM/AVG CSE (#208) + >8 grouping columns (UInt16 __grouping_id)
+    // + 8 columns with duplicate (8 + 1 ordinal bit = 9 bits -> UInt16).
+    let wide_schema = Arc::new(Schema::new(vec![
+        Field::new("c1", DataType::Int32, true),
+        Field::new("c2", DataType::Int32, true),
+        Field::new("c3", DataType::Int32, true),
+        Field::new("c4", DataType::Int32, true),
+        Field::new("c5", DataType::Int32, true),
+        Field::new("c6", DataType::Int32, true),
+        Field::new("c7", DataType::Int32, true),
+        Field::new("c8", DataType::Int32, true),
+        Field::new("c9", DataType::Int32, true),
+        Field::new("d", DataType::Decimal128(15, 2), true),
+    ]));
+    let wide_batch = RecordBatch::try_new(
+        Arc::clone(&wide_schema),
+        vec![
+            Arc::new(Int32Array::from(vec![Some(1), Some(1), None])),
+            Arc::new(Int32Array::from(vec![Some(2), Some(3), Some(2)])),
+            Arc::new(Int32Array::from(vec![Some(3), Some(3), Some(3)])),
+            Arc::new(Int32Array::from(vec![Some(4), None, Some(4)])),
+            Arc::new(Int32Array::from(vec![Some(5), Some(5), Some(5)])),
+            Arc::new(Int32Array::from(vec![Some(6), Some(6), Some(6)])),
+            Arc::new(Int32Array::from(vec![Some(7), Some(7), Some(7)])),
+            Arc::new(Int32Array::from(vec![Some(8), Some(8), Some(8)])),
+            Arc::new(Int32Array::from(vec![Some(9), Some(9), Some(9)])),
+            Arc::new(
+                Decimal128Array::from(vec![Some(1050), Some(2075), None])
+                    .with_precision_and_scale(15, 2)?,
+            ),
+        ],
+    )?;
+    let wide_table = Arc::new(MemTable::try_new(
+        Arc::clone(&wide_schema),
+        vec![vec![wide_batch]],
+    )?);
+    stock.register_table("w", Arc::clone(&wide_table) as _)?;
+    native.register_table("w", Arc::clone(&wide_table) as _)?;
+
+    for sql in [
+        "SELECT c1, c2, c3, c4, c5, c6, c7, c8, c9, GROUPING(c1, c9), SUM(d), AVG(d), COUNT(*), COUNT(d) FROM w GROUP BY ROLLUP(c1, c2, c3, c4, c5, c6, c7, c8, c9)",
+        "SELECT c1, c2, c3, c4, c5, c6, c7, c8, GROUPING(c1, c8), SUM(d) FROM w GROUP BY GROUPING SETS ((c1, c2, c3, c4, c5, c6, c7, c8), (c1), (c1), ())",
+    ] {
+        let plan = physical(&native, sql).await?;
+        assert_eq!(plan.name(), "MorselExec", "{sql}");
+        let actual = collect(plan, native.task_ctx()).await?;
+        let expected = stock.sql(sql).await?.collect().await?;
+        assert_eq!(sorted_rows(&actual)?, sorted_rows(&expected)?, "{sql}");
+    }
+
+    // Stage CSE (#228), UNION ALL + ROLLUP (TPC-DS q05/q14/q77/q80 pattern),
+    // GROUPING() inside CASE/arithmetic, and LEFT JOIN above ROLLUP.
+    let dim_schema = Arc::new(Schema::new(vec![
+        Field::new("da", DataType::Utf8, true),
+        Field::new("tag", DataType::Int32, false),
+    ]));
+    let dim_batch = RecordBatch::try_new(
+        Arc::clone(&dim_schema),
+        vec![
+            Arc::new(StringArray::from(vec![Some("x")])),
+            Arc::new(Int32Array::from(vec![100])),
+        ],
+    )?;
+    let dim_table = Arc::new(MemTable::try_new(
+        Arc::clone(&dim_schema),
+        vec![vec![dim_batch]],
+    )?);
+    stock.register_table("dim", Arc::clone(&dim_table) as _)?;
+    native.register_table("dim", Arc::clone(&dim_table) as _)?;
+
+    for sql in [
+        "WITH r AS (SELECT a, b, GROUPING(a, b) AS g, SUM(v) AS sv FROM t GROUP BY ROLLUP(a, b))
+         SELECT r1.a, r1.b, r1.g, r1.sv, r2.sv AS total_sv
+         FROM r r1 JOIN r r2 ON r1.g = r2.g AND (r1.a = r2.a OR (r1.a IS NULL AND r2.a IS NULL))
+         ORDER BY r1.g, r1.a, r1.b, r2.sv",
+        "WITH r AS (SELECT a, b, GROUPING(a) AS ga, SUM(v) AS sv FROM t GROUP BY ROLLUP(a, b))
+         SELECT r.a, r.b, r.ga, r.sv, d.tag
+         FROM r LEFT JOIN dim d ON r.a = d.da
+         ORDER BY r.ga, r.a, r.b",
+        "SELECT channel, a, GROUPING(channel) + GROUPING(a) AS hier,
+                CASE WHEN GROUPING(a) = 0 THEN channel END AS ch_if_detail,
+                SUM(v) AS total_v, COUNT(*) AS cnt
+         FROM (
+             SELECT 'store' AS channel, a, v FROM t
+             UNION ALL
+             SELECT 'web' AS channel, a, v * 2 AS v FROM t
+         ) u
+         GROUP BY ROLLUP(channel, a)
+         ORDER BY hier DESC, channel, a",
+        "SELECT a, b, GROUPING(a, b), COUNT(*), SUM(v) FROM t WHERE v > 1000000 GROUP BY ROLLUP(a, b)",
+    ] {
+        let plan = physical(&native, sql).await?;
+        assert_eq!(plan.name(), "MorselExec", "{sql}");
+        let actual = collect(Arc::clone(&plan), native.task_ctx()).await?;
+        let expected = stock.sql(sql).await?.collect().await?;
+        assert_eq!(sorted_rows(&actual)?, sorted_rows(&expected)?, "{sql}");
+        assert!(
+            metric(plan.as_ref(), "aggregate_finalizations") >= 1,
+            "expected aggregate_finalizations metric for {sql}"
+        );
+    }
+
+    // Parquet-backed ROLLUP + selective LEFT JOIN verifies dynamic join filter pushdown
+    // does not leak below grouping sets and corrupt subtotal / grand-total rows.
+    let dir = TempDir::new()?;
+    let fact_path = dir.path().join("fact.parquet");
+    let mut writer = ArrowWriter::try_new(
+        File::create(&fact_path)?,
+        Arc::clone(&schema),
+        Some(
+            WriterProperties::builder()
+                .set_max_row_group_row_count(Some(4))
+                .build(),
+        ),
+    )?;
+    let pq_batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(StringArray::from(vec![
+                Some("x"),
+                Some("y"),
+                Some("z"),
+                None,
+            ])),
+            Arc::new(Int32Array::from(vec![Some(1), Some(2), Some(3), Some(4)])),
+            Arc::new(StringArray::from(vec![
+                Some("p"),
+                Some("q"),
+                Some("r"),
+                Some("s"),
+            ])),
+            Arc::new(Int64Array::from(vec![
+                Some(10),
+                Some(20),
+                Some(30),
+                Some(40),
+            ])),
+            Arc::new(Float64Array::from(vec![
+                Some(1.0),
+                Some(2.0),
+                Some(3.0),
+                Some(4.0),
+            ])),
+        ],
+    )?;
+    writer.write(&pq_batch)?;
+    writer.close()?;
+    let fact_str = fact_path.to_str().unwrap();
+    stock
+        .register_parquet("pq_fact", fact_str, ParquetReadOptions::default())
+        .await?;
+    native
+        .register_parquet("pq_fact", fact_str, ParquetReadOptions::default())
+        .await?;
+
+    let pq_sql = "WITH r AS (SELECT a, b, GROUPING(a) AS ga, SUM(v) AS sv FROM pq_fact GROUP BY ROLLUP(a, b))
+                  SELECT r.a, r.b, r.ga, r.sv, d.tag
+                  FROM r LEFT JOIN dim d ON r.a = d.da
+                  ORDER BY r.ga, r.a, r.b";
+    let pq_plan = physical(&native, pq_sql).await?;
+    assert_eq!(pq_plan.name(), "MorselExec");
+    let pq_actual = collect(pq_plan, native.task_ctx()).await?;
+    let pq_expected = stock.sql(pq_sql).await?.collect().await?;
+    assert_eq!(sorted_rows(&pq_actual)?, sorted_rows(&pq_expected)?);
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn grouping_sets_empty_input_parity() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("a", DataType::Utf8, true),
+        Field::new("b", DataType::Int32, false),
+        Field::new("c", DataType::Utf8, true),
+        Field::new("v", DataType::Int64, true),
+        Field::new("f", DataType::Float64, true),
+        Field::new("d", DataType::Decimal128(15, 2), true),
+    ]));
+    let empty_batch = RecordBatch::new_empty(Arc::clone(&schema));
+    let empty_zero_parts =
+        Arc::new(MemTable::try_new(Arc::clone(&schema), vec![vec![]])?);
+    let empty_two_parts = Arc::new(MemTable::try_new(
+        Arc::clone(&schema),
+        vec![vec![empty_batch.clone()], vec![empty_batch]],
+    )?);
+
+    let stock =
+        SessionContext::new_with_config(SessionConfig::new().with_target_partitions(2));
+    stock.register_table("t0", Arc::clone(&empty_zero_parts) as _)?;
+    stock.register_table("t2", Arc::clone(&empty_two_parts) as _)?;
+
+    let mut cfg = SessionConfig::new().with_target_partitions(2);
+    cfg.options_mut().execution.morsel_mode = datafusion::config::MorselMode::Required;
+    let native = morsel_context_with_config(4, cfg);
+    native.register_table("t0", Arc::clone(&empty_zero_parts) as _)?;
+    native.register_table("t2", Arc::clone(&empty_two_parts) as _)?;
+
+    for tbl in ["t0", "t2"] {
+        for tmpl in [
+            "SELECT a, b, GROUPING(a) AS ga, GROUPING(b) AS gb, GROUPING(a, b) AS gab, COUNT(*), COUNT(v), SUM(v), AVG(f), SUM(f), AVG(d), SUM(d), MIN(v), MAX(v), STDDEV_SAMP(f), COUNT(DISTINCT c) FROM __TBL__ GROUP BY ROLLUP(a, b)",
+            "SELECT a, b, GROUPING(a, b), COUNT(*), SUM(v) FROM __TBL__ GROUP BY CUBE(a, b)",
+            "SELECT a, GROUPING(a), COUNT(*), SUM(v) FROM __TBL__ GROUP BY GROUPING SETS ((), (a))",
+            "SELECT a, GROUPING(a), COUNT(*), SUM(v) FROM __TBL__ GROUP BY GROUPING SETS ((), (), (a))",
+            "SELECT COUNT(*), COUNT(v), SUM(v), AVG(f) FROM __TBL__ GROUP BY GROUPING SETS (())",
+            "SELECT COUNT(*), SUM(v) FROM __TBL__ GROUP BY GROUPING SETS ((), ())",
+            "SELECT a, b, GROUPING(a, b), COUNT(*), SUM(v) FROM __TBL__ GROUP BY GROUPING SETS ((a), (b))",
+            "SELECT a, b, COUNT(*), SUM(v) FROM __TBL__ GROUP BY GROUPING SETS ((a, b), (a))",
+            "SELECT a, b, COUNT(*), SUM(v) FROM __TBL__ GROUP BY ROLLUP(a, b) ORDER BY a, b LIMIT 10",
+            "SELECT a, b, COUNT(*) FROM __TBL__ GROUP BY ROLLUP(a, b) HAVING COUNT(*) = 0",
+            "SELECT a, b, COUNT(*) FROM __TBL__ GROUP BY ROLLUP(a, b) HAVING COUNT(*) > 0",
+        ] {
+            let sql = tmpl.replace("__TBL__", tbl);
+            let plan = physical(&native, &sql).await?;
+            assert_eq!(plan.name(), "MorselExec", "{sql}");
+            let actual = collect(plan, native.task_ctx()).await?;
+            let expected = stock.sql(&sql).await?.collect().await?;
+            assert_eq!(sorted_rows(&actual)?, sorted_rows(&expected)?, "{sql}");
+        }
+    }
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn grouping_sets_radix_and_spill_parity() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k1", DataType::Int32, true),
+        Field::new("k2", DataType::Utf8, true),
+        Field::new("c", DataType::Int32, true),
+        Field::new("v", DataType::Int64, true),
+        Field::new("f", DataType::Float64, true),
+    ]));
+
+    // 10_000 distinct (k1, k2) pairs -> >15_000 groups under ROLLUP/CUBE
+    // (exceeds RADIX_TRANSITION_GROUPS), with actual NULLs in both key columns.
+    let mut partitions = Vec::new();
+    let total_rows = 40_000usize;
+    let num_parts = 4usize;
+    let rows_per_part = total_rows / num_parts;
+    for p in 0..num_parts {
+        let mut k1s = Vec::with_capacity(rows_per_part);
+        let mut k2s = Vec::with_capacity(rows_per_part);
+        let mut cs = Vec::with_capacity(rows_per_part);
+        let mut vs = Vec::with_capacity(rows_per_part);
+        let mut fs = Vec::with_capacity(rows_per_part);
+        for i in 0..rows_per_part {
+            let g = p * rows_per_part + i;
+            let k1_val = (g % 250) as i32;
+            let k2_val = (g / 250) % 40;
+            k1s.push((k1_val != 0).then_some(k1_val));
+            k2s.push((k2_val != 0).then(|| format!("g_{k2_val:02}")));
+            cs.push((!g.is_multiple_of(13)).then_some((g % 7) as i32));
+            vs.push((!g.is_multiple_of(9)).then_some((g % 100) as i64 - 30));
+            fs.push((!g.is_multiple_of(11)).then_some(((g % 53) as f64) * 0.5));
+        }
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(k1s)),
+                Arc::new(StringArray::from(k2s)),
+                Arc::new(Int32Array::from(cs)),
+                Arc::new(Int64Array::from(vs)),
+                Arc::new(Float64Array::from(fs)),
+            ],
+        )?;
+        partitions.push(vec![batch]);
+    }
+    let table = Arc::new(MemTable::try_new(Arc::clone(&schema), partitions)?);
+
+    let stock = SessionContext::new_with_config(
+        SessionConfig::new()
+            .with_target_partitions(4)
+            .with_batch_size(4096),
+    );
+    stock.register_table("t", Arc::clone(&table) as _)?;
+
+    for sql in [
+        "SELECT k1, k2, GROUPING(k1) AS g1, GROUPING(k2) AS g2, GROUPING(k1, k2) AS g12, COUNT(*), COUNT(v), SUM(v), AVG(f), STDDEV_SAMP(f) FROM t GROUP BY ROLLUP(k1, k2)",
+        "SELECT k1, k2, GROUPING(k1, k2) AS g12, COUNT(*), COUNT(DISTINCT c), SUM(v) FROM t GROUP BY CUBE(k1, k2)",
+    ] {
+        let expected = stock.sql(sql).await?.collect().await?;
+
+        // 1. In-memory 64-way parallel radix finalization (no spilling).
+        let mut mem_cfg = SessionConfig::new()
+            .with_target_partitions(4)
+            .with_batch_size(4096);
+        mem_cfg.options_mut().execution.morsel_mode =
+            datafusion::config::MorselMode::Required;
+        let native_mem = morsel_context_with_config(4, mem_cfg);
+        native_mem.register_table("t", Arc::clone(&table) as _)?;
+        let mem_plan = physical(&native_mem, sql).await?;
+        assert_eq!(mem_plan.name(), "MorselExec", "{sql}");
+        let mem_actual = collect(Arc::clone(&mem_plan), native_mem.task_ctx()).await?;
+        assert_eq!(
+            mem_plan
+                .metrics()
+                .and_then(|m| m.spill_count())
+                .unwrap_or(0),
+            0,
+            "expected in-memory radix finalize for {sql}"
+        );
+        assert_float_batch_parity(&expected, &mem_actual, 1e-11, sql)?;
+
+        // 2. Tight-memory out-of-core spilling through SpillManager.
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(512 * 1024));
+        let spill_dir = TempDir::new()?;
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool))
+            .with_temp_file_path(spill_dir.path())
+            .build_arc()?;
+        let mut cfg = SessionConfig::new()
+            .with_target_partitions(4)
+            .with_batch_size(4096);
+        cfg.options_mut().execution.morsel_mode =
+            datafusion::config::MorselMode::Required;
+        let state = SessionStateBuilder::new_with_default_features()
+            .with_config(cfg)
+            .with_runtime_env(runtime)
+            .with_query_planner(Arc::new(MorselQueryPlanner::new(
+                NonZeroUsize::new(4).unwrap(),
+            )))
+            .build();
+        let native = SessionContext::new_with_state(state);
+        native.register_table("t", Arc::clone(&table) as _)?;
+
+        let plan = physical(&native, sql).await?;
+        assert_eq!(plan.name(), "MorselExec", "{sql}");
+        let actual = collect(Arc::clone(&plan), native.task_ctx()).await?;
+        let spills = plan.metrics().and_then(|m| m.spill_count()).unwrap_or(0);
+        assert!(spills > 0, "expected spill_count > 0 for {sql}");
+        assert_eq!(pool.reserved(), 0, "memory leak after spill for {sql}");
+        assert_float_batch_parity(&expected, &actual, 1e-11, sql)?;
+    }
+
     Ok(())
 }

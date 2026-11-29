@@ -2600,7 +2600,6 @@ async fn parquet_group_count_high_cardinality_concurrent_oom_error_and_cancellat
         "SELECT k, COUNT(DISTINCT gate), SUM(DISTINCT gate) FROM t GROUP BY k",
         "SELECT k, COUNT(*) FILTER (WHERE gate > 0) FROM t GROUP BY k",
         "SELECT k, MEDIAN(gate) FROM t GROUP BY k",
-        "SELECT k, COUNT(*) FROM t GROUP BY ROLLUP(k)",
     ] {
         let err = required
             .sql(bad_sql)
