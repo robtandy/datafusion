@@ -4020,3 +4020,319 @@ async fn intra_rg_splitting_with_force_bulk_does_not_hang_and_matches_stock() ->
 
     Ok(())
 }
+
+fn sum_metric_tree(plan: &dyn ExecutionPlan, name: &str) -> usize {
+    let self_val = metric(plan, name);
+    let children_val: usize = plan
+        .children()
+        .into_iter()
+        .map(|child| sum_metric_tree(child.as_ref(), name))
+        .sum();
+    self_val + children_val
+}
+
+fn write_wide_like_dataset(
+    dir: &TempDir,
+    num_files: usize,
+    rgs_per_file: usize,
+    rows_per_rg: usize,
+    num_payload_cols: usize,
+    write_page_index: bool,
+    match_every_rg: bool,
+) -> Result<()> {
+    use datafusion::parquet::basic::Compression;
+    use datafusion::parquet::file::properties::EnabledStatistics;
+
+    let mut fields = Vec::with_capacity(num_payload_cols + 1);
+    fields.push(Field::new("url", DataType::Utf8, false));
+    for c in 0..num_payload_cols {
+        fields.push(Field::new(format!("p{c}"), DataType::Utf8, false));
+    }
+    let schema = Arc::new(Schema::new(fields));
+
+    let mut builder = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(rows_per_rg))
+        .set_compression(Compression::UNCOMPRESSED)
+        .set_dictionary_enabled(false);
+    if write_page_index {
+        let page_rows = (rows_per_rg / 16).max(1);
+        builder = builder
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .set_write_batch_size(page_rows)
+            .set_data_page_row_count_limit(page_rows);
+    } else {
+        builder = builder.set_statistics_enabled(EnabledStatistics::Chunk);
+    }
+    let props = builder.build();
+
+    for file_idx in 0..num_files {
+        let total_rows = rgs_per_file * rows_per_rg;
+        let mut urls = Vec::with_capacity(total_rows);
+        for rg_idx in 0..rgs_per_file {
+            let global_rg = file_idx * rgs_per_file + rg_idx;
+            let rg_matches = match_every_rg || global_rg == 0 || global_rg == 13;
+            for r in 0..rows_per_rg {
+                if rg_matches && r == 3 {
+                    urls.push(format!("https://www.google.com/search?q={global_rg}_{r}"));
+                } else {
+                    urls.push(format!("https://example.org/page/{global_rg}/{r}"));
+                }
+            }
+        }
+        let mut arrays: Vec<Arc<dyn Array>> = Vec::with_capacity(num_payload_cols + 1);
+        arrays.push(Arc::new(StringArray::from(urls)));
+        for c in 0..num_payload_cols {
+            let vals: Vec<String> = (0..total_rows)
+                .map(|i| format!("payload_col_{c:02}_f{file_idx:02}_r{i:06}_padding_0123456789abcdef"))
+                .collect();
+            arrays.push(Arc::new(StringArray::from(vals)));
+        }
+        let batch = RecordBatch::try_new(Arc::clone(&schema), arrays)?;
+        let mut writer = ArrowWriter::try_new(
+            File::create(dir.path().join(format!("wide_{file_idx}.parquet")))?,
+            Arc::clone(&schema),
+            Some(props.clone()),
+        )?;
+        writer.write(&batch)?;
+        writer.close()?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wide_projection_selective_row_filter_skips_bulk_probe_and_matches_stock_bytes()
+-> Result<()> {
+    // 32 columns (1 predicate `url` + 31 wide payload columns), 4 files × 6 RGs = 24 RGs
+    // (> MIN_RGS_FOR_ADAPTIVE_PROBE = 12), without page indexes (matching ClickBench hits).
+    // Only 2 of 24 RGs have a matching row for `url LIKE '%google%'`.
+    let dir = TempDir::new()?;
+    write_wide_like_dataset(&dir, 4, 6, 512, 31, false, false)?;
+
+    let make_ctx = |mode: &str| {
+        let dir_path = dir.path().to_str().unwrap().to_owned();
+        let mode = mode.to_owned();
+        async move {
+            let mut config = SessionConfig::new()
+                .with_target_partitions(4)
+                .with_repartition_file_scans(false);
+            config.options_mut().execution.parquet.pushdown_filters = true;
+            config.options_mut().execution.parquet.reorder_filters = true;
+            config.options_mut().execution.parquet.enable_page_index = true;
+            config.options_mut().execution.collect_statistics = false;
+            let ctx = SessionContext::new_with_config(config);
+            ctx.register_parquet("wide", &dir_path, ParquetReadOptions::default())
+                .await?;
+            ctx.sql(&format!("SET datafusion.execution.morsel_mode = '{mode}'"))
+                .await?;
+            Ok::<_, datafusion::error::DataFusionError>(ctx)
+        }
+    };
+
+    let sql = "SELECT * FROM wide WHERE url LIKE '%google%'";
+    let stock_ctx = make_ctx("off").await?;
+    let morsel_ctx = make_ctx("required").await?;
+
+    let stock_plan = stock_ctx.sql(sql).await?.create_physical_plan().await?;
+    let morsel_plan = morsel_ctx.sql(sql).await?.create_physical_plan().await?;
+    assert!(
+        displayable(morsel_plan.as_ref())
+            .indent(false)
+            .to_string()
+            .contains("MorselExec")
+    );
+
+    let expected = collect(Arc::clone(&stock_plan), stock_ctx.task_ctx()).await?;
+    let actual = collect(Arc::clone(&morsel_plan), morsel_ctx.task_ctx()).await?;
+    assert_eq!(
+        batches_to_sort_string(&actual),
+        batches_to_sort_string(&expected)
+    );
+    assert_eq!(actual.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+
+    let bulk_rgs = metric(morsel_plan.as_ref(), "adaptive_bulk_decode_rgs");
+    let rf_rgs = metric(morsel_plan.as_ref(), "adaptive_row_filter_rgs");
+    assert_eq!(
+        bulk_rgs, 0,
+        "wide 32-column selective scan must bypass BulkDecode probing (rf={rf_rgs}, bulk={bulk_rgs})"
+    );
+    assert_eq!(rf_rgs, 24);
+
+    let stock_bytes = sum_metric_tree(stock_plan.as_ref(), "bytes_scanned");
+    let morsel_bytes = sum_metric_tree(morsel_plan.as_ref(), "bytes_scanned");
+    assert_eq!(
+        morsel_bytes, stock_bytes,
+        "expected morsel wide RowFilter bytes_scanned ({morsel_bytes}) to match stock ({stock_bytes})"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wide_non_pred_byte_ratio_skips_bulk_probe() -> Result<()> {
+    use datafusion::parquet::basic::Compression;
+    use datafusion::parquet::file::properties::EnabledStatistics;
+
+    // 5 columns: 1 narrow Int32 predicate column `k` + 4 large uncompressed String payload
+    // columns (>90% of projected footer bytes), 4 files × 5 RGs = 20 RGs.
+    let dir = TempDir::new()?;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int32, false),
+        Field::new("p0", DataType::Utf8, false),
+        Field::new("p1", DataType::Utf8, false),
+        Field::new("p2", DataType::Utf8, false),
+        Field::new("p3", DataType::Utf8, false),
+    ]));
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(512))
+        .set_compression(Compression::UNCOMPRESSED)
+        .set_dictionary_enabled(false)
+        .set_statistics_enabled(EnabledStatistics::Chunk)
+        .build();
+    let pad = "a".repeat(120);
+    for file_idx in 0..4usize {
+        let total = 5 * 512;
+        let ks: Vec<i32> = (0..total)
+            .map(|i| {
+                // Only RG 0 row 10 satisfies k % 1000 == 7.
+                if file_idx == 0 && i == 10 {
+                    7
+                } else {
+                    (i * 10) % 1000
+                }
+            })
+            .collect();
+        let make_col = |c: usize| -> Arc<dyn Array> {
+            Arc::new(StringArray::from(
+                (0..total)
+                    .map(|i| format!("c{c}_{file_idx}_{i:05}_{pad}"))
+                    .collect::<Vec<_>>(),
+            ))
+        };
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(ks)),
+                make_col(0),
+                make_col(1),
+                make_col(2),
+                make_col(3),
+            ],
+        )?;
+        let mut writer = ArrowWriter::try_new(
+            File::create(dir.path().join(format!("ratio_{file_idx}.parquet")))?,
+            Arc::clone(&schema),
+            Some(props.clone()),
+        )?;
+        writer.write(&batch)?;
+        writer.close()?;
+    }
+
+    let sql = "SELECT k, p0, p1, p2, p3 FROM wide_ratio WHERE k % 1000 = 7";
+    let make_ctx = |mode: &str| {
+        let dir_path = dir.path().to_str().unwrap().to_owned();
+        let mode = mode.to_owned();
+        async move {
+            let mut config = SessionConfig::new()
+                .with_target_partitions(4)
+                .with_repartition_file_scans(false);
+            config.options_mut().execution.parquet.pushdown_filters = true;
+            config.options_mut().execution.parquet.reorder_filters = true;
+            config.options_mut().execution.collect_statistics = false;
+            let ctx = SessionContext::new_with_config(config);
+            ctx.register_parquet("wide_ratio", &dir_path, ParquetReadOptions::default())
+                .await?;
+            ctx.sql(&format!("SET datafusion.execution.morsel_mode = '{mode}'"))
+                .await?;
+            Ok::<_, datafusion::error::DataFusionError>(ctx)
+        }
+    };
+
+    let stock_ctx = make_ctx("off").await?;
+    let morsel_ctx = make_ctx("required").await?;
+    let stock_plan = stock_ctx.sql(sql).await?.create_physical_plan().await?;
+    let morsel_plan = morsel_ctx.sql(sql).await?.create_physical_plan().await?;
+    let expected = collect(Arc::clone(&stock_plan), stock_ctx.task_ctx()).await?;
+    let actual = collect(Arc::clone(&morsel_plan), morsel_ctx.task_ctx()).await?;
+    assert_eq!(
+        batches_to_sort_string(&actual),
+        batches_to_sort_string(&expected)
+    );
+    assert_eq!(actual.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+    assert_eq!(
+        metric(morsel_plan.as_ref(), "adaptive_bulk_decode_rgs"),
+        0,
+        "high non-predicate byte ratio (>90%) across >=4 non-predicate cols must skip BulkDecode probe"
+    );
+    assert_eq!(
+        sum_metric_tree(morsel_plan.as_ref(), "bytes_scanned"),
+        sum_metric_tree(stock_plan.as_ref(), "bytes_scanned")
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn buffered_row_filter_loads_offset_index_for_like_page_skipping() -> Result<()> {
+    // 32 columns, 2 files × 2 RGs × 1024 rows/RG (16 pages of 64 rows per RG), WITH page indexes.
+    // Every RG has 1 matching row in page 0 (`url LIKE '%google%'`), so without offset indexes
+    // Phase 2 must fetch all 16 pages of all 31 payload columns; with offset indexes loaded,
+    // Phase 2 skips 15/16 of every payload column chunk.
+    let dir = TempDir::new()?;
+    write_wide_like_dataset(&dir, 2, 2, 1024, 31, true, true)?;
+
+    let run = |mode: &str, enable_page_index: bool| {
+        let dir_path = dir.path().to_str().unwrap().to_owned();
+        let mode = mode.to_owned();
+        async move {
+            let mut config = SessionConfig::new()
+                .with_target_partitions(4)
+                .with_repartition_file_scans(false);
+            config.options_mut().execution.parquet.pushdown_filters = true;
+            config.options_mut().execution.parquet.reorder_filters = true;
+            config.options_mut().execution.parquet.enable_page_index = enable_page_index;
+            config.options_mut().execution.collect_statistics = false;
+            let ctx = SessionContext::new_with_config(config);
+            ctx.sql("SET datafusion.runtime.metadata_cache_limit = '0'")
+                .await?;
+            ctx.register_parquet("wide_pi", &dir_path, ParquetReadOptions::default())
+                .await?;
+            ctx.sql(&format!("SET datafusion.execution.morsel_mode = '{mode}'"))
+                .await?;
+            let plan = ctx
+                .sql("SELECT * FROM wide_pi WHERE url LIKE '%google%'")
+                .await?
+                .create_physical_plan()
+                .await?;
+            let batches = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+            let bytes = sum_metric_tree(plan.as_ref(), "bytes_scanned");
+            let bulk = metric(plan.as_ref(), "adaptive_bulk_decode_rgs");
+            Ok::<_, datafusion::error::DataFusionError>((batches, bytes, bulk))
+        }
+    };
+
+    let (expected, stock_bytes, _) = run("off", true).await?;
+    let (actual_no_pi, bytes_no_pi, bulk_no_pi) = run("required", false).await?;
+    let (actual_pi, bytes_pi, bulk_pi) = run("required", true).await?;
+
+    assert_eq!(
+        batches_to_sort_string(&actual_no_pi),
+        batches_to_sort_string(&expected)
+    );
+    assert_eq!(
+        batches_to_sort_string(&actual_pi),
+        batches_to_sort_string(&expected)
+    );
+    assert_eq!(
+        actual_pi.iter().map(RecordBatch::num_rows).sum::<usize>(),
+        4
+    );
+    assert_eq!(bulk_no_pi, 0);
+    assert_eq!(bulk_pi, 0);
+    assert!(
+        bytes_pi < bytes_no_pi / 2,
+        "expected offset-index loading for buffered LIKE RowFilter to skip unmatched payload pages: with_pi={bytes_pi}, without_pi={bytes_no_pi}, stock={stock_bytes}"
+    );
+    assert!(
+        bytes_pi <= stock_bytes,
+        "expected morsel with offset index ({bytes_pi}) <= stock ({stock_bytes})"
+    );
+    Ok(())
+}
