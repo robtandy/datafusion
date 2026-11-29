@@ -710,7 +710,7 @@ impl ParquetOpenState {
                 if prepared_row_groups.row_groups.is_fully_pruned() {
                     return Ok(ParquetOpenState::Done);
                 }
-                if prepared_row_groups.should_load_page_index()? {
+                if prepared_row_groups.should_load_page_index_for_mode(buffered)? {
                     Ok(ParquetOpenState::LoadPageIndex(
                         prepared_row_groups.load_page_index().boxed(),
                     ))
@@ -1472,9 +1472,14 @@ impl RowGroupsPrunedParquetOpen {
     /// 1. There is at least one row group that may have filtered rows
     ///    (if it is fully matched we know no rows will be filtered)
     ///
+    #[cfg(test)]
+    fn should_load_page_index(&mut self) -> Result<bool> {
+        self.should_load_page_index_for_mode(false)
+    }
+
     /// 2. There is a page index for at least one predicate column (some
     ///    parquet writers do not write the page index).
-    fn should_load_page_index(&mut self) -> Result<bool> {
+    fn should_load_page_index_for_mode(&mut self, buffered: bool) -> Result<bool> {
         if !self.prepared.loaded.prepared.enable_page_index {
             return Ok(false);
         }
@@ -1592,12 +1597,8 @@ impl RowGroupsPrunedParquetOpen {
                 }
             }
         }
-        let Some(page_pruning_predicate) = self.prepared.page_pruning_predicate.as_ref()
-        else {
-            return Ok(false);
-        };
         let fully_matched = row_groups.is_fully_matched();
-        // if all row groups are fully matched, nothing can be pruned
+        // if all row groups are fully matched, nothing can be pruned or filtered
         if row_groups.row_group_indexes().all(|idx| fully_matched[idx]) {
             return Ok(false);
         }
@@ -1607,19 +1608,90 @@ impl RowGroupsPrunedParquetOpen {
         //
         // Note: offsets are recorded in the footer, so we can determine if a
         // page index exists before attempting to read it.
-        let arrow_schema = &self.prepared.loaded.prepared.physical_file_schema;
-        let parquet_schema = parquet_metadata.file_metadata().schema_descr();
-        Ok(page_pruning_predicate.predicate_column_names().any(|name| {
-            let Some((leaf_idx, _)) = parquet_column(parquet_schema, arrow_schema, name)
-            else {
-                return false;
+        if let Some(page_pruning_predicate) =
+            self.prepared.page_pruning_predicate.as_ref()
+        {
+            let arrow_schema = &self.prepared.loaded.prepared.physical_file_schema;
+            let parquet_schema = parquet_metadata.file_metadata().schema_descr();
+            let has_pred_page_index =
+                page_pruning_predicate.predicate_column_names().any(|name| {
+                    let Some((leaf_idx, _)) =
+                        parquet_column(parquet_schema, arrow_schema, name)
+                    else {
+                        return false;
+                    };
+                    row_groups.row_group_indexes().any(|rg_idx| {
+                        let column = parquet_metadata.row_group(rg_idx).column(leaf_idx);
+                        column.column_index_offset().is_some()
+                            && column.offset_index_offset().is_some()
+                    })
+                });
+            if has_pred_page_index {
+                return Ok(true);
+            }
+        }
+
+        // Native buffered RowFilter scans (`buffered == true`) benefit from
+        // Offset Indexes even when the predicate has no min/max page-pruning
+        // form (e.g. `LIKE`, modulo, UDFs): Phase 2 uses the loaded Offset
+        // Index to fetch only the data pages overlapping the post-RowFilter
+        // `RowSelection` instead of full column chunks. Stock `FileStream`
+        // (`buffered == false`) stays unchanged.
+        if buffered
+            && self.prepared.loaded.prepared.pushdown_filters
+            && self.prepared.loaded.prepared.predicate.is_some()
+            && !self
+                .prepared
+                .loaded
+                .prepared
+                .adaptive_context
+                .as_ref()
+                .is_some_and(|ctx| ctx.is_force_bulk())
+        {
+            let read_plans = match &self.decoder_read_plans {
+                Some(plans) => plans,
+                None => {
+                    let surviving: Vec<usize> =
+                        self.row_groups.row_group_indexes().collect();
+                    self.decoder_read_plans.insert(DecoderReadPlans::try_new(
+                        &self.prepared.loaded.prepared,
+                        &self.prepared.loaded.reader_metadata,
+                        &surviving,
+                    )?)
+                }
             };
-            row_groups.row_group_indexes().any(|rg_idx| {
-                let column = parquet_metadata.row_group(rg_idx).column(leaf_idx);
-                column.column_index_offset().is_some()
-                    && column.offset_index_offset().is_some()
-            })
-        }))
+            if let Some(rf_ctx) = read_plans.row_filter_context.as_ref() {
+                let proj_mask = read_plans.projection.projection_mask();
+                let num_leaves = parquet_metadata
+                    .file_metadata()
+                    .schema_descr()
+                    .num_columns();
+                let has_skippable_leaf = |leaf_idx: usize| {
+                    if rf_ctx.num_predicates() >= 2 {
+                        read_plans.reads_leaf(leaf_idx)
+                    } else {
+                        proj_mask.leaf_included(leaf_idx) && !rf_ctx.reads_leaf(leaf_idx)
+                    }
+                };
+                let fully_matched = self.row_groups.is_fully_matched();
+                let has_offset_index = self
+                    .row_groups
+                    .row_group_indexes()
+                    .filter(|&rg_idx| !fully_matched[rg_idx])
+                    .any(|rg_idx| {
+                        let rg = parquet_metadata.row_group(rg_idx);
+                        (0..num_leaves).any(|leaf_idx| {
+                            has_skippable_leaf(leaf_idx)
+                                && rg.column(leaf_idx).offset_index_offset().is_some()
+                        })
+                    });
+                if has_offset_index {
+                    return Ok(true);
+                }
+            }
+        }
+
+        Ok(false)
     }
 
     /// Load the page index if pruning requires it and metadata did not include it.
@@ -5914,6 +5986,81 @@ mod test {
         assert!(!check(&[0, 1], true, 8));
         // 0-column metadata-only scan -> does not load!
         assert!(!check(&[], true, 8));
+    }
+
+    #[test]
+    fn should_load_page_index_for_buffered_row_filter_without_page_pruning_predicate() {
+        let metadata_with_offset = page_index_metadata(&[("a", false), ("b", true)], 1);
+        let metadata_no_offset = page_index_metadata(&[("a", false), ("b", false)], 1);
+        let arrow_schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Int32, false),
+        ]));
+        let predicate =
+            logical2physical(&(col("a") % lit(10i32)).eq(lit(3i32)), &arrow_schema);
+
+        let check = |metadata: &ParquetMetaData,
+                     buffered: bool,
+                     pushdown: bool,
+                     force_bulk: bool| {
+            let mut morselizer = ParquetMorselizerBuilder::new()
+                .with_store(Arc::new(InMemory::new()))
+                .with_schema(Arc::clone(&arrow_schema))
+                .with_projection_indices(&[0, 1])
+                .with_pushdown_filters(pushdown)
+                .with_enable_page_index(true)
+                .with_predicate(Arc::clone(&predicate))
+                .build();
+            morselizer.buffered = buffered;
+            if force_bulk {
+                let metrics = ExecutionPlanMetricsSet::new();
+                morselizer.adaptive_context =
+                    Some(Arc::new(AdaptiveRowFilterContext::new(
+                        AdaptiveRowFilterConfig {
+                            mode: AdaptiveRowFilterMode::ForceBulk,
+                            ..Default::default()
+                        },
+                        1,
+                        false,
+                        None,
+                        None,
+                        &metrics,
+                    )));
+            }
+            let file = PartitionedFile::new("test.parquet".to_string(), 1024);
+            let mut prepared = morselizer.prepare_open_file(file).unwrap();
+            prepared.physical_file_schema = Arc::clone(&arrow_schema);
+            let options = ArrowReaderOptions::new();
+            let reader_metadata =
+                ArrowReaderMetadata::try_new(Arc::new(metadata.clone()), options.clone())
+                    .unwrap();
+            let mut open = RowGroupsPrunedParquetOpen {
+                prepared: FiltersPreparedParquetOpen {
+                    loaded: MetadataLoadedParquetOpen {
+                        prepared,
+                        reader_metadata,
+                        options,
+                    },
+                    pruning_predicate: None,
+                    page_pruning_predicate: None,
+                },
+                row_groups: RowGroupAccessPlanFilter::new(ParquetAccessPlan::new_all(1)),
+                decoder_read_plans: None,
+            };
+            open.should_load_page_index_for_mode(buffered).unwrap()
+        };
+
+        // Buffered RowFilter with non-predicate offset index loads offset index even when
+        // page_pruning_predicate is None.
+        assert!(check(&metadata_with_offset, true, true, false));
+        // Stock FileStream (`buffered = false`) stays unchanged.
+        assert!(!check(&metadata_with_offset, false, true, false));
+        // Disabled pushdown_filters does not load.
+        assert!(!check(&metadata_with_offset, true, false, false));
+        // ForceBulk adaptive mode does not load offset index solely for RowFilter.
+        assert!(!check(&metadata_with_offset, true, true, true));
+        // Files without offset index (e.g. ClickBench hits) skip cleanly.
+        assert!(!check(&metadata_no_offset, true, true, false));
     }
 
     #[test]
