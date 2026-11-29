@@ -15,6 +15,10 @@ Parquet files (`#230`). It lives entirely under `benchmarks/morsel_clickbench/`
 and reuses the detached-example build pattern from `benchmarks/morsel_tpch/`
 without modifying any workspace `Cargo.toml` or production crate.
 
+See [post_easy_wins_scorecard.md](post_easy_wins_scorecard.md) for the
+post-`#236`/`#237`/`#238` 43-query 4-way re-scorecard (`#239`); the original
+`#230` baseline report is preserved intact below.
+
 ## Engine Setup and Dataset Modes
 
 Keep all downloaded Parquet datasets, ClickHouse binaries, Python virtual
