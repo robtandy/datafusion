@@ -3332,7 +3332,7 @@ impl Pipeline {
         let tx = &output.tx;
         let mut indices = Vec::new();
 
-        while !tx.is_closed() {
+        while !tx.is_closed() && !sink.is_early_stopped() {
             let start = next_row.fetch_add(chunk_rows, Ordering::Relaxed);
             if start >= num_rows {
                 break;
@@ -4077,6 +4077,12 @@ impl Pipeline {
             if output.tx.is_closed() {
                 return Ok(false);
             }
+            if targets
+                .shared_limited_distinct
+                .is_some_and(|s| s.is_stopped())
+            {
+                return Ok(true);
+            }
             #[cfg(test)]
             if let Some(gate) = &probe.build_emit_gate {
                 gate.wait().await;
@@ -4207,7 +4213,9 @@ impl Pipeline {
                                     )
                                     .await?
                                 {
-                                    return Ok(false);
+                                    return Ok(
+                                        sink.is_early_stopped() && !output.tx.is_closed()
+                                    );
                                 }
                             }
                         }
@@ -4217,6 +4225,9 @@ impl Pipeline {
                                 for batch in nk.mem_batches {
                                     if output.tx.is_closed() {
                                         return Ok(false);
+                                    }
+                                    if sink.is_early_stopped() {
+                                        return Ok(true);
                                     }
                                     if batch.num_rows() == 0 {
                                         continue;
@@ -4237,7 +4248,8 @@ impl Pipeline {
                                         )
                                         .await?
                                     {
-                                        return Ok(false);
+                                        return Ok(sink.is_early_stopped()
+                                            && !output.tx.is_closed());
                                     }
                                 }
                                 if !nk.spill_files.is_empty()
@@ -4247,6 +4259,9 @@ impl Pipeline {
                                     for sf in nk.spill_files {
                                         if output.tx.is_closed() {
                                             return Ok(false);
+                                        }
+                                        if sink.is_early_stopped() {
+                                            return Ok(true);
                                         }
                                         let mut stream = nk_mgr
                                             .read_spill_as_stream_unbuffered(sf, None)?;
@@ -4271,7 +4286,8 @@ impl Pipeline {
                                                 )
                                                 .await?
                                             {
-                                                return Ok(false);
+                                                return Ok(sink.is_early_stopped()
+                                                    && !output.tx.is_closed());
                                             }
                                         }
                                     }
@@ -4284,6 +4300,9 @@ impl Pipeline {
 
                     // Step 2b: Process spilled partition pairs p ∈ S one at a time.
                     if radix.spilled_build_mask != 0 {
+                        if sink.is_early_stopped() {
+                            return Ok(!output.tx.is_closed());
+                        }
                         let (probe_mgr, mut probe_files_by_part) =
                             radix.probe_spill_manifest.lock().finish_all()?;
                         let build_mgr = radix
@@ -4294,6 +4313,9 @@ impl Pipeline {
                         for p in 0..num_parts {
                             if output.tx.is_closed() {
                                 return Ok(false);
+                            }
+                            if sink.is_early_stopped() {
+                                return Ok(true);
                             }
                             let Some(build_part) = radix.spilled_build[p].lock().take()
                             else {
@@ -4323,7 +4345,9 @@ impl Pipeline {
                                 )
                                 .await?
                             {
-                                return Ok(false);
+                                return Ok(
+                                    sink.is_early_stopped() && !output.tx.is_closed()
+                                );
                             }
                         }
                     }

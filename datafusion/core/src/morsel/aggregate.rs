@@ -7762,6 +7762,7 @@ impl LimitedDistinctSink {
             target: self.target(),
             stopped: AtomicBool::new(self.fetch == 0),
             spilled: AtomicBool::new(false),
+            local_cache_evicted: AtomicBool::new(false),
             seed_released: AtomicBool::new(self.fetch == 0 || self.target() > 64),
             seed_notify: Notify::new(),
             global: Mutex::new(SharedDistinctGlobal {
@@ -8187,10 +8188,23 @@ impl SharedDistinctGlobal {
     }
 }
 
+/// Cap each worker-local `LimitedDistinct` dedup cache at 512 KiB so
+/// low-cardinality scans (`AdvEngineID`, `SearchEngineID`, `RegionID`) keep
+/// 100% cache hit rates while large-`LIMIT` high-cardinality scans immediately
+/// evict worker caches and avoid doubling memory usage under tight pools.
+const MAX_LOCAL_DISTINCT_CACHE_BYTES: usize = 512 * 1024;
+
+enum DistinctInsertOutcome {
+    Continue,
+    Stopped,
+    RetryAfterLocalEvict,
+}
+
 pub(super) struct SharedLimitedDistinct {
     target: usize,
     stopped: AtomicBool,
     spilled: AtomicBool,
+    local_cache_evicted: AtomicBool,
     seed_released: AtomicBool,
     seed_notify: Notify,
     global: Mutex<SharedDistinctGlobal>,
@@ -8239,6 +8253,10 @@ impl SharedLimitedDistinct {
         self.spilled.load(Ordering::Acquire)
     }
 
+    fn should_evict_local_cache(&self) -> bool {
+        self.local_cache_evicted.load(Ordering::Acquire)
+    }
+
     pub(super) fn trigger_stop(&self) {
         if !self.stopped.swap(true, Ordering::AcqRel) {
             self.release_seed();
@@ -8249,11 +8267,7 @@ impl SharedLimitedDistinct {
         }
     }
 
-    fn insert_new_keys(
-        &self,
-        new_key_cols: &[ArrayRef],
-        tx: &mpsc::Sender<RecordBatch>,
-    ) -> Result<bool> {
+    fn retry_reservation_after_evict(&self) -> Result<bool> {
         if self.is_stopped() {
             return Ok(true);
         }
@@ -8261,9 +8275,31 @@ impl SharedLimitedDistinct {
         if self.is_stopped() {
             return Ok(true);
         }
+        g.update_reservation()?;
+        if g.radix.is_none() && g.group_values.len() >= self.target {
+            drop(g);
+            self.trigger_stop();
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn insert_new_keys(
+        &self,
+        new_key_cols: &[ArrayRef],
+        tx: &mpsc::Sender<RecordBatch>,
+        caller_has_local_cache: bool,
+    ) -> Result<DistinctInsertOutcome> {
+        if self.is_stopped() {
+            return Ok(DistinctInsertOutcome::Stopped);
+        }
+        let mut g = self.global.lock();
+        if self.is_stopped() {
+            return Ok(DistinctInsertOutcome::Stopped);
+        }
         let num_rows = new_key_cols.first().map_or(0, |a| a.len());
         if num_rows == 0 {
-            return Ok(false);
+            return Ok(DistinctInsertOutcome::Continue);
         }
         if g.spill.is_some() && !g.group_values.is_empty() {
             let est = arrays_memory_size(new_key_cols)
@@ -8280,25 +8316,30 @@ impl SharedLimitedDistinct {
         } = &mut *g;
         group_values.intern(new_key_cols, scratch_ids)?;
         if let Err(err) = g.update_reservation() {
-            if matches!(err, DataFusionError::ResourcesExhausted(_)) && g.spill.is_some()
-            {
-                let reached_target_before_spill =
-                    g.radix.is_none() && g.group_values.len() >= self.target;
-                g.spill_on_oom(tx)?;
-                self.spilled.store(true, Ordering::Release);
-                if reached_target_before_spill {
-                    drop(g);
-                    self.trigger_stop();
-                    return Ok(true);
+            if matches!(err, DataFusionError::ResourcesExhausted(_)) {
+                if g.spill.is_some() {
+                    let reached_target_before_spill =
+                        g.radix.is_none() && g.group_values.len() >= self.target;
+                    g.spill_on_oom(tx)?;
+                    self.spilled.store(true, Ordering::Release);
+                    if reached_target_before_spill {
+                        drop(g);
+                        self.trigger_stop();
+                        return Ok(DistinctInsertOutcome::Stopped);
+                    }
+                    return Ok(DistinctInsertOutcome::Continue);
                 }
-                return Ok(false);
+                self.local_cache_evicted.store(true, Ordering::Release);
+                if caller_has_local_cache {
+                    return Ok(DistinctInsertOutcome::RetryAfterLocalEvict);
+                }
             }
             return Err(err);
         }
         if g.radix.is_none() && g.group_values.len() >= self.target {
             drop(g);
             self.trigger_stop();
-            return Ok(true);
+            return Ok(DistinctInsertOutcome::Stopped);
         }
         if g.radix.is_some()
             && (g.group_values.len() >= PREAGG_FLUSH_GROUPS
@@ -8306,7 +8347,7 @@ impl SharedLimitedDistinct {
         {
             g.spill_on_oom(tx)?;
         }
-        Ok(false)
+        Ok(DistinctInsertOutcome::Continue)
     }
 }
 
@@ -8663,6 +8704,11 @@ impl LimitedDistinctWorkerState {
                 .as_ref()
                 .map_or_else(|| self.local_values.size(), DirectIntDistinctLocal::size)
         };
+        if bytes > MAX_LOCAL_DISTINCT_CACHE_BYTES {
+            return Err(DataFusionError::ResourcesExhausted(
+                "LimitedDistinct worker cache exceeded cap".into(),
+            ));
+        }
         if bytes > self.tracked_bytes {
             self.reservation.try_grow(bytes - self.tracked_bytes)?;
         } else if bytes < self.tracked_bytes {
@@ -8670,6 +8716,24 @@ impl LimitedDistinctWorkerState {
         }
         self.tracked_bytes = bytes;
         Ok(())
+    }
+
+    fn insert_into_shared(
+        &mut self,
+        keys: &[ArrayRef],
+        tx: &mpsc::Sender<RecordBatch>,
+    ) -> Result<bool> {
+        match self
+            .shared
+            .insert_new_keys(keys, tx, !self.local_cache_disabled)?
+        {
+            DistinctInsertOutcome::Continue => Ok(false),
+            DistinctInsertOutcome::Stopped => Ok(true),
+            DistinctInsertOutcome::RetryAfterLocalEvict => {
+                self.evict_local_cache()?;
+                self.shared.retry_reservation_after_evict()
+            }
+        }
     }
 
     /// Consume a batch view, returning `Ok(true)` to continue scanning or
@@ -8685,7 +8749,9 @@ impl LimitedDistinctWorkerState {
         if view.is_empty() {
             return Ok(true);
         }
-        if !self.local_cache_disabled && self.shared.is_spilled() {
+        if !self.local_cache_disabled
+            && (self.shared.is_spilled() || self.shared.should_evict_local_cache())
+        {
             self.evict_local_cache()?;
         }
 
@@ -8704,14 +8770,14 @@ impl LimitedDistinctWorkerState {
             if let Some(new_keys) = direct.scan_array(&arr, self.shared.target)? {
                 match self.update_reservation() {
                     Ok(()) => {
-                        if self.shared.insert_new_keys(&[new_keys], tx)? {
+                        if self.insert_into_shared(&[new_keys], tx)? {
                             return Ok(false);
                         }
                     }
                     Err(DataFusionError::ResourcesExhausted(_)) => {
-                        // Local cache hit memory ceiling: evict it and let global dedupe.
+                        // Local cache hit memory cap/ceiling: evict it and let global dedupe.
                         self.evict_local_cache()?;
-                        if self.shared.insert_new_keys(&[arr], tx)? {
+                        if self.insert_into_shared(&[arr], tx)? {
                             return Ok(false);
                         }
                     }
@@ -8738,6 +8804,11 @@ impl LimitedDistinctWorkerState {
         while offset < num_rows {
             if self.shared.is_stopped() {
                 return Ok(false);
+            }
+            if !self.local_cache_disabled
+                && (self.shared.is_spilled() || self.shared.should_evict_local_cache())
+            {
+                self.evict_local_cache()?;
             }
             let remaining = self
                 .shared
@@ -8771,7 +8842,7 @@ impl LimitedDistinctWorkerState {
             }
 
             if self.local_cache_disabled {
-                if self.shared.insert_new_keys(&group_cols, tx)? {
+                if self.insert_into_shared(&group_cols, tx)? {
                     return Ok(false);
                 }
                 offset += chunk_len;
@@ -8801,7 +8872,7 @@ impl LimitedDistinctWorkerState {
                                 .iter()
                                 .map(|c| Ok(take(c.as_ref(), &take_idx, None)?))
                                 .collect::<Result<Vec<_>>>()?;
-                            if self.shared.insert_new_keys(&new_key_cols, tx)? {
+                            if self.insert_into_shared(&new_key_cols, tx)? {
                                 return Ok(false);
                             }
                         }
@@ -8810,7 +8881,7 @@ impl LimitedDistinctWorkerState {
                         // Treat worker-local table as an evictable cache: drop it
                         // to free half of peak memory and let `shared.global` dedupe.
                         self.evict_local_cache()?;
-                        if self.shared.insert_new_keys(&group_cols, tx)? {
+                        if self.insert_into_shared(&group_cols, tx)? {
                             return Ok(false);
                         }
                     }

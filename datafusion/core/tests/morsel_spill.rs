@@ -2205,7 +2205,7 @@ async fn limited_distinct_spill_and_cache_eviction_parity() -> Result<()> {
         }
         let mem_4 = Arc::new(MemTable::try_new(Arc::clone(&schema), parts_4)?);
 
-        for (workers, mem) in [(1usize, mem_1), (4usize, mem_4)] {
+        for (workers, mem) in [(1usize, mem_1.clone()), (4usize, mem_4.clone())] {
             let label = format!("ld_repro2_250k_greedy_32m_{workers}w");
             let pool: Arc<dyn MemoryPool> =
                 Arc::new(GreedyMemoryPool::new(32 * 1024 * 1024));
@@ -2237,6 +2237,245 @@ async fn limited_distinct_spill_and_cache_eviction_parity() -> Result<()> {
             drop(plan);
             wait_zero_leaks(&runtime, &label).await;
         }
+
+        // Disk-manager-disabled Repro 2: Greedy and FairSpill pools of 24-32 MiB
+        // (1 and 4 workers) must succeed without OOMing on duplicate worker caches.
+        for (pool_kind, pool_mb) in
+            [("greedy", 24usize), ("fair", 24usize), ("fair", 32usize)]
+        {
+            for (workers, mem) in [(1usize, mem_1.clone()), (4usize, mem_4.clone())] {
+                let label = format!("ld_repro2_nodisk_{pool_kind}_{pool_mb}m_{workers}w");
+                let pool: Arc<dyn MemoryPool> = if pool_kind == "greedy" {
+                    Arc::new(GreedyMemoryPool::new(pool_mb * 1024 * 1024))
+                } else {
+                    Arc::new(FairSpillPool::new(pool_mb * 1024 * 1024))
+                };
+                let runtime = RuntimeEnvBuilder::new()
+                    .with_memory_pool(pool)
+                    .with_disk_manager_builder(
+                        DiskManagerBuilder::default()
+                            .with_mode(DiskManagerMode::Disabled),
+                    )
+                    .build_arc()?;
+                let ctx = morsel_context(workers, 8192, Arc::clone(&runtime))?;
+                ctx.register_table("t", mem)?;
+                let sql = "SELECT DISTINCT k FROM t LIMIT 200000";
+                let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+                let plan_str = datafusion_physical_plan::displayable(plan.as_ref())
+                    .indent(false)
+                    .to_string();
+                assert!(plan_str.contains("LimitedDistinctSink"), "{plan_str}");
+                let actual = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+                let mut seen: HashSet<String> = HashSet::with_capacity(200_000);
+                let mut count = 0usize;
+                for b in &actual {
+                    let ks = b.column(0).as_any().downcast_ref::<StringArray>().unwrap();
+                    for i in 0..b.num_rows() {
+                        count += 1;
+                        let s = ks.value(i);
+                        assert!(
+                            s.starts_with("distinct_key_payload_value_"),
+                            "{label}: unexpected key {s}"
+                        );
+                        assert!(seen.insert(s.to_owned()), "{label}: duplicate key {s}");
+                    }
+                }
+                assert_eq!(count, 200_000, "{label}: row count mismatch");
+                drop(plan);
+                wait_zero_leaks(&runtime, &label).await;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Regression test for `LimitedDistinctSink` reaching `K + O` during Phase-3
+/// radix / spilled join work (`run_build_emission_pipelines`):
+/// - Repro A: `FULL JOIN` where build table is a radix build (> 16,384 rows),
+///   probe emits only 5 distinct keys, and unmatched build emission hits
+///   `LIMIT 50`. Must finalize and return 50 valid distinct rows (not 0).
+/// - Repro B: `INNER JOIN` of two 60K-key MemTables under a 10 MiB pool with
+///   disk manager enabled so the build spills; `LIMIT 20000` reached during
+///   spilled-partition replay must finalize and return 20,000 valid distinct rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn limited_distinct_radix_and_spilled_join_phase3_early_stop_parity() -> Result<()>
+{
+    use arrow::array::Array;
+    use std::collections::HashSet;
+    {
+        let a_schema =
+            Arc::new(Schema::new(vec![Field::new("ak", DataType::Utf8, false)]));
+        let b_schema =
+            Arc::new(Schema::new(vec![Field::new("bk", DataType::Utf8, false)]));
+
+        let a_rows = 120_000usize;
+        let mut a_batches = Vec::new();
+        for start in (0..a_rows).step_by(8192) {
+            let end = (start + 8192).min(a_rows);
+            let ks: Vec<String> =
+                (start..end).map(|i| format!("key_{:06}", i % 5)).collect();
+            a_batches.push(RecordBatch::try_new(
+                Arc::clone(&a_schema),
+                vec![Arc::new(StringArray::from(ks))],
+            )?);
+        }
+        let b_rows = 40_000usize;
+        let mut b_batches = Vec::new();
+        for start in (0..b_rows).step_by(8192) {
+            let end = (start + 8192).min(b_rows);
+            let ks: Vec<String> = (start..end).map(|i| format!("key_{i:06}")).collect();
+            b_batches.push(RecordBatch::try_new(
+                Arc::clone(&b_schema),
+                vec![Arc::new(StringArray::from(ks))],
+            )?);
+        }
+        let a_mem = Arc::new(MemTable::try_new(Arc::clone(&a_schema), vec![a_batches])?);
+        let b_mem = Arc::new(MemTable::try_new(Arc::clone(&b_schema), vec![b_batches])?);
+
+        let stock = stock_context(4, 8192);
+        stock.register_table("a", a_mem.clone())?;
+        stock.register_table("b", b_mem.clone())?;
+        let full_batches = stock
+            .sql("SELECT DISTINCT a.ak, b.bk FROM a FULL JOIN b ON a.ak = b.bk")
+            .await?
+            .collect()
+            .await?;
+        let mut oracle: HashSet<(Option<String>, Option<String>)> =
+            HashSet::with_capacity(40_000);
+        for batch in &full_batches {
+            let ac = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let bc = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            for i in 0..batch.num_rows() {
+                oracle.insert((
+                    (!ac.is_null(i)).then(|| ac.value(i).to_owned()),
+                    (!bc.is_null(i)).then(|| bc.value(i).to_owned()),
+                ));
+            }
+        }
+        assert_eq!(oracle.len(), 40_000);
+
+        let pool: Arc<dyn MemoryPool> =
+            Arc::new(GreedyMemoryPool::new(128 * 1024 * 1024));
+        let runtime = runtime_with_pool(pool, None)?;
+        let ctx = morsel_context(4, 8192, Arc::clone(&runtime))?;
+        ctx.register_table("a", a_mem)?;
+        ctx.register_table("b", b_mem)?;
+        let sql = "SELECT DISTINCT a.ak, b.bk FROM a FULL JOIN b ON a.ak = b.bk LIMIT 50";
+        let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+        let plan_str = datafusion_physical_plan::displayable(plan.as_ref())
+            .indent(false)
+            .to_string();
+        assert!(plan_str.contains("LimitedDistinctSink"), "{plan_str}");
+        let actual = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+        let mut seen: HashSet<(Option<String>, Option<String>)> =
+            HashSet::with_capacity(50);
+        let mut count = 0usize;
+        for batch in &actual {
+            let ac = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let bc = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            for i in 0..batch.num_rows() {
+                count += 1;
+                let pair = (
+                    (!ac.is_null(i)).then(|| ac.value(i).to_owned()),
+                    (!bc.is_null(i)).then(|| bc.value(i).to_owned()),
+                );
+                assert!(
+                    seen.insert(pair.clone()),
+                    "Repro A: duplicate row emitted: {pair:?}"
+                );
+                assert!(
+                    oracle.contains(&pair),
+                    "Repro A: row missing from oracle: {pair:?}"
+                );
+            }
+        }
+        assert_eq!(count, 50, "Repro A: expected 50 rows, got {count}");
+        drop(plan);
+        wait_zero_leaks(&runtime, "repro_a_full_join_radix_ld").await;
+    }
+
+    // --- Repro B: Spilled INNER JOIN (60K keys each, 10 MiB pool, LIMIT 20000) ---
+    {
+        let a_schema =
+            Arc::new(Schema::new(vec![Field::new("ak", DataType::Utf8, false)]));
+        let b_schema =
+            Arc::new(Schema::new(vec![Field::new("bk", DataType::Utf8, false)]));
+
+        let n_rows = 60_000usize;
+        let mut a_batches = Vec::new();
+        let mut b_batches = Vec::new();
+        let mut oracle: HashSet<String> = HashSet::with_capacity(n_rows);
+        for start in (0..n_rows).step_by(4096) {
+            let end = (start + 4096).min(n_rows);
+            let ks: Vec<String> = (start..end)
+                .map(|i| format!("join_spill_key_{}_{i:016}", "p".repeat(160)))
+                .collect();
+            for k in &ks {
+                oracle.insert(k.clone());
+            }
+            a_batches.push(RecordBatch::try_new(
+                Arc::clone(&a_schema),
+                vec![Arc::new(StringArray::from(ks.clone()))],
+            )?);
+            b_batches.push(RecordBatch::try_new(
+                Arc::clone(&b_schema),
+                vec![Arc::new(StringArray::from(ks))],
+            )?);
+        }
+        let a_mem = Arc::new(MemTable::try_new(Arc::clone(&a_schema), vec![a_batches])?);
+        let b_mem = Arc::new(MemTable::try_new(Arc::clone(&b_schema), vec![b_batches])?);
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(10 * 1024 * 1024));
+        let runtime = runtime_with_pool(pool, None)?;
+        let ctx = morsel_context(4, 4096, Arc::clone(&runtime))?;
+        ctx.register_table("a", a_mem)?;
+        ctx.register_table("b", b_mem)?;
+        let sql = "SELECT DISTINCT a.ak FROM a JOIN b ON a.ak = b.bk LIMIT 20000";
+        let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+        let plan_str = datafusion_physical_plan::displayable(plan.as_ref())
+            .indent(false)
+            .to_string();
+        assert!(plan_str.contains("LimitedDistinctSink"), "{plan_str}");
+        let actual = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+        let mut seen: HashSet<String> = HashSet::with_capacity(20_000);
+        let mut count = 0usize;
+        for batch in &actual {
+            let ac = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            for i in 0..batch.num_rows() {
+                count += 1;
+                let k = ac.value(i).to_owned();
+                assert!(seen.insert(k.clone()), "Repro B: duplicate key emitted");
+                assert!(oracle.contains(&k), "Repro B: key missing from oracle");
+            }
+        }
+        assert_eq!(count, 20_000, "Repro B: expected 20000 rows, got {count}");
+        assert!(
+            spill_count(plan.as_ref()) > 0,
+            "Repro B: expected join/distinct to spill under 10 MiB pool"
+        );
+        drop(plan);
+        wait_zero_leaks(&runtime, "repro_b_inner_join_spilled_ld").await;
     }
 
     Ok(())
