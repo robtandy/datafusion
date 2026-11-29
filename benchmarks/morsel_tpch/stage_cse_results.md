@@ -43,20 +43,25 @@ against base `1663c620e`.
   mean, winning **`13 / 22`** queries (`q3`, `q4`, `q7`, `q8`, `q11`, `q12`,
   `q13`, `q14`, `q16`, `q17`, `q20`, `q21`, `q22`) and closing the 22-query sum
   to **`7,780.9 ms` vs. `7,532.7 ms` (`1.033×`)**.
-- **TPC-DS SF=10 verification (`1663c620e` vs. `92a4f5ac0`, fan-out-aware size +
-  selectivity guard):**
+- **TPC-DS SF=10 verification (`1663c620e` vs. `92a4f5ac0` / `e4b1329dc`,
+  fan-out-aware size + selectivity guard & spill-safe `MaterializedStage`):**
   - All 8 guarded queries (`q4`, `q11`, `q74`, `q24`, `q59`, `q61`, `q64`,
     `q95`) preserve exact base plans, row-group counts, and scanned bytes (`q4`
     `3,515.1 → 3,533.0 ms`, `q11` `1,655.8 → 1,682.9 ms`, `q74`
-    `1,031.5 → 1,044.4 ms`, `q64` `2,775.9 → 2,750.1 ms`), and `q11` succeeds
-    under `MORSEL_MEMORY_LIMIT_MB=3072` in `1,650.6 ms` with `0` spills (vs.
-    base `1,654.2 ms`).
+    `1,031.5 → 1,044.4 ms`, `q64` `2,775.9 → 2,750.1 ms`).
+  - Bounded-pool verification at final code head `e4b1329dc` (3 interleaved
+    repeats): `q11` under `MORSEL_MEMORY_LIMIT_MB=3072` completes with `0`
+    spills (`1,718.8 ms` base vs. `1,740.9 ms` after), and single-consumer
+    `q78` under `MORSEL_MEMORY_LIMIT_MB=1024` completes with `0` spills
+    (`2,483.7 ms` base vs. `2,495.2 ms` after).
   - All 7 CSE-active TPC-DS SF=10 queries (`q1`, `q30`, `q65`, `q81`, `q83`,
-    `q88`, `q90`) match base outputs exactly and drop combined execution time
-    from **`3,656.7 → 1,813.5 ms`** (**`2.02×` faster**, **`−1,843.2 ms`**),
-    including **`q88` (`4.78×`)**, **`q90` (`1.80×`)**, **`q65` (`1.68×`)**,
-    **`q1` (`1.66×`)**, **`q30` (`1.42×`)**, and **`q81` (`1.22×`)**, while
-    cutting scanned bytes by **`53.2%`** (`1,845.2 → 862.7 MB`).
+    `q88`, `q90`) match base outputs exactly, record `0` spills under the
+    default unbounded pool at `e4b1329dc` (as do TPC-H `q15` and `q11`), and
+    drop combined execution time from **`3,656.7 → 1,813.5 ms`** (**`2.02×`
+    faster**, **`−1,843.2 ms`**), including **`q88` (`4.78×`)**, **`q90`
+    (`1.80×`)**, **`q65` (`1.68×`)**, **`q1` (`1.66×`)**, **`q30` (`1.42×`)**,
+    and **`q81` (`1.22×`)**, while cutting scanned bytes by **`53.2%`**
+    (`1,845.2 → 862.7 MB`).
 
 ## Environment & Protocol
 
@@ -70,8 +75,12 @@ against base `1663c620e`.
 - **Engines & Revisions:**
   - **Before (base):** `morsel-execution` at `1663c620e` (`morsel_pushdown`,
     `morsel_mode=required`).
-  - **After (PR `#228`):** `92a4f5ac0` (`morsel_pushdown`,
-    `morsel_mode=required`), used for every table below.
+  - **After (PR `#228`):** `92a4f5ac0` (unbounded-pool TPC-H SF=5 & TPC-DS
+    SF=10 tables below) and `e4b1329dc` (adds spill-safe `MaterializedStage`
+    with shared-only proactive spilling and Open-join CSE spill budgets;
+    re-verified zero spills on TPC-H `q15`/`q11` and all 7 CSE-active TPC-DS
+    queries, and used for the bounded-pool `q11`/`q78` table below), both under
+    `morsel_pushdown`, `morsel_mode=required`.
   - **Reference:** DuckDB `2.0.1` (`duckdb_default`), run paired in both TPC-H
     sessions to confirm host stability.
 - **Timing Protocol:** Fresh process per trial, `1` unmeasured warmup + `5`
@@ -146,8 +155,16 @@ base and after.
 | `q64` |   33 |     2,775.9 (2,772.4–2,783.2) |      2,750.1 (2,746.4–2,804.2) | 1.01× |         128 → 128 | 3,739.9 → 3,739.9 |
 | `q95` |    1 |           630.6 (616.7–633.5) |            627.7 (599.2–654.7) | 1.00× |           39 → 39 |     278.7 → 278.7 |
 
-Under `MORSEL_MEMORY_LIMIT_MB=3072`, `q11` completes cleanly with `0` spills and
-no OOM: **`1,654.2 ms` (base)** vs. **`1,650.6 ms` (after `92a4f5ac0`)**.
+### 3c. Bounded-Pool Non-Regression Check (`1663c620e` vs. `e4b1329dc`, 3 Interleaved Repeats)
+
+| Query | Memory Limit | Base `1663c620e` ms (min–max) | Base Spills | After `e4b1329dc` ms (min–max) | After Spills |
+| ----- | -----------: | ----------------------------: | ----------: | -----------------------------: | -----------: |
+| `q11` |   `3072 MiB` |     1,718.8 (1,714.0–1,772.0) |           0 |      1,740.9 (1,724.4–1,757.3) |            0 |
+| `q78` |   `1024 MiB` |     2,483.7 (2,447.9–2,500.2) |           0 |      2,495.2 (2,443.3–2,506.8) |            0 |
+
+Additionally verified at `e4b1329dc` under the default unbounded memory pool
+that TPC-H `q15`/`q11` and all 7 CSE-active TPC-DS queries (`q1`, `q30`, `q65`,
+`q81`, `q83`, `q88`, `q90`) execute with **`0` spills** and unchanged RGs.
 
 ### 3b. All 7 CSE-Active TPC-DS SF=10 Queries
 
