@@ -134,10 +134,10 @@ fn result_capacity(workers: NonZeroUsize) -> usize {
 fn pipeline_uses_stage(pipeline: &Pipeline) -> bool {
     match &pipeline.source {
         Source::Stage(_) => return true,
-        Source::Union(union_src) => {
-            if union_src.branches.iter().any(|b| pipeline_uses_stage(b)) {
-                return true;
-            }
+        Source::Union(union_src)
+            if union_src.branches.iter().any(|b| pipeline_uses_stage(b)) =>
+        {
+            return true;
         }
         _ => {}
     }
@@ -778,7 +778,6 @@ impl Source {
 #[derive(Debug)]
 struct UnionSource {
     branches: Vec<Arc<Pipeline>>,
-    #[cfg_attr(not(feature = "parquet"), expect(dead_code))]
     branch_schemas: Vec<SchemaRef>,
     branch_estimates: Vec<SideEstimate>,
     schema: SchemaRef,
@@ -1817,7 +1816,6 @@ struct UnionRunner {
 }
 
 impl UnionRunner {
-    #[expect(clippy::too_many_arguments)]
     fn start(
         union_src: &UnionSource,
         prepared_branches: Vec<PreparedPipeline>,

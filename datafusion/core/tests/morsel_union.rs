@@ -7,12 +7,13 @@
 use std::fs::File;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use arrow::array::{Int32Array, Int64Array, RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::row::{OwnedRow, RowConverter, SortField};
 use datafusion::common::config::MorselMode;
+use datafusion::common::instant::Instant;
 use datafusion::datasource::MemTable;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::SessionStateBuilder;
@@ -762,7 +763,7 @@ async fn union_dynamic_join_filter_pushdown_and_mixed_branches() -> Result<()> {
             Arc::new(Int32Array::from((0..2000).collect::<Vec<_>>())),
             Arc::new(Int32Array::from(
                 (0..2000)
-                    .map(|k| if (500..=505).contains(&k) { 1 } else { 0 })
+                    .map(|k| i32::from((500..=505).contains(&k)))
                     .collect::<Vec<_>>(),
             )),
         ],
