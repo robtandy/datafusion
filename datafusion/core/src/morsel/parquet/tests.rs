@@ -211,6 +211,7 @@ impl ControlledScan {
                     pushdown_filters: false,
                     bulk_scan_plan: None,
                     dynamic_join_filters: Vec::new(),
+                    dynamic_topn_filter: None,
                     metrics,
                 }),
                 operators: vec![],
@@ -685,6 +686,7 @@ async fn pushdown_skips_phase2_for_unmatched_rg_and_cancels_pending_phase2_io()
                     pushdown_filters: true,
                     bulk_scan_plan: None,
                     dynamic_join_filters: Vec::new(),
+                    dynamic_topn_filter: None,
                     metrics,
                 }),
                 operators: vec![],
@@ -1080,6 +1082,7 @@ fn is_small_single_file_build_requires_known_bounded_row_count() {
             pushdown_filters: false,
             bulk_scan_plan: None,
             dynamic_join_filters: Vec::new(),
+            dynamic_topn_filter: None,
             metrics: ExecutionPlanMetricsSet::new(),
         }
     };
@@ -1137,6 +1140,7 @@ fn validate_dag_rejects_external_dynamic_join_filter_on_shared_stage() {
             probe_key_exprs: vec![Some(Arc::new(Column::new("k", 0)))],
             all_keys_bound: true,
         }],
+        dynamic_topn_filter: None,
         metrics: ExecutionPlanMetricsSet::new(),
     };
 

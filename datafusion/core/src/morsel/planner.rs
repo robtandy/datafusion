@@ -58,7 +58,9 @@ use super::hash_join::{
     HashJoinProbeConfig, JoinOutputCol, ProbeJoinKind, is_supported_join_key_type,
 };
 #[cfg(feature = "parquet")]
-use super::parquet::{ParquetScan, bind_dag_dynamic_join_filters};
+use super::parquet::{
+    ParquetScan, bind_dag_dynamic_join_filters, bind_dag_dynamic_topn_filters,
+};
 use super::sort::{SortSink, TopNSink};
 use super::{
     BoxFuture, Lowering, MemorySource, MorselExec, MorselQueryPlanner, Operator,
@@ -242,6 +244,11 @@ impl MorselQueryPlanner {
                     opt.hash_join_inlist_pushdown_max_distinct_values,
                     opt.hash_join_inlist_pushdown_max_size,
                 )?;
+            }
+            if opt.enable_dynamic_filter_pushdown
+                && opt.enable_topk_dynamic_filter_pushdown
+            {
+                bind_dag_dynamic_topn_filters(&mut builder.stages, &mut pipeline)?;
             }
         }
 

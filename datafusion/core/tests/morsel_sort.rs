@@ -1187,3 +1187,92 @@ async fn parquet_join_utf8view_topn_and_sort_bounded_pool_and_small_batch_sizes(
     assert_eq!(agg_pool.reserved(), 0);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn topn_dynamic_threshold_large_limit_spill_and_stage_parity() -> Result<()> {
+    // 1. Large LIMIT (> GLOBAL_TOPN_TRACKER_MAX_LIMIT = 4096) over 24 row groups
+    //    (24 * 1024 = 24,576 rows) exercises the O(1) full-heap boundary pushdown path
+    //    and verifies dynamic pruning + exact ordered parity vs stock DataFusion.
+    let dir = TempDir::new()?;
+    let rows_per_rg = 1024usize;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("ts", DataType::Int64, false),
+        Field::new("id", DataType::Int32, false),
+        Field::new("payload", DataType::Utf8, false),
+    ]));
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(rows_per_rg))
+        .build();
+    let mut writer = ArrowWriter::try_new(
+        File::create(dir.path().join("large_limit.parquet"))?,
+        Arc::clone(&schema),
+        Some(props),
+    )?;
+    for rg in [
+        18usize, 2, 23, 0, 15, 9, 1, 17, 3, 20, 4, 6, 12, 22, 5, 19, 7, 14, 8, 21, 10,
+        16, 11, 13,
+    ] {
+        let base = (rg as i64) * 10_000;
+        let ts: Vec<i64> = (0..rows_per_rg).map(|r| base + r as i64).collect();
+        let ids: Vec<i32> = (0..rows_per_rg)
+            .map(|r| (rg * rows_per_rg + r) as i32)
+            .collect();
+        let payloads: Vec<String> = (0..rows_per_rg)
+            .map(|r| format!("rg{rg:02}_r{r:04}_{}", "z".repeat(48)))
+            .collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(ts)),
+                Arc::new(Int32Array::from(ids)),
+                Arc::new(StringArray::from(payloads)),
+            ],
+        )?;
+        writer.write(&batch)?;
+        writer.flush()?;
+    }
+    writer.close()?;
+
+    let stock = stock_context(2, 512);
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+    let native = morsel_context_with_pool(2, 512, Arc::clone(&pool), true)?;
+    for ctx in [&stock, &native] {
+        ctx.register_parquet(
+            "big",
+            dir.path().to_str().unwrap(),
+            ParquetReadOptions::default(),
+        )
+        .await?;
+    }
+
+    let large_sql = "SELECT ts, id, payload FROM big ORDER BY ts ASC, id ASC LIMIT 4500";
+    assert_ordered_parity(&stock, &native, large_sql).await?;
+    assert_eq!(pool.reserved(), 0);
+
+    // Verify dynamic row-group pruning actually fired on the large-limit path.
+    let plan = physical(&native, large_sql).await?;
+    let _ = collect(Arc::clone(&plan), native.task_ctx()).await?;
+    let pruned: usize = plan
+        .metrics()
+        .map(|m| {
+            m.sum_by_name("row_groups_pruned_dynamic_filter")
+                .map_or(0, |v| v.as_usize())
+        })
+        .unwrap_or(0);
+    assert!(
+        pruned >= 4,
+        "expected >= 4/12 RGs dynamically pruned on LIMIT 4500 large-limit path, got {pruned}"
+    );
+    assert_eq!(pool.reserved(), 0);
+
+    // 2. TopN inside a DAG stage (subquery feeding an outer filter/sort) also
+    //    produces exact ordered parity and zero memory leaks.
+    let stage_sql = "SELECT t.ts, t.id FROM \
+                     (SELECT ts, id, payload FROM big ORDER BY ts DESC, id DESC LIMIT 15) t \
+                     WHERE t.id >= 0 \
+                     ORDER BY t.ts ASC, t.id ASC";
+    assert_ordered_parity(&stock, &native, stage_sql).await?;
+    assert_eq!(pool.reserved(), 0);
+
+    Ok(())
+}

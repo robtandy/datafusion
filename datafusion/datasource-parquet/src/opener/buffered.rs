@@ -49,7 +49,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::ParquetFileMetrics;
 use crate::decoder_projection::DecoderProjection;
 use crate::metrics::{ByteProgress, RowFilterSkippedFullyMatchedMetric};
-use crate::push_decoder::{RgPlanEntry, RowFilterContext};
+use crate::push_decoder::{RgPlanEntry, RowFilterContext, RowGroupPruner};
 use crate::row_filter::PrebuiltRowFilterCandidate;
 
 const DEFAULT_ADAPTIVE_PROBE_RGS_PER_MODE: usize = 2;
@@ -3328,7 +3328,7 @@ impl Drop for Phase2SliceTracker {
 }
 
 pub(super) enum BufferedReaders {
-    Plain(PlainBufferedReaders),
+    Plain(Box<PlainBufferedReaders>),
     SplitPlain(Box<SplitPlainBufferedReaders>),
     Filtered(Box<FilteredBufferedReaders>),
 }
@@ -3340,8 +3340,11 @@ pub(super) struct PlainBufferedReaders {
     pub(super) file_name: Arc<str>,
     pub(super) baseline: BaselineMetrics,
     pub(super) rg_plan: VecDeque<RgPlanEntry>,
+    pub(super) rg_selections: VecDeque<RowGroupSelection>,
     pub(super) byte_progress: ByteProgress,
     pub(super) ranges: Option<(Vec<Range<u64>>, Vec<Bytes>)>,
+    pub(super) row_group_pruner: Option<RowGroupPruner>,
+    pub(super) row_groups_pruned_dynamic: Count,
 }
 
 pub(super) struct SplitPlainBufferedReadersConfig {
@@ -3357,6 +3360,8 @@ pub(super) struct SplitPlainBufferedReadersConfig {
     pub(super) byte_progress: ByteProgress,
     pub(super) reader: Box<dyn AsyncFileReader>,
     pub(super) split_context: Arc<SplitContext>,
+    pub(super) row_group_pruner: Option<RowGroupPruner>,
+    pub(super) row_groups_pruned_dynamic: Count,
 }
 
 enum PlainRgWork {
@@ -3417,6 +3422,8 @@ pub(super) struct SplitPlainBufferedReaders {
     byte_progress: ByteProgress,
     reader: Box<dyn AsyncFileReader>,
     split_context: Arc<SplitContext>,
+    row_group_pruner: Option<RowGroupPruner>,
+    row_groups_pruned_dynamic: Count,
 }
 
 pub(super) struct FilteredBufferedReadersConfig {
@@ -3441,6 +3448,8 @@ pub(super) struct FilteredBufferedReadersConfig {
     pub(super) direct_store: Option<Arc<dyn ObjectStore>>,
     pub(super) split_context: Option<Arc<SplitContext>>,
     pub(super) adaptive_context: Option<Arc<AdaptiveRowFilterContext>>,
+    pub(super) row_group_pruner: Option<RowGroupPruner>,
+    pub(super) row_groups_pruned_dynamic: Count,
 }
 
 type HandbackRequest = (Vec<Range<u64>>, oneshot::Sender<Result<Vec<Bytes>>>);
@@ -3498,6 +3507,8 @@ pub(super) struct FilteredBufferedReaders {
     split_context: Option<Arc<SplitContext>>,
     adaptive_context: Option<Arc<AdaptiveRowFilterContext>>,
     file_rf_plan: Option<FileRowFilterPlan>,
+    row_group_pruner: Option<Arc<Mutex<RowGroupPruner>>>,
+    row_groups_pruned_dynamic: Count,
 }
 
 impl BufferedReaders {
@@ -3572,6 +3583,8 @@ impl BufferedReaders {
             byte_progress: config.byte_progress,
             reader: config.reader,
             split_context: config.split_context,
+            row_group_pruner: config.row_group_pruner,
+            row_groups_pruned_dynamic: config.row_groups_pruned_dynamic,
         })))
     }
 
@@ -3659,6 +3672,8 @@ impl BufferedReaders {
             split_context: config.split_context,
             adaptive_context: config.adaptive_context,
             file_rf_plan,
+            row_group_pruner: config.row_group_pruner.map(|p| Arc::new(Mutex::new(p))),
+            row_groups_pruned_dynamic: config.row_groups_pruned_dynamic,
         }))
     }
 }
@@ -3680,11 +3695,55 @@ impl MorselPlanner for BufferedReaders {
 }
 
 impl PlainBufferedReaders {
-    fn plan(mut self) -> Result<Option<MorselPlan>> {
+    fn plan(mut self: Box<Self>) -> Result<Option<MorselPlan>> {
         let elapsed_compute = self.baseline.elapsed_compute().clone();
         let _timer = elapsed_compute.timer();
         if let Some((ranges, bytes)) = self.ranges.take() {
             self.decoder.push_ranges(ranges, bytes)?;
+        }
+        if self.row_group_pruner.is_some()
+            && self.decoder.is_at_row_group_boundary()
+            && !self.rg_plan.is_empty()
+        {
+            let remaining = self.decoder.row_groups_remaining();
+            while self.rg_plan.len() > remaining {
+                let entry = self.rg_plan.pop_front().unwrap();
+                let _ = self.rg_selections.pop_front();
+                self.byte_progress.credit(entry.bytes);
+            }
+            if let Some(pruner) = self.row_group_pruner.as_mut() {
+                let mut pruned_count = 0usize;
+                let mut kept_plan = VecDeque::with_capacity(self.rg_plan.len());
+                let mut kept_selections =
+                    VecDeque::with_capacity(self.rg_selections.len());
+                while let (Some(entry), Some(sel)) =
+                    (self.rg_plan.pop_front(), self.rg_selections.pop_front())
+                {
+                    if pruner.should_prune(&[entry.rg_index]) {
+                        pruned_count += 1;
+                        self.row_groups_pruned_dynamic.add(1);
+                        self.byte_progress.credit(entry.bytes);
+                    } else {
+                        kept_plan.push_back(entry);
+                        kept_selections.push_back(sel);
+                    }
+                }
+                self.rg_plan = kept_plan;
+                self.rg_selections = kept_selections;
+                if pruned_count > 0 {
+                    if self.rg_plan.is_empty() {
+                        return Ok(None);
+                    }
+                    let builder =
+                        self.decoder.into_builder().map_err(DataFusionError::from)?;
+                    self.decoder = builder
+                        .with_row_group_selections(
+                            self.rg_selections.iter().cloned().collect(),
+                        )
+                        .build()
+                        .map_err(DataFusionError::from)?;
+                }
+            }
         }
         let plan = match self.decoder.try_next_reader()? {
             DecodeResult::NeedsData(ranges) => {
@@ -3701,6 +3760,7 @@ impl PlainBufferedReaders {
                 let mut compressed_bytes = 0;
                 while self.rg_plan.len() > remaining {
                     compressed_bytes = self.rg_plan.pop_front().unwrap().bytes;
+                    let _ = self.rg_selections.pop_front();
                     self.byte_progress.credit(compressed_bytes);
                 }
                 let reader = BufferedReader {
@@ -3788,6 +3848,19 @@ impl SplitPlainBufferedReaders {
                 let Some(next) = self.pending.pop_front() else {
                     return Ok(None);
                 };
+                let (rg_index, entry_bytes) = match &next {
+                    PlainRgWork::Unsplit { entry, .. } => (entry.rg_index, entry.bytes),
+                    PlainRgWork::Split {
+                        rg_index, entry, ..
+                    } => (*rg_index, entry.bytes),
+                };
+                if let Some(pruner) = self.row_group_pruner.as_mut()
+                    && pruner.should_prune(&[rg_index])
+                {
+                    self.row_groups_pruned_dynamic.add(1);
+                    self.byte_progress.credit(entry_bytes);
+                    continue;
+                }
                 match next {
                     PlainRgWork::Unsplit { selection, entry } => {
                         let decoder = self.build_decoder(selection)?;
@@ -4786,12 +4859,17 @@ impl FilteredBufferedReaders {
                             transport,
                             projection: Arc::clone(&self.projection),
                             file_name: Arc::clone(&self.file_name),
+                            rg_index: entry.rg_index,
                             row_context,
                             elapsed_compute: elapsed_compute.clone(),
                             cache_metrics: self.cache_metrics(),
                             decoded_lease,
                             split_phase2,
                             rg_handle,
+                            row_group_pruner: self.row_group_pruner.clone(),
+                            row_groups_pruned_dynamic: self
+                                .row_groups_pruned_dynamic
+                                .clone(),
                             _in_flight_guard: in_flight_guard,
                         });
                     let file_continuation: Box<dyn MorselPlanner> =
@@ -5010,7 +5088,8 @@ impl FilteredBufferedReaders {
                 let is_last = split_rg.plan.slices.is_empty();
                 let is_first_slice = split_rg.slices_published == 0;
                 let credit_entry_bytes = is_last.then_some(split_rg.entry.bytes);
-                let install_filter = !split_rg.entry.fully_matched;
+                let install_filter =
+                    !split_rg.entry.fully_matched || self.row_group_pruner.is_some();
                 let shared_keys = split_rg
                     .plan
                     .shared_ranges_per_slice
@@ -5235,6 +5314,19 @@ impl FilteredBufferedReaders {
             let Some(next) = self.pending.pop_front() else {
                 return Ok(None);
             };
+            let (rg_index, entry_bytes) = match &next {
+                FilteredRgWork::Unsplit { entry, .. } => (entry.rg_index, entry.bytes),
+                FilteredRgWork::Split {
+                    rg_index, entry, ..
+                } => (*rg_index, entry.bytes),
+            };
+            if let Some(pruner) = &self.row_group_pruner
+                && pruner.lock().should_prune(&[rg_index])
+            {
+                self.row_groups_pruned_dynamic.add(1);
+                self.byte_progress.credit(entry_bytes);
+                continue;
+            }
             match next {
                 FilteredRgWork::Split {
                     rg_index,
@@ -5268,7 +5360,7 @@ impl FilteredBufferedReaders {
                 }
                 FilteredRgWork::Unsplit { selection, entry } => {
                     let (install_filter, use_bulk_projection, mut rg_handle) =
-                        if entry.fully_matched {
+                        if entry.fully_matched && self.row_group_pruner.is_none() {
                             self.row_filter_skipped_fully_matched.add_one();
                             (false, false, None)
                         } else if let Some(adaptive) = &self.adaptive_context {
@@ -5435,12 +5527,15 @@ struct FilteredRowGroupPlanner {
     transport: Phase2Transport,
     projection: Arc<DecoderProjection>,
     file_name: Arc<str>,
+    rg_index: usize,
     row_context: Option<(usize, Range<usize>)>,
     elapsed_compute: Time,
     cache_metrics: PredicateCacheMetrics,
     decoded_lease: Option<SplitDecodedLease>,
     split_phase2: Option<SplitPhase2State>,
     rg_handle: Option<RgProbeHandle>,
+    row_group_pruner: Option<Arc<Mutex<RowGroupPruner>>>,
+    row_groups_pruned_dynamic: Count,
     _in_flight_guard: Option<InFlightReaderGuard>,
 }
 
@@ -5546,6 +5641,17 @@ impl MorselPlanner for FilteredRowGroupPlanner {
 
         match self.stage {
             RgStage::RunFilter => {
+                if let Some(pruner) = &self.row_group_pruner
+                    && pruner.lock().should_prune(&[self.rg_index])
+                {
+                    if self.row_context.is_none() {
+                        self.row_groups_pruned_dynamic.add(1);
+                    }
+                    if let Some(handle) = self.rg_handle.take() {
+                        handle.finish(0);
+                    }
+                    return Ok(None);
+                }
                 let start = self
                     .rg_handle
                     .as_ref()
@@ -6415,6 +6521,8 @@ mod tests {
             ),
             reader: Box::new(reader),
             split_context: split_ctx,
+            row_group_pruner: None,
+            row_groups_pruned_dynamic: Count::new(),
         };
         let readers = BufferedReaders::try_split_plain(cfg)
             .unwrap_or_else(|_| panic!("expected row group to split"));
@@ -7103,6 +7211,8 @@ mod tests {
             ),
             reader: Box::new(merging.clone()),
             split_context: Arc::clone(&split_ctx),
+            row_group_pruner: None,
+            row_groups_pruned_dynamic: Count::new(),
         })
         .unwrap_or_else(|_| panic!("expected row group to split"));
 

@@ -2032,7 +2032,33 @@ impl RowGroupsPrunedParquetOpen {
             .sum();
         byte_progress.credit(in_range_bytes.saturating_sub(planned_bytes));
 
+        let build_buffered_row_group_pruner =
+            |reader_meta: &ArrowReaderMetadata| match &prepared.predicate {
+                Some(predicate)
+                    if prepared.enable_row_group_stats_pruning
+                        && matches!(
+                            DynamicFilterTracking::classify(predicate),
+                            DynamicFilterTracking::Watching(_)
+                        ) =>
+                {
+                    Some(RowGroupPruner::new(
+                        Arc::clone(predicate),
+                        Arc::clone(&prepared.physical_file_schema),
+                        Arc::clone(reader_meta.metadata()),
+                        prepared.predicate_creation_errors.clone(),
+                        prepared.file_metrics.predicate_evaluation_errors.clone(),
+                        prepared.max_in_list_size,
+                    ))
+                }
+                _ => None,
+            };
+
         if buffered && let Some(row_filter_context) = precomputed_context {
+            let row_group_pruner = build_buffered_row_group_pruner(&reader_metadata);
+            let row_groups_pruned_dynamic = prepared
+                .file_metrics
+                .row_groups_pruned_dynamic_filter
+                .clone();
             MetricBuilder::new(&prepared.metrics)
                 .counter("row_filter_predicates", prepared.partition_index)
                 .add(row_filter_context.num_predicates());
@@ -2072,11 +2098,18 @@ impl RowGroupsPrunedParquetOpen {
                     direct_store: prepared.direct_store,
                     split_context: prepared.split_context,
                     adaptive_context: prepared.adaptive_context,
+                    row_group_pruner,
+                    row_groups_pruned_dynamic,
                 }),
             )));
         }
 
         if buffered && let Some(split_context) = prepared.split_context {
+            let row_group_pruner = build_buffered_row_group_pruner(&reader_metadata);
+            let row_groups_pruned_dynamic = prepared
+                .file_metrics
+                .row_groups_pruned_dynamic_filter
+                .clone();
             let pending: Vec<_> = prepared_access_plan
                 .row_groups
                 .into_iter()
@@ -2103,6 +2136,8 @@ impl RowGroupsPrunedParquetOpen {
                 byte_progress,
                 reader: prepared.async_file_reader,
                 split_context,
+                row_group_pruner,
+                row_groups_pruned_dynamic,
             }) {
                 Ok(split_readers) => {
                     return Ok(ParquetOpenState::Buffered(Box::new(split_readers)));
@@ -2111,6 +2146,7 @@ impl RowGroupsPrunedParquetOpen {
                     let cfg = *cfg;
                     let (selections, rg_plan): (Vec<_>, VecDeque<RgPlanEntry>) =
                         cfg.pending.into_iter().unzip();
+                    let rg_selections: VecDeque<_> = selections.iter().cloned().collect();
                     let decoder_config = DecoderBuilderConfig {
                         projection_mask: cfg.projection.projection_mask(),
                         batch_size: cfg.batch_size,
@@ -2122,20 +2158,35 @@ impl RowGroupsPrunedParquetOpen {
                         .build(selections, cfg.reader_metadata)
                         .build()?;
                     return Ok(ParquetOpenState::Buffered(Box::new(
-                        BufferedReaders::Plain(PlainBufferedReaders {
+                        BufferedReaders::Plain(Box::new(PlainBufferedReaders {
                             decoder,
                             reader: cfg.reader,
                             projection: cfg.projection,
                             file_name: cfg.file_name,
                             baseline: cfg.baseline,
                             rg_plan,
+                            rg_selections,
                             byte_progress: cfg.byte_progress,
                             ranges: None,
-                        }),
+                            row_group_pruner: cfg.row_group_pruner,
+                            row_groups_pruned_dynamic: cfg.row_groups_pruned_dynamic,
+                        })),
                     )));
                 }
             }
         }
+
+        let buffered_plain_selections = if buffered {
+            Some(
+                prepared_access_plan
+                    .row_groups
+                    .iter()
+                    .map(|rg| rg.selection.clone())
+                    .collect::<VecDeque<_>>(),
+            )
+        } else {
+            None
+        };
 
         let InitialDecoderState {
             decoder,
@@ -2226,17 +2277,25 @@ impl RowGroupsPrunedParquetOpen {
         };
 
         if buffered {
+            let row_group_pruner = build_buffered_row_group_pruner(&reader_metadata);
+            let row_groups_pruned_dynamic = prepared
+                .file_metrics
+                .row_groups_pruned_dynamic_filter
+                .clone();
             return Ok(ParquetOpenState::Buffered(Box::new(
-                BufferedReaders::Plain(PlainBufferedReaders {
+                BufferedReaders::Plain(Box::new(PlainBufferedReaders {
                     decoder,
                     reader: prepared.async_file_reader,
                     projection: Arc::new(decoder_projection),
                     file_name: prepared.file_name.into(),
                     baseline: prepared.baseline_metrics,
                     rg_plan,
+                    rg_selections: buffered_plain_selections.unwrap_or_default(),
                     byte_progress,
                     ranges: None,
-                }),
+                    row_group_pruner,
+                    row_groups_pruned_dynamic,
+                })),
             )));
         }
 

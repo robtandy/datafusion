@@ -27,6 +27,7 @@ use datafusion_datasource::morsel::Morselizer;
 use datafusion_datasource::source::{DataSource, DataSourceExec};
 use datafusion_datasource_parquet::{
     AdaptiveRowFilterConfig, AdaptiveRowFilterContext, AdaptiveRowFilterMode,
+    CachedParquetFileReaderFactory, DefaultParquetFileReaderFactory, ParquetSplitConfig,
     RowFilterSkipPredicate, file_format::ParquetFormat, metadata::DFParquetMetadata,
     source::ParquetSource,
 };
@@ -40,12 +41,15 @@ use datafusion_physical_expr::scalar_subquery::ScalarSubqueryExpr;
 use datafusion_physical_expr::utils::{
     collect_columns, reassign_expr_columns, split_conjunction,
 };
-use datafusion_physical_expr::{PhysicalExpr, conjunction, create_physical_expr};
+use datafusion_physical_expr::{
+    LexOrdering, PhysicalExpr, PhysicalSortExpr, conjunction, create_physical_expr,
+};
 use datafusion_physical_expr_common::physical_expr::is_volatile;
 use datafusion_physical_plan::ExecutionPlan;
 use datafusion_physical_plan::empty::EmptyExec;
 use datafusion_physical_plan::filter_pushdown::PushedDown;
 use datafusion_physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder};
+use datafusion_physical_plan::sort_pushdown::SortOrderPushdownResult;
 use datafusion_session::Session;
 use futures::StreamExt;
 
@@ -61,6 +65,7 @@ use super::join_filter::{
 };
 use super::metrics::RunMetrics;
 use super::radix_join::RADIX_JOIN_THRESHOLD_ROWS;
+use super::sort::{SharedTopNThreshold, TopNFilterBinding, TopNKeyBinding};
 use super::{Operator, Pipeline, PostSort, Sink, Source, WorkerState, supported_expr};
 
 mod ready;
@@ -106,6 +111,7 @@ pub(super) struct ParquetScan {
     pushdown_filters: bool,
     bulk_scan_plan: Option<BulkScanPlan>,
     dynamic_join_filters: Vec<JoinFilterBinding>,
+    dynamic_topn_filter: Option<Box<TopNFilterBinding>>,
     pub(super) metrics: ExecutionPlanMetricsSet,
 }
 
@@ -160,6 +166,7 @@ impl ParquetScan {
             pushdown_filters: false,
             bulk_scan_plan: None,
             dynamic_join_filters: Vec::new(),
+            dynamic_topn_filter: None,
             metrics: ExecutionPlanMetricsSet::new(),
         };
         if source.schema.as_ref() != scan.projected_schema.as_arrow() {
@@ -1240,6 +1247,17 @@ impl ParquetScan {
         &self.dynamic_join_filters
     }
 
+    pub(super) fn set_dynamic_topn_filter(&mut self, binding: TopNFilterBinding) {
+        if self.config.is_some() && !self.files.is_empty() {
+            self.dynamic_topn_filter = Some(Box::new(binding));
+        }
+    }
+
+    pub(super) fn dynamic_topn_filter(&self) -> Option<&TopNFilterBinding> {
+        self.dynamic_topn_filter.as_deref()
+    }
+
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn start(
         &self,
         context: &TaskContext,
@@ -1248,6 +1266,7 @@ impl ParquetScan {
         measurement: Option<&Arc<RunMetrics>>,
         published_filters: &HashMap<usize, Arc<DynamicJoinFilterData>>,
         keep_dynamic_preds_in_bulk: bool,
+        dynamic_topn_threshold: Option<Arc<SharedTopNThreshold>>,
     ) -> Result<ReadyReaders> {
         let read_ahead = workers.get().min(MAX_READ_AHEAD);
         let claimed_counter =
@@ -1321,6 +1340,44 @@ impl ParquetScan {
             }
         }
         let pushed_dynamic_filter = !pushed_dynamic_preds.is_empty();
+        let mut has_dynamic_topn_filter = false;
+        let mut reordered_files: Option<Vec<PartitionedFile>> = None;
+        if let (Some(threshold), Some(binding)) =
+            (dynamic_topn_threshold.as_ref(), &self.dynamic_topn_filter)
+        {
+            let topn_expr = threshold.dynamic_filter();
+            let mut runtime_opts = context.session_config().options().as_ref().clone();
+            runtime_opts.execution.parquet.pushdown_filters = self.pushdown_filters;
+            let current_cfg = runtime_config_owned.as_ref().unwrap_or(base_config);
+            let update =
+                current_cfg.try_pushdown_filters(vec![topn_expr], &runtime_opts)?;
+            if let Some(updated) = update.updated_node {
+                let mut updated_cfg = updated
+                    .downcast_ref::<FileScanConfig>()
+                    .ok_or_else(|| {
+                        internal_datafusion_err!(
+                            "Expected FileScanConfig from dynamic TopN filter pushdown"
+                        )
+                    })?
+                    .clone();
+                has_dynamic_topn_filter = true;
+                MetricBuilder::new(&self.metrics)
+                    .counter("topn_dynamic_filters_pushed", 0)
+                    .add(1);
+                if let SortOrderPushdownResult::Inexact { inner } =
+                    updated_cfg.try_pushdown_sort(binding.reorder_ordering.as_ref())?
+                    && let Some(sorted_cfg) = inner.downcast_ref::<FileScanConfig>()
+                {
+                    updated_cfg = sorted_cfg.clone();
+                }
+                if let Some(pq_src) =
+                    updated_cfg.file_source().downcast_ref::<ParquetSource>()
+                {
+                    reordered_files = Some(pq_src.reorder_files(self.files.to_vec()));
+                }
+                runtime_config_owned = Some(updated_cfg);
+            }
+        }
         let config = runtime_config_owned.as_ref().unwrap_or(base_config);
         let parquet = config
             .file_source()
@@ -1415,6 +1472,7 @@ impl ParquetScan {
                         published_filters,
                     ));
             let force_bulk_static = !pushed_dynamic_filter
+                && !has_dynamic_topn_filter
                 && !prefer_rf_wave1
                 && !wide_non_pred_payload
                 && self.should_force_bulk_narrow_static_payload(parquet);
@@ -1425,9 +1483,29 @@ impl ParquetScan {
         let is_force_bulk = adaptive_cfg_opt
             .as_ref()
             .is_some_and(|c| c.mode == AdaptiveRowFilterMode::ForceBulk);
+        let topn_has_non_pred_payload = has_dynamic_topn_filter
+            && self.dynamic_topn_filter.as_ref().is_some_and(|binding| {
+                let mut filter_cols: HashSet<String> = parquet
+                    .exact_filter()
+                    .map(|pred| {
+                        collect_columns(&pred)
+                            .into_iter()
+                            .map(|c| c.name().to_owned())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for key in &binding.keys {
+                    filter_cols.insert(key.scan_column.name().to_owned());
+                }
+                self.schema
+                    .fields()
+                    .iter()
+                    .any(|f| !filter_cols.contains(f.name()))
+            });
         let skip_bulk_probe = can_adapt
             && !is_force_bulk
             && (wide_non_pred_payload
+                || topn_has_non_pred_payload
                 || (pushed_dynamic_filter
                     && self.has_selective_dynamic_bloom(parquet, published_filters)));
 
@@ -1467,23 +1545,61 @@ impl ParquetScan {
             }
             Arc::new(ctx)
         });
+        let scan_files = reordered_files
+            .map(Arc::from)
+            .unwrap_or_else(|| Arc::clone(&self.files));
+        let has_custom_reader_factory = parquet
+            .parquet_file_reader_factory()
+            .is_some_and(|factory| {
+                !factory.is::<DefaultParquetFileReaderFactory>()
+                    && !factory.is::<CachedParquetFileReaderFactory>()
+            });
+        // Intra-RG splitting holds `FrontierGuard` and split buffer leases
+        // inside the file continuation planner across slices; never block a
+        // seed lane on `seed_gate` while split execution is enabled. Also skip
+        // seed gating when there are no non-predicate payload columns to save
+        // in Phase 2, when `pushdown_filters` is disabled, when
+        // `num_lanes <= seed_lanes`, or when `self.files.len() <= num_lanes`
+        // (few-file scans where holding lanes back starves workers).
+        let split_enabled = context
+            .session_config()
+            .get_extension::<ParquetSplitConfig>()
+            .map_or_else(|| ParquetSplitConfig::default().enabled, |c| c.enabled);
+        let num_lanes = read_ahead.min(self.files.len());
+        let seed_lanes = dynamic_topn_threshold
+            .as_ref()
+            .map_or(num_lanes, |t| t.configure_seed_lanes(num_lanes));
+        let use_seed_gate = has_dynamic_topn_filter
+            && self.pushdown_filters
+            && topn_has_non_pred_payload
+            && !split_enabled
+            && num_lanes > seed_lanes
+            && self.files.len() > num_lanes;
+        if !use_seed_gate && let Some(t) = &dynamic_topn_threshold {
+            t.release_seed_gate();
+        }
+        let topn_seed_threshold =
+            use_seed_gate.then_some(dynamic_topn_threshold).flatten();
         let work = Arc::new(FileWork {
             morselizer: parquet.create_adaptive_buffered_morselizer(
                 config,
                 context,
                 adaptive_ctx,
             )?,
-            files: Arc::clone(&self.files),
+            files: scan_files,
             next: AtomicUsize::new(0),
             publish,
             measurement: measurement.cloned(),
+            topn_threshold: topn_seed_threshold,
+            seed_lanes,
+            has_custom_reader_factory,
         });
         // Each lane owns one planner and can drive at most one pending I/O
         // phase or hold one reader waiting to publish.
-        for _ in 0..read_ahead.min(self.files.len()) {
+        for lane_id in 0..num_lanes {
             let work = Arc::clone(&work);
             tasks.spawn(async move {
-                work.produce().await?;
+                work.produce(lane_id).await?;
                 Ok(WorkerState::None)
             });
         }
@@ -1716,6 +1832,146 @@ pub(super) fn bind_dag_dynamic_join_filters(
         }
     }
     Ok(())
+}
+
+/// Bind dynamic TopN threshold pushdown across the DAG (root pipeline and any
+/// intermediate stages) whenever a `TopNSink` sits directly over a native
+/// `ParquetScan` (optionally through pass-through `Filter` / `Projection`
+/// operators) and its leading sort key maps directly to a scanned Parquet column.
+pub(super) fn bind_dag_dynamic_topn_filters(
+    stages: &mut [StageSpec],
+    root_pipeline: &mut Pipeline,
+) -> Result<()> {
+    bind_pipeline_dynamic_topn_filter(root_pipeline)?;
+    for stage in stages {
+        if let Some(pipeline) = Arc::get_mut(&mut stage.pipeline) {
+            bind_pipeline_dynamic_topn_filter(pipeline)?;
+        }
+    }
+    Ok(())
+}
+
+fn bind_pipeline_dynamic_topn_filter(pipeline: &mut Pipeline) -> Result<()> {
+    let Sink::TopN { sink, .. } = &pipeline.sink else {
+        return Ok(());
+    };
+    if sink.heap_limit() == 0 {
+        return Ok(());
+    }
+    let Source::Parquet(pq) = &pipeline.source else {
+        return Ok(());
+    };
+    let Some(config) = &pq.config else {
+        return Ok(());
+    };
+    if pq.files.is_empty() {
+        return Ok(());
+    }
+    // Only push through pass-through Filter / Projection operators (never joins).
+    if pipeline
+        .operators
+        .iter()
+        .any(|op| !matches!(op, Operator::Filter { .. } | Operator::Projection(_)))
+    {
+        return Ok(());
+    }
+
+    let schemas = compute_pipeline_schemas(&pipeline.source, &pipeline.operators)?;
+    let scan_schema = &pq.schema;
+    let file_schema = config.file_schema();
+    let ordering = sink.ordering();
+    let mut keys: Vec<TopNKeyBinding> = Vec::with_capacity(ordering.len());
+    let mut reorder_exprs: Vec<PhysicalSortExpr> = Vec::with_capacity(ordering.len());
+
+    for sort_expr in ordering.iter() {
+        let Some(col) = remap_column_through_pass_through_ops(
+            &sort_expr.expr,
+            &pipeline.operators,
+            &schemas,
+        ) else {
+            break;
+        };
+        let scan_field = scan_schema.field(col.index());
+        let dt = scan_field.data_type();
+        // Parquet min/max statistics exclude NaN, while Arrow `total_cmp`
+        // orders `+NaN` above `+Inf` (DESC) and `-NaN` below `-Inf` (ASC).
+        // Stop the mapped prefix before any floating-point key so row groups
+        // mixing NaN with finite values are never wrongfully pruned.
+        let is_float = matches!(
+            dt,
+            arrow::datatypes::DataType::Float16
+                | arrow::datatypes::DataType::Float32
+                | arrow::datatypes::DataType::Float64
+        );
+        if dt.is_nested() || is_float {
+            break;
+        }
+        // Verify the column exists in the physical file schema with the exact
+        // same DataType so Parquet min/max statistics and RowFilter agree.
+        let Ok(file_field) = file_schema.field_with_name(scan_field.name()) else {
+            break;
+        };
+        if file_field.data_type() != dt {
+            break;
+        }
+        let scan_col = Column::new(scan_field.name(), col.index());
+        keys.push(TopNKeyBinding {
+            scan_column: scan_col.clone(),
+            scan_column_nullable: scan_field.is_nullable(),
+            options: sort_expr.options,
+        });
+        reorder_exprs.push(PhysicalSortExpr::new(Arc::new(scan_col), sort_expr.options));
+    }
+
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let Some(reorder_ordering) = LexOrdering::new(reorder_exprs) else {
+        return Ok(());
+    };
+    let covers_full_ordering = keys.len() == ordering.len();
+    let binding = TopNFilterBinding {
+        keys,
+        covers_full_ordering,
+        reorder_ordering,
+    };
+    if let Source::Parquet(pq) = &mut pipeline.source {
+        pq.set_dynamic_topn_filter(binding);
+    }
+    Ok(())
+}
+
+fn remap_column_through_pass_through_ops(
+    expr: &Arc<dyn PhysicalExpr>,
+    operators: &[Operator],
+    schemas: &[SchemaRef],
+) -> Option<Column> {
+    let mut col = expr.downcast_ref::<Column>()?.clone();
+    for (op_idx, op) in operators.iter().enumerate().rev() {
+        let prev_schema = &schemas[op_idx];
+        match op {
+            Operator::Filter {
+                projection: None, ..
+            } => {}
+            Operator::Filter {
+                projection: Some(indices),
+                ..
+            } => {
+                let prev_idx = *indices.get(col.index())?;
+                col = Column::new(prev_schema.field(prev_idx).name(), prev_idx);
+            }
+            Operator::Projection(projector) => {
+                let proj_expr = &projector.projection().as_ref().get(col.index())?.expr;
+                let prev_col = proj_expr.downcast_ref::<Column>()?;
+                col = Column::new(
+                    prev_schema.field(prev_col.index()).name(),
+                    prev_col.index(),
+                );
+            }
+            Operator::HashProbe(_) => return None,
+        }
+    }
+    Some(col)
 }
 
 pub(super) fn collect_pipeline_bound_filter_ids(
@@ -2583,31 +2839,65 @@ async fn run_phase2_lane(
     Ok(())
 }
 
+struct SeedReleaseGuard(Option<Arc<SharedTopNThreshold>>);
+
+impl Drop for SeedReleaseGuard {
+    fn drop(&mut self) {
+        if let Some(t) = self.0.take() {
+            t.release_seed_gate();
+        }
+    }
+}
+
 struct FileWork {
     morselizer: Box<dyn Morselizer>,
     files: Arc<[PartitionedFile]>,
     next: AtomicUsize,
     publish: Publisher,
     measurement: Option<Arc<RunMetrics>>,
+    topn_threshold: Option<Arc<SharedTopNThreshold>>,
+    seed_lanes: usize,
+    has_custom_reader_factory: bool,
 }
 
 impl FileWork {
-    async fn produce(&self) -> Result<()> {
+    async fn produce(&self, lane_id: usize) -> Result<()> {
+        let is_seed_lane = lane_id < self.seed_lanes;
+        if !is_seed_lane && let Some(t) = &self.topn_threshold {
+            t.wait_seed_gate().await;
+        }
+        let _seed_guard =
+            is_seed_lane.then(|| SeedReleaseGuard(self.topn_threshold.clone()));
         while let Some(file) = self.files.get(self.next.fetch_add(1, Ordering::Relaxed)) {
-            self.produce_file(file).await.map_err(|error| {
-                error.context(format!(
-                    "Planning Parquet morsels for {}",
-                    file.object_meta.location
-                ))
-            })?;
+            let published =
+                self.produce_file(file, is_seed_lane)
+                    .await
+                    .map_err(|error| {
+                        error.context(format!(
+                            "Planning Parquet morsels for {}",
+                            file.object_meta.location
+                        ))
+                    })?;
+            if is_seed_lane
+                && !published
+                && let Some(t) = &self.topn_threshold
+                && !t.is_seed_released()
+            {
+                t.on_seed_rg_completed();
+            }
             // Files pruned without publishing a reader may not suspend in I/O.
             tokio::task::coop::consume_budget().await;
         }
         Ok(())
     }
 
-    async fn produce_file(&self, file: &PartitionedFile) -> Result<()> {
+    async fn produce_file(
+        &self,
+        file: &PartitionedFile,
+        is_seed_lane: bool,
+    ) -> Result<bool> {
         let mut planner = self.morselizer.plan_file(file.clone())?;
+        let mut published_any = false;
         while let Some(mut step) = planner.plan()? {
             let mut morsels = step.take_morsels();
             let mut ready = step.take_ready_planners();
@@ -2616,6 +2906,14 @@ impl FileWork {
                 let rg_filter = ready.pop().unwrap();
                 let file_continuation = ready.pop().unwrap();
                 self.publish.send_filter(rg_filter).await;
+                published_any = true;
+                if is_seed_lane
+                    && !self.has_custom_reader_factory
+                    && let Some(t) = &self.topn_threshold
+                    && !t.is_seed_released()
+                {
+                    t.wait_seed_gate().await;
+                }
                 planner = file_continuation;
                 continue;
             }
@@ -2626,6 +2924,14 @@ impl FileWork {
             }
             if let Some(morsel) = morsels.pop() {
                 self.publish.send(morsel).await;
+                published_any = true;
+                if is_seed_lane
+                    && !self.has_custom_reader_factory
+                    && let Some(t) = &self.topn_threshold
+                    && !t.is_seed_released()
+                {
+                    t.wait_seed_gate().await;
+                }
             }
             planner = if let Some(io) = pending {
                 match &self.measurement {
@@ -2638,6 +2944,6 @@ impl FileWork {
                 break;
             };
         }
-        Ok(())
+        Ok(published_any)
     }
 }
