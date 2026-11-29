@@ -9,8 +9,9 @@ SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one
 This note records the quiet-host paired before/after benchmarks and full parity
 verification for **Materialized CTE & Common Subplan (Stage) CSE** (`#228`) in
 the opt-in experimental morsel planner and DAG runtime
-(`datafusion/core/src/morsel/`), all measured at final code revision `92a4f5ac0`
-against base `1663c620e`.
+(`datafusion/core/src/morsel/`), measured against base `1663c620e` (unbounded-pool
+tables at `92a4f5ac0`; bounded-pool `q65`/`q78`/`q11` and zero-spill checks at
+`b9e839185` / `8b8b59a17`).
 
 ## Summary of Results
 

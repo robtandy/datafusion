@@ -2898,7 +2898,6 @@ impl Pipeline {
                                 Vec::new(),
                                 None,
                                 ctx.memory_pool(),
-                                false,
                             );
                             let res = Self::run_single_build_pipeline(
                                 &bp,
@@ -5828,7 +5827,6 @@ impl Pipeline {
                 consumer_counts,
                 stage_seed_buffers,
                 context.memory_pool(),
-                context.runtime_env().disk_manager.tmp_files_enabled(),
             );
 
             if let Some(sq_state) = &scalar_subqueries {

@@ -22,7 +22,7 @@ use datafusion::common::config::MorselMode;
 use datafusion::datasource::MemTable;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::SessionStateBuilder;
-use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+use datafusion::execution::memory_pool::{FairSpillPool, GreedyMemoryPool, MemoryPool};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::morsel::{MorselMetrics, MorselQueryPlanner};
 use datafusion::physical_plan::{ExecutionPlan, collect, displayable, execute_stream};
@@ -2069,11 +2069,11 @@ async fn selective_duplicated_sibling_still_guards_fact_aggregate_cross_pushdown
 }
 
 #[tokio::test]
-async fn sparse_key_equijoin_spills_stage_cleanly_under_bounded_pool() -> Result<()> {
+async fn sparse_key_equijoin_skips_cse_under_bounded_pool() -> Result<()> {
     // Regression test: sparse keys `k = (i % 4) * 1_000_000` over 4,000 rows
-    // produce 4M output rows whose min/max span looks wide, so stage output
-    // must spill cleanly instead of failing with `ResourcesExhausted` under an
-    // 8 MB GreedyMemoryPool.
+    // produce 4M output rows despite a wide min/max span; exact per-key
+    // multiplicity inspection rejects sharing so the join streams cleanly with
+    // 0 spills under an 8 MB GreedyMemoryPool.
     let dir = TempDir::new()?;
     let n = 4_000i64;
     let schema = Arc::new(Schema::new(vec![
@@ -2122,9 +2122,10 @@ async fn sparse_key_equijoin_spills_stage_cleanly_under_bounded_pool() -> Result
 }
 
 #[tokio::test]
-async fn skewed_key_equijoin_spills_stage_cleanly_under_bounded_pool() -> Result<()> {
+async fn skewed_key_equijoin_skips_cse_under_bounded_pool() -> Result<()> {
     // Regression test: skewed keys (`k = 0` for 2,000 rows, unique keys
-    // otherwise -> 4M+ output rows) must spill cleanly under an 8 MB pool.
+    // otherwise -> 4M+ output rows) are rejected by exact per-key multiplicity
+    // inspection so the join streams cleanly with 0 spills under an 8 MB pool.
     let dir = TempDir::new()?;
     let n = 4_000i64;
     let schema = Arc::new(Schema::new(vec![
@@ -2370,11 +2371,10 @@ async fn single_consumer_stage_fitting_in_bounded_pool_does_not_proactively_spil
 }
 
 #[tokio::test]
-async fn sparse_key_equijoin_spills_stage_under_default_unbounded_pool() -> Result<()> {
-    // Regression test: even under the default unbounded memory pool, a shared
-    // Open-join CSE stage whose actual output blows past its admitted budget
-    // (e.g. sparse keys `k = (i % 4) * 1_000_000` producing 4M rows / ~32 MB
-    // vs ~32 KB estimated) must spill to disk instead of growing unboundedly.
+async fn sparse_key_equijoin_skips_cse_under_default_unbounded_pool() -> Result<()> {
+    // Regression test: under the default unbounded memory pool, exact per-key
+    // multiplicity inspection rejects high-fanout sparse-key joins (`k = (i % 4)
+    // * 1_000_000`) instead of materializing or spilling exploded outputs.
     let dir = TempDir::new()?;
     let n = 4_000i64;
     let schema = Arc::new(Schema::new(vec![
@@ -2475,5 +2475,110 @@ async fn shared_blocking_stage_fitting_in_bounded_pool_does_not_proactively_spil
     );
     drop(plan);
     wait_for_zero_reserved(&pool).await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fair_spill_pool_stages_fitting_in_pool_do_not_spill() -> Result<()> {
+    // Regression test: `MorselStageOutput` must register with `can_spill=false`
+    // (matching resident data in hash_join / radix_agg) so `FairSpillPool` does
+    // not cap single-consumer or shared blocking stages at a small fair share
+    // and force unnecessary spilling when the pool has plenty of room.
+    let dir = TempDir::new()?;
+    let n = 16_384i64;
+    let fact_schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("payload", DataType::Utf8, false),
+    ]));
+    let payloads: Vec<String> =
+        (0..n).map(|i| format!("grp_{i:06}_{:x>289}", "")).collect();
+    let fact_batch = RecordBatch::try_new(
+        fact_schema,
+        vec![
+            Arc::new(Int64Array::from((0..n).collect::<Vec<_>>())) as ArrayRef,
+            Arc::new(StringArray::from(payloads)),
+        ],
+    )?;
+    let dim_schema = Arc::new(Schema::new(vec![
+        Field::new("dk", DataType::Int64, false),
+        Field::new("tag", DataType::Int64, false),
+    ]));
+    let dim_batch = RecordBatch::try_new(
+        dim_schema,
+        vec![
+            Arc::new(Int64Array::from((0..128).collect::<Vec<_>>())) as ArrayRef,
+            Arc::new(Int64Array::from(
+                (0..128).map(|i| i * 10).collect::<Vec<_>>(),
+            )),
+        ],
+    )?;
+    let fact_path = write_parquet_table(&dir, "fact", &[fact_batch], 2_048)?;
+    let dim_path = write_parquet_table(&dir, "dim", &[dim_batch], 128)?;
+
+    let stock = stock_context(4, 2048);
+    stock
+        .register_parquet("fact", &fact_path, ParquetReadOptions::default())
+        .await?;
+    stock
+        .register_parquet("dim", &dim_path, ParquetReadOptions::default())
+        .await?;
+
+    let single_consumer_sql = "
+        SELECT g.k, g.p, d.tag
+        FROM (
+            SELECT k, MAX(payload) AS p
+            FROM fact
+            GROUP BY k
+        ) g
+        LEFT JOIN dim d ON g.k = d.dk
+        ORDER BY d.tag, g.k
+        LIMIT 20
+    ";
+    for pool_mb in [16usize, 24] {
+        let pool: Arc<dyn MemoryPool> =
+            Arc::new(FairSpillPool::new(pool_mb * 1024 * 1024));
+        let native = morsel_context(4, 2048, false, Some(Arc::clone(&pool)), None);
+        native
+            .register_parquet("fact", &fact_path, ParquetReadOptions::default())
+            .await?;
+        native
+            .register_parquet("dim", &dim_path, ParquetReadOptions::default())
+            .await?;
+        let (plan, _) = assert_parity(&stock, &native, single_consumer_sql, true).await?;
+        let spills = plan.metrics().and_then(|m| m.spill_count()).unwrap_or(0);
+        assert_eq!(
+            spills, 0,
+            "single-consumer stage must not spill under {pool_mb} MiB FairSpillPool (got {spills})"
+        );
+        drop(plan);
+        wait_for_zero_reserved(&pool).await;
+    }
+
+    let shared_blocking_sql = "
+        WITH g AS (
+            SELECT k, MAX(payload) AS p
+            FROM fact
+            GROUP BY k
+        )
+        SELECT (SELECT MIN(p) FROM g) AS min_p, (SELECT MAX(p) FROM g) AS max_p
+    ";
+    let pool_16: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(16 * 1024 * 1024));
+    let native_16 = morsel_context(4, 2048, false, Some(Arc::clone(&pool_16)), None);
+    native_16
+        .register_parquet("fact", &fact_path, ParquetReadOptions::default())
+        .await?;
+    let (plan, _) = assert_parity(&stock, &native_16, shared_blocking_sql, false).await?;
+    let explain = displayable(plan.as_ref()).indent(false).to_string();
+    assert!(
+        explain.contains("(shared, consumers=2)"),
+        "expected shared blocking stage cse_0 under FairSpillPool, got:\n{explain}"
+    );
+    let spills = plan.metrics().and_then(|m| m.spill_count()).unwrap_or(0);
+    assert_eq!(
+        spills, 0,
+        "shared blocking stage must not spill under 16 MiB FairSpillPool (got {spills})"
+    );
+    drop(plan);
+    wait_for_zero_reserved(&pool_16).await;
     Ok(())
 }

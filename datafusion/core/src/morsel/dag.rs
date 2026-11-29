@@ -282,10 +282,14 @@ impl SharedStageMemory {
     pub(super) fn new(
         seed_buffers: Option<Arc<HashSet<usize>>>,
         pool: &Arc<dyn MemoryPool>,
-        can_spill: bool,
     ) -> Arc<Self> {
+        // Register as non-spillable (`with_can_spill(false)`), matching
+        // resident hash_join / radix_agg data so `FairSpillPool` does not cap
+        // in-memory stages at a narrow fair share when the pool has headroom;
+        // reactive spilling on `ResourcesExhausted` and Open-join proactive
+        // spill thresholds do not depend on `can_spill`.
         let reservation = MemoryConsumer::new("MorselStageOutput")
-            .with_can_spill(can_spill)
+            .with_can_spill(false)
             .register(pool);
         Arc::new(Self {
             seed_buffers,
@@ -438,11 +442,9 @@ impl DagRuntime {
         consumer_counts: Vec<usize>,
         seed_buffers: Option<Arc<HashSet<usize>>>,
         pool: &Arc<dyn MemoryPool>,
-        can_spill: bool,
     ) -> Self {
         let n = stages.len();
-        let memory =
-            (n > 0).then(|| SharedStageMemory::new(seed_buffers, pool, can_spill));
+        let memory = (n > 0).then(|| SharedStageMemory::new(seed_buffers, pool));
         Self {
             stages,
             outputs: vec![None; n],
