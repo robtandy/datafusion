@@ -5231,3 +5231,163 @@ async fn topn_dynamic_threshold_lexicographic_multikey_pruning_and_partial_prefi
 
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn topn_dynamic_threshold_single_file_overlapping_rgs_keeps_row_filter_conjunct()
+-> Result<()> {
+    // Regression test: `conjunct_is_always_true` must NOT elide a live
+    // `DynamicFilterPhysicalExpr` from `RowFilter` when a single file opens
+    // before the TopN threshold is established.
+    //
+    // 16 overlapping row groups in ONE file: every RG has `min(ts) = 0` so
+    // row-group min/max pruning cannot prune any RG, while RGs 1..15 only have
+    // `tag = 'hit_google'` on high `ts >= 1000` rows. Retaining the live TopN
+    // conjunct in `RowFilter` lets RGs 1..15 drop to 0 rows before Phase-2.
+    let dir = TempDir::new()?;
+    let rows_per_rg = 256usize;
+    let num_rgs = 16usize;
+    let mut fields = vec![
+        Field::new("ts", DataType::Int64, false),
+        Field::new("id", DataType::Int32, false),
+        Field::new("tag", DataType::Utf8, false),
+    ];
+    for c in 0..8 {
+        fields.push(Field::new(format!("payload_{c}"), DataType::Utf8, false));
+    }
+    let schema = Arc::new(Schema::new(fields));
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(rows_per_rg))
+        .build();
+    let mut writer = ArrowWriter::try_new(
+        File::create(dir.path().join("single_overlap.parquet"))?,
+        Arc::clone(&schema),
+        Some(props),
+    )?;
+    for rg in 0..num_rgs {
+        let ts: Vec<i64> = (0..rows_per_rg)
+            .map(|r| {
+                if rg == 0 && r < 10 {
+                    r as i64
+                } else if r == 0 {
+                    // Overlap min(ts) = 0 across all RGs so RG stats can't prune.
+                    0
+                } else {
+                    1000 + (rg as i64) * 1000 + r as i64
+                }
+            })
+            .collect();
+        let ids: Vec<i32> = (0..rows_per_rg)
+            .map(|r| (rg * rows_per_rg + r) as i32)
+            .collect();
+        let tags: Vec<&str> = (0..rows_per_rg)
+            .map(|r| {
+                if (rg == 0 && r < 10) || (rg > 0 && (10..20).contains(&r)) {
+                    "hit_google"
+                } else {
+                    "miss"
+                }
+            })
+            .collect();
+        let mut cols: Vec<Arc<dyn Array>> = vec![
+            Arc::new(Int64Array::from(ts)),
+            Arc::new(Int32Array::from(ids)),
+            Arc::new(StringArray::from(tags)),
+        ];
+        for c in 0..8 {
+            let vals: Vec<String> = (0..rows_per_rg)
+                .map(|r| format!("rg{rg:02}_c{c}_r{r:03}_{}", "p".repeat(128)))
+                .collect();
+            cols.push(Arc::new(StringArray::from(vals)));
+        }
+        let batch = RecordBatch::try_new(Arc::clone(&schema), cols)?;
+        writer.write(&batch)?;
+        writer.flush()?;
+    }
+    writer.close()?;
+
+    let run = |mode: &str, enable_topk_dyn: bool, sql: &str| {
+        let dir_path = dir.path().to_str().unwrap().to_owned();
+        let mode = mode.to_owned();
+        let sql = sql.to_owned();
+        async move {
+            let mut config = SessionConfig::new()
+                .with_target_partitions(1)
+                .with_batch_size(256)
+                .with_repartition_file_scans(false);
+            config.options_mut().execution.parquet.pushdown_filters = true;
+            config.options_mut().execution.parquet.reorder_filters = true;
+            config
+                .options_mut()
+                .optimizer
+                .enable_topk_dynamic_filter_pushdown = enable_topk_dyn;
+            let ctx = SessionContext::new_with_config(config);
+            ctx.register_parquet("overlap", &dir_path, ParquetReadOptions::default())
+                .await?;
+            ctx.sql(&format!("SET datafusion.execution.morsel_mode = '{mode}'"))
+                .await?;
+            let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
+            let batches = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+            let bytes = sum_metric_tree(plan.as_ref(), "bytes_scanned");
+            let rf_preds = sum_metric_tree(plan.as_ref(), "row_filter_predicates");
+            let rows_pruned = sum_metric_tree(plan.as_ref(), "pushdown_rows_pruned");
+            Ok::<_, datafusion::error::DataFusionError>((
+                batches,
+                bytes,
+                rf_preds,
+                rows_pruned,
+            ))
+        }
+    };
+
+    // Case 1: static LIKE + TopN dynamic conjunct on a single overlapping file.
+    let sql_like =
+        "SELECT * FROM overlap WHERE tag LIKE '%google%' ORDER BY ts ASC LIMIT 5";
+    let (expected_like, _, _, _) = run("off", true, sql_like).await?;
+    let (off_like, bytes_off_like, rf_off_like, _) =
+        run("required", false, sql_like).await?;
+    let (on_like, bytes_on_like, rf_on_like, _) = run("required", true, sql_like).await?;
+    assert_eq!(
+        batches_to_sort_string(&off_like),
+        batches_to_sort_string(&expected_like)
+    );
+    assert_eq!(
+        batches_to_sort_string(&on_like),
+        batches_to_sort_string(&expected_like)
+    );
+    assert_eq!(rf_off_like, 1);
+    assert_eq!(
+        rf_on_like, 2,
+        "single-file overlapping scan must retain both static and dynamic TopN conjuncts in RowFilter"
+    );
+    assert!(
+        bytes_on_like * 2 < bytes_off_like,
+        "retaining TopN conjunct in single-file RowFilter must skip Phase-2 payload fetches: on={bytes_on_like}, off={bytes_off_like}"
+    );
+
+    // Case 2: dynamic TopN conjunct ONLY (no static WHERE) on a single overlapping file.
+    // RG 0 sets `ts < 5`; RGs 1..4 each have one `ts = 0` row so RowFilter prunes
+    // their 255 high-ts rows (1020 rows total) until five `ts = 0` rows tighten
+    // the threshold to `ts < 0`, after which RowGroupPruner prunes RGs 5..15.
+    let sql_nofilter = "SELECT * FROM overlap ORDER BY ts ASC LIMIT 5";
+    let (expected_nf, _, _, _) = run("off", true, sql_nofilter).await?;
+    let (on_nf, bytes_on_nf, rf_on_nf, pruned_on_nf) =
+        run("required", true, sql_nofilter).await?;
+    let (_, bytes_off_nf, _, _) = run("required", false, sql_nofilter).await?;
+    assert_eq!(
+        batches_to_sort_string(&on_nf),
+        batches_to_sort_string(&expected_nf)
+    );
+    assert_eq!(
+        rf_on_nf, 1,
+        "single-file TopN scan without static WHERE must retain the live dynamic TopN conjunct in RowFilter"
+    );
+    assert!(
+        pruned_on_nf >= 4 * (rows_per_rg - 2),
+        "expected RowFilter to prune high-ts rows on overlapping RGs, got pushdown_rows_pruned={pruned_on_nf}"
+    );
+    assert!(
+        bytes_on_nf * 2 < bytes_off_nf,
+        "expected dynamic RowFilter + RG pruning to cut bytes_scanned >2x on overlapping single file: on={bytes_on_nf}, off={bytes_off_nf}"
+    );
+    Ok(())
+}

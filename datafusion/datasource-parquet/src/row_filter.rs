@@ -68,7 +68,8 @@ use datafusion_common::cast::as_boolean_array;
 use datafusion_common::tree_node::TreeNode;
 use datafusion_expr::Operator;
 use datafusion_physical_expr::expressions::{
-    BinaryExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr, LikeExpr, Literal, NotExpr,
+    BinaryExpr, Column, DynamicFilterTracking, InListExpr, IsNotNullExpr, IsNullExpr,
+    LikeExpr, Literal, NotExpr,
 };
 use datafusion_physical_expr::utils::{collect_columns, reassign_expr_columns};
 use datafusion_physical_expr::{PhysicalExpr, conjunction, split_conjunction};
@@ -655,6 +656,15 @@ fn conjunct_is_always_true(
     file_schema: &SchemaRef,
     pruning_stats: &RowGroupPruningStatistics<'_>,
 ) -> bool {
+    // A conjunct containing a not-yet-complete dynamic filter (e.g. a live TopN
+    // threshold starting as `lit(true)`) can tighten mid-file and must never be
+    // elided from the file's RowFilter based on its file-open snapshot.
+    if matches!(
+        DynamicFilterTracking::classify(expr),
+        DynamicFilterTracking::Watching(_)
+    ) {
+        return false;
+    }
     // Parquet min/max statistics omit IEEE-754 NaN values, so a row group
     // whose stats satisfy e.g. `f <= 10.0` may still contain NaN rows that
     // fail the predicate. Never elide conjuncts referencing floating-point

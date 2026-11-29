@@ -1663,13 +1663,18 @@ impl SharedTopNThreshold {
 
     fn publish_predicate(&self, new_gen: u64, thresholds: &[ScalarValue]) -> Result<()> {
         let predicate = self.build_predicate(thresholds)?;
-        let mut pub_gen = self.published_gen.lock();
-        if new_gen > *pub_gen {
-            if let Some(pred) = predicate {
-                self.dynamic_filter.update(pred)?;
+        {
+            let mut pub_gen = self.published_gen.lock();
+            if new_gen > *pub_gen {
+                if let Some(pred) = predicate {
+                    self.dynamic_filter.update(pred)?;
+                }
+                *pub_gen = new_gen;
             }
-            *pub_gen = new_gen;
         }
+        // Release waiting Parquet lanes as soon as the first global threshold
+        // predicate is live instead of holding them until an entire RG completes.
+        self.release_seed_gate();
         Ok(())
     }
 

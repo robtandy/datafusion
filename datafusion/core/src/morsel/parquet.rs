@@ -1509,11 +1509,8 @@ impl ParquetScan {
                 || (pushed_dynamic_filter
                     && self.has_selective_dynamic_bloom(parquet, published_filters)));
 
-        let ready_capacity = if has_dynamic_topn_filter && wide_non_pred_payload {
-            read_ahead.min(4)
-        } else if has_pushed_filter
+        let ready_capacity = if has_pushed_filter
             && !is_force_bulk
-            && !has_dynamic_topn_filter
             && (pushed_dynamic_filter || prefer_rf_wave1)
         {
             read_ahead.saturating_mul(2).min(MAX_READ_AHEAD)
@@ -1561,29 +1558,28 @@ impl ParquetScan {
         // inside the file continuation planner across slices; never block a
         // seed lane on `seed_gate` while split execution is enabled. Also skip
         // seed gating when there are no non-predicate payload columns to save
-        // in Phase 2 (or `pushdown_filters` is disabled), avoiding ready-wait
-        // stalls on narrow scans where all lanes should run immediately.
+        // in Phase 2, when `pushdown_filters` is disabled, when
+        // `num_lanes <= seed_lanes`, or when `self.files.len() <= num_lanes`
+        // (few-file scans where holding lanes back starves workers).
         let split_enabled = context
             .session_config()
             .get_extension::<ParquetSplitConfig>()
             .map_or_else(|| ParquetSplitConfig::default().enabled, |c| c.enabled);
+        let num_lanes = read_ahead.min(self.files.len());
+        let seed_lanes = dynamic_topn_threshold
+            .as_ref()
+            .map_or(num_lanes, |t| t.configure_seed_lanes(num_lanes));
         let use_seed_gate = has_dynamic_topn_filter
             && self.pushdown_filters
             && topn_has_non_pred_payload
-            && !split_enabled;
+            && !split_enabled
+            && num_lanes > seed_lanes
+            && self.files.len() > num_lanes;
         if !use_seed_gate && let Some(t) = &dynamic_topn_threshold {
             t.release_seed_gate();
         }
         let topn_seed_threshold =
             use_seed_gate.then_some(dynamic_topn_threshold).flatten();
-        let num_lanes = if has_dynamic_topn_filter && wide_non_pred_payload {
-            read_ahead.min(4).min(self.files.len())
-        } else {
-            read_ahead.min(self.files.len())
-        };
-        let seed_lanes = topn_seed_threshold
-            .as_ref()
-            .map_or(num_lanes, |t| t.configure_seed_lanes(num_lanes));
         let work = Arc::new(FileWork {
             morselizer: parquet.create_adaptive_buffered_morselizer(
                 config,
