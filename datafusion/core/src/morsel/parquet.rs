@@ -597,7 +597,7 @@ impl ParquetScan {
     /// (join fan-out) for `key_col_names` in this Parquet build scan:
     /// 1. If Parquet statistics report `Precision::Exact(distinct_count == num_rows)`
     ///    on any key column, keys are provably unique (`Some(1)`).
-    /// 2. Otherwise, for small dimension builds (`<= 262,144` rows, `<= 16 MiB`,
+    /// 2. Otherwise, for small dimension builds (`<= 131,072` rows, `<= 16 MiB`,
     ///    `<= 4` files), read ONLY the key column(s) via `DataSourceExec` and
     ///    count exact per-key multiplicities, stopping early if any key exceeds
     ///    `max_allowed`.
@@ -610,7 +610,7 @@ impl ParquetScan {
         key_col_names: &[&str],
         max_allowed: usize,
     ) -> Option<usize> {
-        const MAX_INSPECT_ROWS: usize = 262_144;
+        const MAX_INSPECT_ROWS: usize = 131_072;
         const MAX_INSPECT_FILE_BYTES: u64 = 16 * 1024 * 1024;
         const MAX_INSPECT_FILES: usize = 4;
 
@@ -824,7 +824,22 @@ impl ParquetScan {
                             && cs.max_value.get_value().is_some()
                     })
                 });
-            if cols_have_bounds
+            let is_non_int_equality = allow_one
+                && c.downcast_ref::<BinaryExpr>().is_some_and(|bin| {
+                    *bin.op() == ExprOperator::Eq
+                        && cols.iter().any(|col| {
+                            file_schema.fields().get(col.index()).is_some_and(|f| {
+                                !f.data_type().is_integer()
+                                    && !matches!(
+                                        f.data_type(),
+                                        arrow::datatypes::DataType::Date32
+                                            | arrow::datatypes::DataType::Date64
+                                    )
+                            })
+                        })
+                });
+            if !is_non_int_equality
+                && cols_have_bounds
                 && datafusion_physical_expr::intervals::utils::check_support(
                     c,
                     file_schema,

@@ -310,7 +310,23 @@ impl SharedStageMemory {
             .is_some_and(|seeds| seeds.contains(&addr))
     }
 
-    fn try_add_batch(&self, batch: &RecordBatch) -> Result<()> {
+    fn preview_batch_delta(&self, batch: &RecordBatch) -> usize {
+        let inner = self.inner.lock();
+        let mut seen = HashSet::new();
+        let mut delta = 0usize;
+        visit_batch_buffers(batch, &mut |addr, cap| {
+            if self.is_seeded(addr)
+                || inner.counted_buffers.contains_key(&addr)
+                || !seen.insert(addr)
+            {
+                return;
+            }
+            delta = delta.saturating_add(cap);
+        });
+        delta
+    }
+
+    fn try_add_batch(&self, batch: &RecordBatch) -> Result<usize> {
         let mut inner = self.inner.lock();
         let mut delta = 0usize;
         visit_batch_buffers(batch, &mut |addr, cap| {
@@ -340,7 +356,7 @@ impl SharedStageMemory {
             });
             return Err(err);
         }
-        Ok(())
+        Ok(delta)
     }
 
     fn release_batches(&self, batches: &[RecordBatch]) {
@@ -405,7 +421,11 @@ impl MaterializedStage {
         self.memory.reserved()
     }
 
-    fn try_reserve_batch(&self, batch: &RecordBatch) -> Result<()> {
+    fn preview_batch_delta(&self, batch: &RecordBatch) -> usize {
+        self.memory.preview_batch_delta(batch)
+    }
+
+    fn try_reserve_batch(&self, batch: &RecordBatch) -> Result<usize> {
         self.memory.try_add_batch(batch)
     }
 
@@ -901,11 +921,11 @@ pub(super) fn ensure_stage<'a>(
                     .expect("SpillContext present when spill_writer is active");
                 return write_spilled_batch(&batch, stage, spill_writer, sc);
             }
-            let batch_bytes = get_record_batch_memory_size(&batch);
+            let batch_delta = stage.preview_batch_delta(&batch);
             let proactive = pool_spill_limit.is_some_and(|lim| {
-                stage.memory_reserved().saturating_add(batch_bytes) > lim
+                stage.memory_reserved().saturating_add(batch_delta) > lim
             }) || budget_spill_limit.is_some_and(|lim| {
-                stage_buffered_bytes.saturating_add(batch_bytes) > lim
+                stage_buffered_bytes.saturating_add(batch_delta) > lim
             });
             if proactive && let Some(sc) = spill_ctx.as_ref() {
                 let drained = stage.drain_for_spill();
@@ -918,9 +938,8 @@ pub(super) fn ensure_stage<'a>(
                 return Ok(());
             }
             match stage.try_reserve_batch(&batch) {
-                Ok(()) => {
-                    *stage_buffered_bytes =
-                        stage_buffered_bytes.saturating_add(batch_bytes);
+                Ok(delta) => {
+                    *stage_buffered_bytes = stage_buffered_bytes.saturating_add(delta);
                     stage.push_reserved(batch);
                     Ok(())
                 }

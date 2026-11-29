@@ -2582,3 +2582,87 @@ async fn fair_spill_pool_stages_fitting_in_pool_do_not_spill() -> Result<()> {
     wait_for_zero_reserved(&pool_16).await;
     Ok(())
 }
+
+#[tokio::test]
+async fn open_join_cse_utf8_no_filter_and_float_eq_do_not_spill_under_default_pool()
+-> Result<()> {
+    // Regression test:
+    // 1. Open-join spill-budget accounting must use deduplicated buffer deltas
+    //    (not raw `get_record_batch_memory_size` sums that double-count shared
+    //    Utf8View page buffers across batches).
+    // 2. Non-integer equality (`d.x = 1.5` on Float64, 50% pass) must not clamp
+    //    to `1e-6` interval selectivity and produce a tiny spill budget that
+    //    spills unnecessarily under the default unbounded pool.
+    let dir = TempDir::new()?;
+    let n = 400_000i64;
+    let f_schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+        Field::new("pad", DataType::Utf8, false),
+    ]));
+    let pads: Vec<String> = (0..n).map(|i| format!("row_{i:07}_{:p>39}", "")).collect();
+    let f_batch = RecordBatch::try_new(
+        f_schema,
+        vec![
+            Arc::new(Int64Array::from(
+                (0..n).map(|i| i % 1000).collect::<Vec<_>>(),
+            )) as ArrayRef,
+            Arc::new(Int64Array::from((0..n).collect::<Vec<_>>())),
+            Arc::new(StringArray::from(pads)),
+        ],
+    )?;
+
+    let d_schema = Arc::new(Schema::new(vec![
+        Field::new("dk", DataType::Int64, false),
+        Field::new("x", DataType::Float64, false),
+    ]));
+    let d_batch = RecordBatch::try_new(
+        d_schema,
+        vec![
+            Arc::new(Int64Array::from((0..1000).collect::<Vec<_>>())) as ArrayRef,
+            Arc::new(arrow::array::Float64Array::from(
+                (0..1000)
+                    .map(|i| if i % 2 == 0 { 1.5 } else { 2.5 })
+                    .collect::<Vec<_>>(),
+            )),
+        ],
+    )?;
+
+    let f_path = write_parquet_table(&dir, "f", &[f_batch], 65_536)?;
+    let d_path = write_parquet_table(&dir, "d", &[d_batch], 1000)?;
+
+    let stock = stock_context(4, 8192);
+    let native = morsel_context(4, 8192, true, None, None);
+    for ctx in [&stock, &native] {
+        ctx.register_parquet("f", &f_path, ParquetReadOptions::default())
+            .await?;
+        ctx.register_parquet("d", &d_path, ParquetReadOptions::default())
+            .await?;
+    }
+
+    let no_filter_sql = "
+        SELECT
+            (SELECT MAX(f.pad) FROM f JOIN d ON f.k = d.dk) AS max_p,
+            (SELECT MIN(f.pad) FROM f JOIN d ON f.k = d.dk) AS min_p
+    ";
+    let (plan1, _) = assert_parity(&stock, &native, no_filter_sql, false).await?;
+    let spills1 = plan1.metrics().and_then(|m| m.spill_count()).unwrap_or(0);
+    assert_eq!(
+        spills1, 0,
+        "no-filter Open-join CSE on 400K Utf8 rows must not spill under default unbounded pool (got {spills1})"
+    );
+
+    let float_eq_sql = "
+        SELECT
+            (SELECT MAX(f.pad) FROM f JOIN d ON f.k = d.dk WHERE d.x = 1.5) AS max_p,
+            (SELECT MIN(f.pad) FROM f JOIN d ON f.k = d.dk WHERE d.x = 1.5) AS min_p
+    ";
+    let (plan2, _) = assert_parity(&stock, &native, float_eq_sql, false).await?;
+    let spills2 = plan2.metrics().and_then(|m| m.spill_count()).unwrap_or(0);
+    assert_eq!(
+        spills2, 0,
+        "float-equality Open-join CSE on 400K Utf8 rows must not spill under default unbounded pool (got {spills2})"
+    );
+
+    Ok(())
+}

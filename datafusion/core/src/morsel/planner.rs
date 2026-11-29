@@ -291,12 +291,12 @@ const CSE_MAX_UNDER_FILTERED_JOIN_BYTES: u64 = 128 * 1024 * 1024;
 /// (covers TPC-H Q11's ~11–18 MiB SF5 stage while keeping shared join stage
 /// outputs bounded before spilling `MorselStageOutput` to disk).
 const CSE_MAX_OPEN_NO_OUTER_FILTER_BYTES: u64 = 64 * 1024 * 1024;
-/// Multiplier and floor applied to an admitted Open-join CSE stage's estimated
-/// byte budget to compute its runtime proactive spill threshold (so even under
-/// an unbounded memory pool, underestimated fan-out spills to disk instead of
-/// growing unboundedly in RAM).
+/// Multiplier applied to an admitted Open-join CSE stage's admission cap to
+/// compute its runtime proactive spill threshold (so even under an unbounded
+/// memory pool, genuine multi-GB blowups spill to disk without prematurely
+/// spilling well-behaved joins when filter selectivity or string width is
+/// underestimated).
 const CSE_OPEN_SPILL_BUDGET_MULTIPLIER: u64 = 4;
-const CSE_OPEN_MIN_SPILL_BUDGET_BYTES: u64 = 32 * 1024 * 1024;
 /// Maximum allowed exact per-key multiplicity on an equi-join build side for
 /// Open-join CSE (rejects high-fanout many-to-many / skewed / sparse-key joins
 /// instead of materializing or spilling exploded join outputs).
@@ -566,19 +566,29 @@ async fn estimate_source_rows_and_selectivity(
 }
 
 /// Estimate `(filtered_build_rows, build_selectivity, per_key_fanout)` for an
-/// equi-join build pipeline. Returns `None` if fan-out cannot be bounded.
+/// equi-join build pipeline. When `require_exact_fanout` is true (Open-join
+/// CSE), returns `None` if fan-out cannot be reliably bounded; when false
+/// (input-selectivity estimation for Blocking `Aggregate` CSE), skips
+/// planning-time key-column scans and assumes 1:1 fan-out.
 async fn estimate_equijoin_build_fanout(
     build_pipeline: &Pipeline,
     build_sink: &HashJoinBuildSink,
     stages: &[StageSpec],
     session: &dyn Session,
+    require_exact_fanout: bool,
 ) -> Option<(f64, f64, f64)> {
     let key_exprs = build_sink.key_exprs();
     if key_exprs.is_empty() {
         return None;
     }
-    let source_key_indices =
-        map_build_keys_to_source_cols(key_exprs, &build_pipeline.operators)?;
+    let source_key_indices = if require_exact_fanout {
+        Some(map_build_keys_to_source_cols(
+            key_exprs,
+            &build_pipeline.operators,
+        )?)
+    } else {
+        None
+    };
     let leading_filters: Vec<Arc<dyn PhysicalExpr>> = build_pipeline
         .operators
         .iter()
@@ -600,12 +610,16 @@ async fn estimate_equijoin_build_fanout(
             if raw_rows == 0.0 {
                 return Some((0.0, 0.0, 0.0));
             }
-            let max_mult = memory_max_key_multiplicity(
-                mem,
-                &source_key_indices,
-                CSE_MAX_OPEN_JOIN_KEY_MULTIPLICITY,
-            )?;
-            let per_key_fanout = (max_mult as f64).max(1.0);
+            let per_key_fanout = if let Some(ref key_indices) = source_key_indices {
+                let max_mult = memory_max_key_multiplicity(
+                    mem,
+                    key_indices,
+                    CSE_MAX_OPEN_JOIN_KEY_MULTIPLICITY,
+                )?;
+                (max_mult as f64).max(1.0)
+            } else {
+                1.0
+            };
             Some((raw_rows * sel, sel, per_key_fanout))
         }
         #[cfg(feature = "parquet")]
@@ -630,24 +644,30 @@ async fn estimate_equijoin_build_fanout(
                 }
             }
             sel = sel.clamp(1e-6, 1.0);
-            let key_names: Vec<&str> = source_key_indices
-                .iter()
-                .map(|&idx| pq.schema.field(idx).name().as_str())
-                .collect();
-            let max_mult = pq
-                .bound_key_max_multiplicity(
-                    session,
-                    &stats,
-                    &key_names,
-                    CSE_MAX_OPEN_JOIN_KEY_MULTIPLICITY,
-                )
-                .await?;
-            let per_key_fanout = (max_mult as f64).max(1.0);
+            let per_key_fanout = if let Some(ref key_indices) = source_key_indices {
+                let key_names: Vec<&str> = key_indices
+                    .iter()
+                    .map(|&idx| pq.schema.field(idx).name().as_str())
+                    .collect();
+                let max_mult = pq
+                    .bound_key_max_multiplicity(
+                        session,
+                        &stats,
+                        &key_names,
+                        CSE_MAX_OPEN_JOIN_KEY_MULTIPLICITY,
+                    )
+                    .await?;
+                (max_mult as f64).max(1.0)
+            } else {
+                1.0
+            };
             Some((raw_rows * sel, sel, per_key_fanout))
         }
         Source::Stage(stage_src) => {
             let stage = stages.get(stage_src.stage_id.0)?;
-            if !stage_keys_are_unique(stage, &source_key_indices) {
+            if let Some(ref key_indices) = source_key_indices
+                && !stage_keys_are_unique(stage, key_indices)
+            {
                 return None;
             }
             let (raw_rows, sel) = estimate_source_rows_and_selectivity(
@@ -664,13 +684,14 @@ async fn estimate_equijoin_build_fanout(
 
 /// Estimate `(materialized_output_bytes, effective_selectivity)` for an open
 /// pipeline (accounting for join fan-out on equi-joins and rejecting CROSS JOINs
-/// and unbounded many-to-many joins).
+/// and unbounded many-to-many joins when `require_exact_fanout` is true).
 fn estimate_open_cse_materialization_async<'a>(
     source: &'a Source,
     operators: &'a [Operator],
     output_schema: &'a SchemaRef,
     stages: &'a [StageSpec],
     session: &'a dyn Session,
+    require_exact_fanout: bool,
 ) -> BoxFuture<'a, Option<(u64, f64)>> {
     Box::pin(async move {
         let mut leading_filters: Vec<Arc<dyn PhysicalExpr>> = Vec::new();
@@ -721,6 +742,7 @@ fn estimate_open_cse_materialization_async<'a>(
                             probe.build_pipeline.source.schema(),
                             stages,
                             session,
+                            false,
                         )
                         .await?;
                         let s = build_sel.clamp(1e-6, 1.0);
@@ -736,6 +758,7 @@ fn estimate_open_cse_materialization_async<'a>(
                                 probe.build_pipeline.source.schema(),
                                 stages,
                                 session,
+                                false,
                             )
                             .await?;
                         let build_row_w = estimate_schema_row_bytes(
@@ -759,6 +782,7 @@ fn estimate_open_cse_materialization_async<'a>(
                                 build_sink,
                                 stages,
                                 session,
+                                require_exact_fanout,
                             )
                             .await?;
                         let join_factor = build_sel * per_key_fanout;
@@ -813,6 +837,7 @@ impl DagBuilder<'_, '_> {
                     &open.schema,
                     &self.stages,
                     self.session,
+                    true,
                 )
                 .await
             }
@@ -828,6 +853,7 @@ impl DagBuilder<'_, '_> {
                     blocking.source.schema(),
                     &self.stages,
                     self.session,
+                    false,
                 )
                 .await
             }
@@ -879,10 +905,8 @@ impl DagBuilder<'_, '_> {
                     }
                     max_bytes
                 };
-                let budget_u64 = est_bytes
-                    .saturating_mul(CSE_OPEN_SPILL_BUDGET_MULTIPLIER)
-                    .max(CSE_OPEN_MIN_SPILL_BUDGET_BYTES)
-                    .min(admitted_cap.saturating_mul(CSE_OPEN_SPILL_BUDGET_MULTIPLIER));
+                let budget_u64 =
+                    admitted_cap.saturating_mul(CSE_OPEN_SPILL_BUDGET_MULTIPLIER);
                 let spill_budget = usize::try_from(budget_u64).unwrap_or(usize::MAX);
                 Some(Some(spill_budget))
             }
