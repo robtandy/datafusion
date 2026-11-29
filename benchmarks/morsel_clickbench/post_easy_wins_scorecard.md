@@ -25,10 +25,10 @@ ClickBench easy-win optimizations merged onto `morsel-execution`:
   engines:** **`morsel_pushdown`** (`morsel_mode=required`) drops from
   `154.1 ms` (`#230`) to **`136.4 ms`** (`136.421 ms`, **`−11.5%`**,
   **`1.13×` faster**), overtaking **ClickHouse `26.11.5.8`** (`142.8 ms`,
-  **`0.96×`** / **`1.05×` faster**), **DuckDB `2.0.1`** (`158.1 ms`,
-  **`0.86×`** / **`1.16×` faster**), **Stock DataFusion `stock_pushdown`**
-  (`161.8 ms`, **`0.84×`** / **`1.19×` faster**), and **Stock DataFusion
-  `stock_default`** (`163.2 ms`, **`0.84×`** / **`1.20×` faster**).
+  **`0.96×`** / **`1.05×` faster**) and widening its lead over **DuckDB
+  `2.0.1`** (`158.1 ms`, **`0.86×`** / **`1.16×` faster**), **Stock DataFusion
+  `stock_pushdown`** (`161.8 ms`, **`0.84×`** / **`1.19×` faster**), and **Stock
+  DataFusion `stock_default`** (`163.2 ms`, **`0.84×`** / **`1.20×` faster**).
 - **43-Query & 41-Query Exec-Only GeoMean — Morsel DataFusion is also #1
   fastest of all 4 engines:** Excluding registration and planning,
   **`morsel_pushdown`** leads on **both** all 43 queries (**`88.3 ms`** vs.
@@ -48,14 +48,14 @@ ClickBench easy-win optimizations merged onto `morsel-execution`:
   `#230`), with a single regex-heavy query (`q28`: `+901.1 ms`) accounting for
   **`49.9%`** of the remaining `+1,807.5 ms` sum difference.
 - **Pairwise query wins — Morsel now beats every competitor on a majority of
-  queries:** `morsel_pushdown` beats **`stock_pushdown`** on **`35 / 43`** (up
-  from `31 / 43`), **`stock_default`** on **`32 / 43`** (up from `29 / 43`),
-  **DuckDB `2.0.1`** on **`26 / 43`** (up from `22 / 43`), and **ClickHouse
-  `26.11.5.8`** on **`22 / 43`** (up from `18 / 43`). Among all 5 arms,
-  `morsel_pushdown` is outright #1 fastest on `14 / 43` queries (and `15 / 43`
-  in the 4-way `morsel_pushdown` / `stock_pushdown` / `duckdb_default` /
-  `clickhouse_default` comparison), sweeping **#1 fastest of all 4 engines** on
-  `q23`, `q17`, `q24`, and `q26`.
+  queries:** `morsel_pushdown` beats **`stock_pushdown`** on **`34 / 43`** (plus
+  1 tie on `q1` at `26.9 ms`, up from `31 / 43`), **`stock_default`** on
+  **`32 / 43`** (up from `29 / 43`), **DuckDB `2.0.1`** on **`26 / 43`** (up
+  from `22 / 43`), and **ClickHouse `26.11.5.8`** on **`22 / 43`** (up from
+  `18 / 43`). Among all 5 arms, `morsel_pushdown` is outright #1 fastest on
+  `14 / 43` queries (and `15 / 43` in the 4-way `morsel_pushdown` /
+  `stock_pushdown` / `duckdb_default` / `clickhouse_default` comparison),
+  sweeping **#1 fastest of all 4 engines** on `q23`, `q17`, `q24`, and `q26`.
 - **100% admission, 100% 4-way Arrow parity, 100% `mincore`, zero spills:**
   `43 / 43` queries admitted under `morsel_mode=required` (`0` rejections on
   both the 20-file and 100-file datasets), `0` Arrow parity mismatches across
@@ -283,16 +283,16 @@ With `#236`–`#238` complete, Morsel DataFusion leads ClickHouse `26.11.5.8` on
 `+1,807.5 ms` Total Sum gap (`10,736.5` vs. `8,929.0 ms`) concentrates heavily
 in a handful of long-tail queries:
 
-| Query | `morsel_pushdown` (ms) | `clickhouse_default` (ms) | Delta (ms) | Share of Sum Gap | Primary Bottleneck                                                             |
-| ----- | ---------------------: | ------------------------: | ---------: | ---------------: | ------------------------------------------------------------------------------ |
-| `q28` |                1,651.1 |                     750.0 |     +901.1 |          `49.9%` | `REGEXP_REPLACE` throughput (`regex` crate vs. ClickHouse RE2 fast path)       |
-| `q33` |                  804.5 |                     528.0 |     +276.5 |          `15.3%` | High-cardinality single-string `GROUP BY "URL"` hash table                     |
-| `q34` |                  800.9 |                     529.0 |     +271.9 |          `15.0%` | High-cardinality `GROUP BY 1, "URL"` (redundant constant key + string hashing) |
-| `q18` |                  741.2 |                     565.0 |     +176.2 |           `9.7%` | Multi-key high-cardinality `GROUP BY ("UserID", minute, "SearchPhrase")`       |
-| `q22` |                  673.1 |                     527.0 |     +146.1 |           `8.1%` | Substring `LIKE '%google%'` + `GROUP BY "SearchPhrase"`                        |
-| `q13` |                  341.5 |                     216.0 |     +125.5 |           `6.9%` | `GROUP BY "SearchPhrase"` string aggregation                                   |
-| `q5`  |                  224.1 |                     125.0 |      +99.1 |           `5.5%` | `COUNT(DISTINCT "UserID")` (`uniq` specialized hash set)                       |
-| `q4`  |                  144.7 |                      72.0 |      +72.7 |           `4.0%` | `COUNT(DISTINCT "UserID")` (`uniq` specialized hash set)                       |
+| Query | `morsel_pushdown` (ms) | `clickhouse_default` (ms) | Delta (ms) | Share of Sum Gap | Primary Bottleneck                                                                                                                                                                                  |
+| ----- | ---------------------: | ------------------------: | ---------: | ---------------: | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `q28` |                1,651.1 |                     750.0 |     +901.1 |          `49.9%` | `REGEXP_REPLACE` throughput (`regex` crate vs. ClickHouse RE2 fast path)                                                                                                                            |
+| `q33` |                  804.5 |                     528.0 |     +276.5 |          `15.3%` | High-cardinality single-string `GROUP BY "URL"` hash table                                                                                                                                          |
+| `q34` |                  800.9 |                     529.0 |     +271.9 |          `15.0%` | High-cardinality `GROUP BY 1, "URL"` (redundant constant key + string hashing)                                                                                                                      |
+| `q18` |                  741.2 |                     565.0 |     +176.2 |           `9.7%` | Multi-key high-cardinality `GROUP BY ("UserID", minute, "SearchPhrase")`                                                                                                                            |
+| `q22` |                  673.1 |                     527.0 |     +146.1 |           `8.1%` | Filter `"Title" LIKE '%Google%' AND "URL" NOT LIKE '%.google.%' AND "SearchPhrase" <> ''` + `GROUP BY "SearchPhrase"` with `MIN("URL")`, `MIN("Title")`, `COUNT(*)`, and `COUNT(DISTINCT "UserID")` |
+| `q13` |                  341.5 |                     216.0 |     +125.5 |           `6.9%` | `GROUP BY "SearchPhrase"` with `COUNT(DISTINCT "UserID")` (`WHERE "SearchPhrase" <> ''`)                                                                                                            |
+| `q5`  |                  224.1 |                     125.0 |      +99.1 |           `5.5%` | `COUNT(DISTINCT "SearchPhrase")` (high-cardinality string distinct)                                                                                                                                 |
+| `q4`  |                  144.7 |                      72.0 |      +72.7 |           `4.0%` | `COUNT(DISTINCT "UserID")` (`uniq` specialized hash set)                                                                                                                                            |
 
 Notably, excluding just `q28` (`REGEXP_REPLACE`), the remaining 42-query sum gap
 to ClickHouse is only `+906.4 ms` (`9,085.4` vs. `8,179.0 ms`, `1.11×`), while
