@@ -4336,3 +4336,630 @@ async fn buffered_row_filter_loads_offset_index_for_like_page_skipping() -> Resu
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn topn_dynamic_threshold_prunes_parquet_row_groups_and_reduces_bytes() -> Result<()>
+{
+    // 16 row groups in a single Parquet file with disjoint `ts` ranges and a wide
+    // `payload` column. With dynamic TopN threshold pushdown enabled vs disabled,
+    // enabling dynamic pushdown must prune most row groups and dramatically reduce
+    // `bytes_scanned` while matching stock DataFusion.
+    let dir = TempDir::new()?;
+    let rows_per_rg = 256usize;
+    let num_rgs = 16usize;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("ts", DataType::Int64, false),
+        Field::new("id", DataType::Int32, false),
+        Field::new("payload", DataType::Utf8, false),
+    ]));
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(rows_per_rg))
+        .build();
+    let mut writer = ArrowWriter::try_new(
+        File::create(dir.path().join("topn_rgs.parquet"))?,
+        Arc::clone(&schema),
+        Some(props),
+    )?;
+    // Write row groups in shuffled order so row-group reordering + dynamic pruning
+    // both get exercised deterministically.
+    let rg_order = [10, 4, 15, 0, 8, 2, 13, 6, 1, 11, 7, 14, 3, 9, 5, 12];
+    for rg in rg_order {
+        let base_ts = (rg as i64) * 10_000;
+        let ts: Vec<i64> = (0..rows_per_rg)
+            .map(|r| base_ts + (r as i64) * 10)
+            .collect();
+        let ids: Vec<i32> = (0..rows_per_rg)
+            .map(|r| (rg * rows_per_rg + r) as i32)
+            .collect();
+        let payloads: Vec<String> = (0..rows_per_rg)
+            .map(|r| format!("rg{rg:02}_row{r:04}_{}", "x".repeat(256)))
+            .collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(ts)),
+                Arc::new(Int32Array::from(ids)),
+                Arc::new(StringArray::from(payloads)),
+            ],
+        )?;
+        writer.write(&batch)?;
+        writer.flush()?;
+    }
+    writer.close()?;
+    assert_eq!(rg_order.len(), num_rgs);
+
+    let run = |mode: &str, enable_topk_dyn: bool| {
+        let dir_path = dir.path().to_str().unwrap().to_owned();
+        let mode = mode.to_owned();
+        async move {
+            let mut config = SessionConfig::new()
+                .with_target_partitions(1)
+                .with_batch_size(256)
+                .with_repartition_file_scans(false);
+            config.options_mut().execution.parquet.pushdown_filters = true;
+            config.options_mut().execution.parquet.reorder_filters = true;
+            config
+                .options_mut()
+                .optimizer
+                .enable_topk_dynamic_filter_pushdown = enable_topk_dyn;
+            let ctx = SessionContext::new_with_config(config);
+            ctx.register_parquet("t", &dir_path, ParquetReadOptions::default())
+                .await?;
+            ctx.sql(&format!("SET datafusion.execution.morsel_mode = '{mode}'"))
+                .await?;
+            let plan = ctx
+                .sql("SELECT ts, id, payload FROM t ORDER BY ts ASC LIMIT 5")
+                .await?
+                .create_physical_plan()
+                .await?;
+            let batches = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+            let bytes = sum_metric_tree(plan.as_ref(), "bytes_scanned");
+            let dyn_pruned =
+                sum_metric_tree(plan.as_ref(), "row_groups_pruned_dynamic_filter");
+            Ok::<_, datafusion::error::DataFusionError>((batches, bytes, dyn_pruned))
+        }
+    };
+
+    let (expected, _stock_bytes, _) = run("off", true).await?;
+    let (actual_disabled, bytes_disabled, dyn_pruned_disabled) =
+        run("required", false).await?;
+    let (actual_enabled, bytes_enabled, dyn_pruned_enabled) =
+        run("required", true).await?;
+
+    assert_eq!(
+        batches_to_sort_string(&actual_disabled),
+        batches_to_sort_string(&expected)
+    );
+    assert_eq!(
+        batches_to_sort_string(&actual_enabled),
+        batches_to_sort_string(&expected)
+    );
+    assert_eq!(dyn_pruned_disabled, 0);
+    assert!(
+        dyn_pruned_enabled >= 10,
+        "expected dynamic TopN pushdown to prune >= 10/16 row groups, got {dyn_pruned_enabled}"
+    );
+    assert!(
+        bytes_enabled * 2 < bytes_disabled,
+        "expected dynamic TopN pushdown to cut bytes_scanned by >2x: enabled={bytes_enabled}, disabled={bytes_disabled}"
+    );
+
+    // Also verify pruning-only mode (`pushdown_filters = false`, PlainBufferedReaders)
+    // and DESC direction prune row groups dynamically and cut bytes_scanned.
+    let run_plain = |mode: &str, enable_topk_dyn: bool, sql: &str| {
+        let dir_path = dir.path().to_str().unwrap().to_owned();
+        let mode = mode.to_owned();
+        let sql = sql.to_owned();
+        async move {
+            let mut config = SessionConfig::new()
+                .with_target_partitions(2)
+                .with_batch_size(256)
+                .with_repartition_file_scans(false);
+            config.options_mut().execution.parquet.pushdown_filters = false;
+            config
+                .options_mut()
+                .optimizer
+                .enable_topk_dynamic_filter_pushdown = enable_topk_dyn;
+            let ctx = SessionContext::new_with_config(config);
+            ctx.register_parquet("t", &dir_path, ParquetReadOptions::default())
+                .await?;
+            ctx.sql(&format!("SET datafusion.execution.morsel_mode = '{mode}'"))
+                .await?;
+            let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
+            let batches = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+            let bytes = sum_metric_tree(plan.as_ref(), "bytes_scanned");
+            let dyn_pruned =
+                sum_metric_tree(plan.as_ref(), "row_groups_pruned_dynamic_filter");
+            Ok::<_, datafusion::error::DataFusionError>((batches, bytes, dyn_pruned))
+        }
+    };
+
+    let desc_sql = "SELECT ts, id, payload FROM t ORDER BY ts DESC LIMIT 5";
+    let (expected_desc, _, _) = run_plain("off", true, desc_sql).await?;
+    let (plain_disabled, plain_bytes_off, _) =
+        run_plain("required", false, desc_sql).await?;
+    let (plain_enabled, plain_bytes_on, plain_dyn_pruned) =
+        run_plain("required", true, desc_sql).await?;
+    assert_eq!(
+        batches_to_sort_string(&plain_disabled),
+        batches_to_sort_string(&expected_desc)
+    );
+    assert_eq!(
+        batches_to_sort_string(&plain_enabled),
+        batches_to_sort_string(&expected_desc)
+    );
+    assert!(
+        plain_dyn_pruned >= 10,
+        "expected PlainBufferedReaders dynamic DESC TopN pruning >= 10/16 RGs, got {plain_dyn_pruned}"
+    );
+    assert!(
+        plain_bytes_on * 2 < plain_bytes_off,
+        "expected PlainBufferedReaders dynamic DESC TopN to cut bytes_scanned by >2x: on={plain_bytes_on}, off={plain_bytes_off}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn topn_dynamic_threshold_multi_file_filter_projection_and_wide_payload()
+-> Result<()> {
+    // 8 files x 2 RGs = 16 RGs, wide payload (12 columns), static predicate +
+    // pass-through Projection renaming/reordering the leading sort key.
+    let dir = TempDir::new()?;
+    let rows_per_rg = 256usize;
+    let mut fields = vec![
+        Field::new("ts", DataType::Int64, false),
+        Field::new("id", DataType::Int32, false),
+        Field::new("tag", DataType::Utf8, false),
+    ];
+    for c in 0..10 {
+        fields.push(Field::new(format!("wide_{c}"), DataType::Utf8, false));
+    }
+    let schema = Arc::new(Schema::new(fields));
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(rows_per_rg))
+        .build();
+
+    // Write 8 files in non-monotonic timestamp order so file reordering +
+    // row-group pruning + RowFilter Phase-2 skipping all fire together.
+    let file_bases = [60_000i64, 20_000, 70_000, 0, 50_000, 10_000, 40_000, 30_000];
+    for (file_idx, base) in file_bases.iter().enumerate() {
+        let mut writer = ArrowWriter::try_new(
+            File::create(dir.path().join(format!("part_{file_idx:02}.parquet")))?,
+            Arc::clone(&schema),
+            Some(props.clone()),
+        )?;
+        for rg in [1usize, 0] {
+            let rg_base = *base + (rg as i64) * 5_000;
+            let ts: Vec<i64> =
+                (0..rows_per_rg).map(|r| rg_base + (r as i64) * 5).collect();
+            let ids: Vec<i32> = (0..rows_per_rg)
+                .map(|r| ((file_idx * 2 + rg) * rows_per_rg + r) as i32)
+                .collect();
+            let tags: Vec<&str> = (0..rows_per_rg)
+                .map(|r| if r % 4 == 0 { "match_me" } else { "skip" })
+                .collect();
+            let mut cols: Vec<Arc<dyn Array>> = vec![
+                Arc::new(Int64Array::from(ts)),
+                Arc::new(Int32Array::from(ids)),
+                Arc::new(StringArray::from(tags)),
+            ];
+            for c in 0..10 {
+                let vals: Vec<String> = (0..rows_per_rg)
+                    .map(|r| format!("f{file_idx}_rg{rg}_c{c}_r{r}_{}", "w".repeat(96)))
+                    .collect();
+                cols.push(Arc::new(StringArray::from(vals)));
+            }
+            let batch = RecordBatch::try_new(Arc::clone(&schema), cols)?;
+            writer.write(&batch)?;
+            writer.flush()?;
+        }
+        writer.close()?;
+    }
+
+    let sql = "SELECT wide_0, wide_9, id, ts AS event_ts \
+               FROM wide_topn \
+               WHERE tag LIKE '%match%' \
+               ORDER BY event_ts ASC, id ASC \
+               LIMIT 5";
+
+    let run = |mode: &str, enable_topk_dyn: bool| {
+        let dir_path = dir.path().to_str().unwrap().to_owned();
+        let mode = mode.to_owned();
+        async move {
+            let mut config = SessionConfig::new()
+                .with_target_partitions(4)
+                .with_batch_size(256)
+                .with_repartition_file_scans(false);
+            config.options_mut().execution.parquet.pushdown_filters = true;
+            config.options_mut().execution.parquet.reorder_filters = true;
+            config
+                .options_mut()
+                .optimizer
+                .enable_topk_dynamic_filter_pushdown = enable_topk_dyn;
+            let ctx = SessionContext::new_with_config(config);
+            ctx.register_parquet("wide_topn", &dir_path, ParquetReadOptions::default())
+                .await?;
+            ctx.sql(&format!("SET datafusion.execution.morsel_mode = '{mode}'"))
+                .await?;
+            let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+            let batches = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+            let bytes = sum_metric_tree(plan.as_ref(), "bytes_scanned");
+            let pushed = sum_metric_tree(plan.as_ref(), "topn_dynamic_filters_pushed");
+            let claimed = sum_metric_tree(plan.as_ref(), "parquet_morsels_claimed");
+            let files_pruned = plan.metrics().map_or(0, |m| {
+                m.iter()
+                    .filter_map(|metric| match metric.value() {
+                        MetricValue::PruningMetrics {
+                            name,
+                            pruning_metrics,
+                        } if name == "files_ranges_pruned_statistics" => {
+                            Some(pruning_metrics.pruned())
+                        }
+                        _ => None,
+                    })
+                    .sum()
+            });
+            let rgs_pruned =
+                sum_metric_tree(plan.as_ref(), "row_groups_pruned_dynamic_filter")
+                    + plan.metrics().map_or(0, |m| {
+                        m.iter()
+                            .filter_map(|metric| match metric.value() {
+                                MetricValue::PruningMetrics {
+                                    name,
+                                    pruning_metrics,
+                                } if name == "row_groups_pruned_statistics" => {
+                                    Some(pruning_metrics.pruned())
+                                }
+                                _ => None,
+                            })
+                            .sum()
+                    });
+            Ok::<_, datafusion::error::DataFusionError>((
+                batches,
+                bytes,
+                pushed,
+                claimed,
+                files_pruned,
+                rgs_pruned,
+            ))
+        }
+    };
+
+    let (expected, _, _, _, _, _) = run("off", true).await?;
+    let (actual_off, bytes_off, pushed_off, claimed_off, _, _) =
+        run("required", false).await?;
+    let (actual_on, bytes_on, pushed_on, claimed_on, files_pruned_on, rgs_pruned_on) =
+        run("required", true).await?;
+
+    assert_eq!(
+        batches_to_sort_string(&actual_off),
+        batches_to_sort_string(&expected)
+    );
+    assert_eq!(
+        batches_to_sort_string(&actual_on),
+        batches_to_sort_string(&expected)
+    );
+    assert_eq!(pushed_off, 0);
+    assert_eq!(pushed_on, 1);
+    assert_eq!(claimed_off, 16);
+    assert!(
+        claimed_on <= 4,
+        "expected <= 4/16 row groups claimed with dynamic TopN pushdown (files_pruned={files_pruned_on}, rgs_pruned={rgs_pruned_on}), got claimed={claimed_on}"
+    );
+    assert!(
+        files_pruned_on > 0 || rgs_pruned_on >= 8,
+        "expected file-level or row-group pruning to fire: files_pruned={files_pruned_on}, rgs_pruned={rgs_pruned_on}"
+    );
+    assert!(
+        bytes_on * 2 < bytes_off,
+        "expected dynamic TopN pushdown through Filter+Projection to cut bytes_scanned by >2x: on={bytes_on}, off={bytes_off}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn topn_dynamic_threshold_all_directions_nulls_ties_offset_and_limit_zero()
+-> Result<()> {
+    // Multi-file, multi-RG dataset engineered to exercise every SQL corner case:
+    // - All-NULL row groups, non-NULL row groups, and mixed-NULL row groups
+    // - Heavy ties on the leading key `k` spanning multiple row groups, broken
+    //   strictly by secondary key `tie` (testing non-strict `<=` / `>=`!)
+    // - String (`Utf8`) and Float64 (with `NaN` + NULL) leading sort keys
+    // - `ASC` / `DESC`, `NULLS FIRST` / `NULLS LAST`, `OFFSET`, `LIMIT 0`, and
+    //   0-match filtered scans (verifying SeedGate never deadlocks!)
+    let dir = TempDir::new()?;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int32, true),
+        Field::new("tie", DataType::Int32, false),
+        Field::new("s", DataType::Utf8, true),
+        Field::new("f", DataType::Float64, true),
+        Field::new("id", DataType::Int32, false),
+    ]));
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(64))
+        .build();
+
+    struct EdgeRgSpec<'a> {
+        file_idx: usize,
+        ks: Vec<Option<i32>>,
+        ties: Vec<i32>,
+        ss: Vec<Option<&'a str>>,
+        fs: Vec<Option<f64>>,
+    }
+
+    let mut next_id = 0i32;
+    let rg_specs = vec![
+        // RG 0: large values (k = 100..163)
+        EdgeRgSpec {
+            file_idx: 0,
+            ks: (0..64).map(|i| Some(100 + i)).collect(),
+            ties: (0..64).map(|i| 500 - i).collect(),
+            ss: (0..64)
+                .map(|i| Some(if i % 2 == 0 { "zzz" } else { "yyy" }))
+                .collect(),
+            fs: (0..64).map(|i| Some(100.0 + i as f64)).collect(),
+        },
+        // RG 1: all NULL `k` and `s`, with small `tie` values (0..63)
+        EdgeRgSpec {
+            file_idx: 0,
+            ks: vec![None; 64],
+            ties: (0..64).map(|i| 200 + i).collect(),
+            ss: vec![None; 64],
+            fs: (0..64)
+                .map(|i| if i % 8 == 0 { None } else { Some(f64::NAN) })
+                .collect(),
+        },
+        // RG 2: boundary tie cluster k = 10 with HIGH tie values (1000..1063)
+        EdgeRgSpec {
+            file_idx: 1,
+            ks: vec![Some(10); 64],
+            ties: (0..64).map(|i| 1000 + i).collect(),
+            ss: vec![Some("bbb"); 64],
+            fs: (0..64).map(|i| Some(10.0 + (i % 5) as f64)).collect(),
+        },
+        // RG 3: boundary tie cluster k = 10 with LOW tie values (0..63) —
+        // MUST NOT be pruned or dropped by strict `< 10` on multi-key sort!
+        EdgeRgSpec {
+            file_idx: 1,
+            ks: vec![Some(10); 64],
+            ties: (0..64).collect(),
+            ss: vec![Some("bbb"); 64],
+            fs: (0..64).map(|i| Some(1.0 + i as f64 * 0.1)).collect(),
+        },
+        // RG 4: smallest non-null k = 5..8 + mixed NULLs with VERY LOW tie
+        EdgeRgSpec {
+            file_idx: 2,
+            ks: (0..64)
+                .map(|i| if i < 4 { None } else { Some(5 + (i % 6)) })
+                .collect(),
+            ties: (0..64).map(|i| 10 + i).collect(),
+            ss: (0..64)
+                .map(|i| if i < 4 { None } else { Some("aaa") })
+                .collect(),
+            fs: (0..64).map(|i| Some(-50.0 + i as f64)).collect(),
+        },
+        // RG 5: another tie cluster k = 163 (max) with LOW tie values for DESC
+        EdgeRgSpec {
+            file_idx: 2,
+            ks: vec![Some(163); 64],
+            ties: (0..64).collect(),
+            ss: vec![Some("zzz"); 64],
+            fs: (0..64).map(|i| Some(500.0 - i as f64)).collect(),
+        },
+    ];
+
+    for file_idx in 0..3 {
+        let mut writer = ArrowWriter::try_new(
+            File::create(dir.path().join(format!("edges_{file_idx}.parquet")))?,
+            Arc::clone(&schema),
+            Some(props.clone()),
+        )?;
+        for spec in &rg_specs {
+            if spec.file_idx != file_idx {
+                continue;
+            }
+            let ids: Vec<i32> = (0..spec.ks.len())
+                .map(|_| {
+                    let id = next_id;
+                    next_id += 1;
+                    id
+                })
+                .collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int32Array::from(spec.ks.clone())),
+                    Arc::new(Int32Array::from(spec.ties.clone())),
+                    Arc::new(StringArray::from(spec.ss.clone())),
+                    Arc::new(Float64Array::from(spec.fs.clone())),
+                    Arc::new(Int32Array::from(ids)),
+                ],
+            )?;
+            writer.write(&batch)?;
+            writer.flush()?;
+        }
+        writer.close()?;
+    }
+
+    let queries = [
+        // Multi-key tie-breaking across all 4 direction/NULL modes (deterministic!)
+        "SELECT k, tie, id FROM edges ORDER BY k ASC NULLS FIRST, tie ASC, id ASC LIMIT 12",
+        "SELECT k, tie, id FROM edges ORDER BY k ASC NULLS LAST, tie ASC, id ASC LIMIT 12",
+        "SELECT k, tie, id FROM edges ORDER BY k DESC NULLS FIRST, tie ASC, id ASC LIMIT 12",
+        "SELECT k, tie, id FROM edges ORDER BY k DESC NULLS LAST, tie ASC, id ASC LIMIT 12",
+        // Boundary ties on k=10 with OFFSET spanning into the tie cluster!
+        "SELECT k, tie, id FROM edges ORDER BY k ASC NULLS LAST, tie ASC, id ASC LIMIT 10 OFFSET 60",
+        "SELECT k, tie, id FROM edges ORDER BY k ASC NULLS FIRST, tie ASC, id ASC LIMIT 10 OFFSET 62",
+        "SELECT k, tie, id FROM edges ORDER BY k DESC NULLS LAST, tie ASC, id ASC LIMIT 10 OFFSET 60",
+        "SELECT k, tie, id FROM edges ORDER BY k DESC NULLS FIRST, tie DESC, id ASC LIMIT 8 OFFSET 5",
+        // Single-key queries (compare sort key column only since non-key ties are unconstrained)
+        "SELECT k FROM edges ORDER BY k ASC NULLS FIRST LIMIT 5",
+        "SELECT k FROM edges ORDER BY k ASC NULLS LAST LIMIT 5",
+        "SELECT k FROM edges ORDER BY k DESC NULLS FIRST LIMIT 5",
+        "SELECT k FROM edges ORDER BY k DESC NULLS LAST LIMIT 5",
+        // Single-key OFFSET past all NULLs
+        "SELECT k FROM edges ORDER BY k ASC NULLS FIRST LIMIT 5 OFFSET 66",
+        // String sort keys (multi-key + single-key + NULLS)
+        "SELECT s, tie, id FROM edges ORDER BY s ASC NULLS LAST, tie ASC, id ASC LIMIT 10 OFFSET 60",
+        "SELECT s, tie, id FROM edges ORDER BY s DESC NULLS FIRST, tie ASC, id ASC LIMIT 10",
+        "SELECT s FROM edges ORDER BY s ASC NULLS FIRST LIMIT 5",
+        // Float64 with NaN + NULLs
+        "SELECT f, id FROM edges ORDER BY f ASC NULLS LAST, id ASC LIMIT 10",
+        "SELECT f, id FROM edges ORDER BY f DESC NULLS LAST, id ASC LIMIT 10",
+        "SELECT f, id FROM edges ORDER BY f DESC NULLS FIRST, id ASC LIMIT 10",
+        // LIMIT 0
+        "SELECT k, tie, id FROM edges ORDER BY k ASC LIMIT 0",
+        // Empty filtered scan (SeedGate must release cleanly without deadlock)
+        "SELECT k, tie, id FROM edges WHERE id < 0 ORDER BY k ASC LIMIT 5",
+    ];
+
+    for pushdown_filters in [true, false] {
+        let make_ctx = |mode: &str| {
+            let dir_path = dir.path().to_str().unwrap().to_owned();
+            let mode = mode.to_owned();
+            async move {
+                let mut config = SessionConfig::new()
+                    .with_target_partitions(4)
+                    .with_batch_size(32)
+                    .with_repartition_file_scans(false);
+                config.options_mut().execution.parquet.pushdown_filters =
+                    pushdown_filters;
+                config.options_mut().execution.parquet.reorder_filters = pushdown_filters;
+                let ctx = SessionContext::new_with_config(config);
+                ctx.register_parquet("edges", &dir_path, ParquetReadOptions::default())
+                    .await?;
+                ctx.sql(&format!("SET datafusion.execution.morsel_mode = '{mode}'"))
+                    .await?;
+                Ok::<_, datafusion::error::DataFusionError>(ctx)
+            }
+        };
+
+        let stock_ctx = make_ctx("off").await?;
+        let morsel_ctx = make_ctx("required").await?;
+
+        for sql in queries {
+            let expected = stock_ctx.sql(sql).await?.collect().await?;
+            let actual = morsel_ctx.sql(sql).await?.collect().await?;
+            assert_eq!(
+                batches_to_sort_string(&actual),
+                batches_to_sort_string(&expected),
+                "parity mismatch (pushdown_filters={pushdown_filters}) on SQL: {sql}"
+            );
+            let exp_rows: usize = expected.iter().map(RecordBatch::num_rows).sum();
+            let act_rows: usize = actual.iter().map(RecordBatch::num_rows).sum();
+            assert_eq!(
+                act_rows, exp_rows,
+                "row count mismatch (pushdown_filters={pushdown_filters}) on SQL: {sql}"
+            );
+        }
+    }
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn topn_dynamic_threshold_concurrent_plan_reuse_and_early_cancellation()
+-> Result<()> {
+    let dir = TempDir::new()?;
+    let rows_per_rg = 256usize;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("ts", DataType::Int64, false),
+        Field::new("id", DataType::Int32, false),
+        Field::new("payload", DataType::Utf8, false),
+    ]));
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(rows_per_rg))
+        .build();
+    for file_idx in 0..4 {
+        let mut writer = ArrowWriter::try_new(
+            File::create(dir.path().join(format!("reuse_{file_idx}.parquet")))?,
+            Arc::clone(&schema),
+            Some(props.clone()),
+        )?;
+        for rg in 0..4 {
+            let base = ((3 - file_idx) * 4 + (3 - rg)) as i64 * 1000;
+            let ts: Vec<i64> = (0..rows_per_rg).map(|r| base + r as i64).collect();
+            let ids: Vec<i32> = (0..rows_per_rg)
+                .map(|r| ((file_idx * 4 + rg) * rows_per_rg + r) as i32)
+                .collect();
+            let payloads: Vec<String> = (0..rows_per_rg)
+                .map(|r| format!("p_{file_idx}_{rg}_{r}_{}", "a".repeat(64)))
+                .collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(ts)),
+                    Arc::new(Int32Array::from(ids)),
+                    Arc::new(StringArray::from(payloads)),
+                ],
+            )?;
+            writer.write(&batch)?;
+            writer.flush()?;
+        }
+        writer.close()?;
+    }
+
+    let sql =
+        "SELECT ts, id, payload FROM reuse ORDER BY ts ASC, id ASC LIMIT 7 OFFSET 3";
+    let make_ctx = |mode: &str| {
+        let dir_path = dir.path().to_str().unwrap().to_owned();
+        let mode = mode.to_owned();
+        async move {
+            let mut config = SessionConfig::new()
+                .with_target_partitions(4)
+                .with_batch_size(128)
+                .with_repartition_file_scans(false);
+            config.options_mut().execution.parquet.pushdown_filters = true;
+            config.options_mut().execution.parquet.reorder_filters = true;
+            let ctx = SessionContext::new_with_config(config);
+            ctx.register_parquet("reuse", &dir_path, ParquetReadOptions::default())
+                .await?;
+            ctx.sql(&format!("SET datafusion.execution.morsel_mode = '{mode}'"))
+                .await?;
+            Ok::<_, datafusion::error::DataFusionError>(ctx)
+        }
+    };
+
+    let stock_ctx = make_ctx("off").await?;
+    let morsel_ctx = make_ctx("required").await?;
+    let expected = stock_ctx.sql(sql).await?.collect().await?;
+    let expected_str = batches_to_sort_string(&expected);
+
+    // Build ONE immutable `MorselExec` plan and reuse it across:
+    // 1) early cancellation (dropping the stream before consuming),
+    // 2) 8 concurrent executions running simultaneously, and
+    // 3) a final sequential execution.
+    let shared_plan = morsel_ctx.sql(sql).await?.create_physical_plan().await?;
+
+    // Early cancellation: create stream and drop immediately without draining.
+    {
+        let stream = execute_stream(Arc::clone(&shared_plan), morsel_ctx.task_ctx())?;
+        drop(stream);
+    }
+    // Early cancellation: poll once (or briefly yield) then drop.
+    {
+        let mut stream = execute_stream(Arc::clone(&shared_plan), morsel_ctx.task_ctx())?;
+        let _ = timeout(Duration::from_millis(2), stream.next()).await;
+        drop(stream);
+    }
+
+    // 8 concurrent runs of the exact same `Arc<dyn ExecutionPlan>`.
+    let mut handles = Vec::with_capacity(8);
+    for _ in 0..8 {
+        let plan = Arc::clone(&shared_plan);
+        let task_ctx = morsel_ctx.task_ctx();
+        handles.push(datafusion_common_runtime::SpawnedTask::spawn(async move {
+            collect(plan, task_ctx).await
+        }));
+    }
+    for handle in handles {
+        let batches = handle.await.unwrap()?;
+        assert_eq!(batches_to_sort_string(&batches), expected_str);
+    }
+
+    // Final sequential verification on the same plan.
+    let final_batches = collect(Arc::clone(&shared_plan), morsel_ctx.task_ctx()).await?;
+    assert_eq!(batches_to_sort_string(&final_batches), expected_str);
+    assert!(sum_metric_tree(shared_plan.as_ref(), "topn_dynamic_filters_pushed") >= 1);
+    Ok(())
+}
