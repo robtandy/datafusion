@@ -992,81 +992,72 @@ class ClickHouseRunner:
             )
         return args
 
-    def _base_cmd(self) -> list[str]:
+    def _base_cmd(self, data_path: Path) -> list[str]:
         return [
             *clickhouse_cmd_prefix(self.binary),
+            "--path",
+            str(data_path),
             "--max_threads",
             str(self.threads),
         ]
 
-    def query(self, workload: Workload) -> pa.Table:
-        sql = render_clickhouse_sql(workload.sql)
-        cmd = [
-            *self._base_cmd(),
-            *self._view_args(workload),
-            "--query",
-            f"{sql} FORMAT ArrowStream",
-        ]
-        result = subprocess.run(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=self.timeout,
-        )
+    def _run(
+        self, operation: str, workload: Workload, extra_args: list[str]
+    ) -> subprocess.CompletedProcess[bytes]:
+        # Give each clickhouse local invocation its own empty --path data dir so
+        # ClickHouse#116042+ builds do not persist views under ~/.local/share/clickhouse-local.
+        ch_path = Path(tempfile.mkdtemp(prefix="morsel_tpch_ch_"))
+        try:
+            cmd = [*self._base_cmd(ch_path), *extra_args]
+            result = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=self.timeout,
+            )
+        finally:
+            shutil.rmtree(ch_path, ignore_errors=True)
         if result.returncode != 0:
             raise RuntimeError(
-                f"clickhouse query failed on {workload.name} "
+                f"clickhouse {operation} failed on {workload.name} "
                 f"(rc={result.returncode}): "
                 f"{result.stderr.decode(errors='replace').strip()}"
             )
+        return result
+
+    def query(self, workload: Workload) -> pa.Table:
+        sql = render_clickhouse_sql(workload.sql)
+        result = self._run(
+            "query",
+            workload,
+            [*self._view_args(workload), "--query", f"{sql} FORMAT ArrowStream"],
+        )
         return pa_ipc.open_stream(result.stdout).read_all()
 
     def plan(self, workload: Workload) -> str:
         sql = render_clickhouse_sql(workload.sql)
-        cmd = [
-            *self._base_cmd(),
-            *self._view_args(workload),
-            "--query",
-            f"EXPLAIN {sql}",
-        ]
-        result = subprocess.run(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=self.timeout,
+        result = self._run(
+            "plan",
+            workload,
+            [*self._view_args(workload), "--query", f"EXPLAIN {sql}"],
         )
-        if result.returncode != 0:
-            raise RuntimeError(
-                f"clickhouse plan failed on {workload.name} "
-                f"(rc={result.returncode}): "
-                f"{result.stderr.decode(errors='replace').strip()}"
-            )
         return result.stdout.decode(errors="replace").strip()
 
     def measure(self, workload: Workload) -> dict:
         sql = render_clickhouse_sql(workload.sql)
-        cmd = [
-            *self._base_cmd(),
-            "--time",
-            "--print-profile-events",
-            "--profile-events-delay-ms",
-            "-1",
-            *self._view_args(workload),
-            "--query",
-            f"{sql} FORMAT ArrowStream",
-        ]
-        result = subprocess.run(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=self.timeout,
+        result = self._run(
+            "measure",
+            workload,
+            [
+                "--time",
+                "--print-profile-events",
+                "--profile-events-delay-ms",
+                "-1",
+                *self._view_args(workload),
+                "--query",
+                f"{sql} FORMAT ArrowStream",
+            ],
         )
-        if result.returncode != 0:
-            raise RuntimeError(
-                f"clickhouse measure failed on {workload.name} "
-                f"(rc={result.returncode}): "
-                f"{result.stderr.decode(errors='replace').strip()}"
-            )
         stderr_text = result.stderr.decode(errors="replace")
         seconds, events = _parse_clickhouse_stderr(
             stderr_text, expected_statements=len(workload.tables) + 1

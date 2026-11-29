@@ -16,6 +16,7 @@ import unittest
 from unittest.mock import patch
 
 import pyarrow as pa
+import pyarrow.ipc as pa_ipc
 import pyarrow.parquet as pq
 
 from harness import (
@@ -24,6 +25,7 @@ from harness import (
     STANDARD_TPCH_QUERIES,
     TPCH_TABLES,
     WORKLOADS,
+    ClickHouseRunner,
     _parse_clickhouse_stderr,
     clickhouse_cmd_prefix,
     compare_tables,
@@ -1565,6 +1567,94 @@ class TpchHarnessTest(unittest.TestCase):
         self.assertEqual(events["ParquetReadRowGroups"], 2)
         with self.assertRaisesRegex(RuntimeError, "expected at least 4"):
             _parse_clickhouse_stderr(stderr_sample, expected_statements=4)
+
+    def test_clickhouse_runner_uses_fresh_isolated_path_per_call(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = Path(tmp) / "clickhouse"
+            fake_bin.write_text("#!/bin/sh\n")
+            fake_bin.chmod(0o755)
+            data_dir = Path(tmp) / "tpch"
+            data_dir.mkdir()
+
+            sample_table = pa.table({"revenue": pa.array([Decimal("42.00")])})
+            sink = pa.BufferOutputStream()
+            with pa_ipc.new_stream(sink, sample_table.schema) as writer:
+                writer.write_table(sample_table)
+            arrow_bytes = sink.getvalue().to_pybytes()
+
+            seen_paths: list[Path] = []
+            fail_next = False
+
+            def fake_run(
+                cmd, stdout=None, stderr=None, text=False, timeout=None, check=False
+            ):
+                if "--version-clean" in cmd:
+                    return subprocess.CompletedProcess(
+                        cmd, 0, stdout="26.11.1.2942\n", stderr=""
+                    )
+                self.assertIn("--path", cmd)
+                path_idx = cmd.index("--path")
+                ch_path = Path(cmd[path_idx + 1])
+                self.assertTrue(ch_path.is_dir(), msg=f"--path dir missing: {ch_path}")
+                self.assertEqual(
+                    list(ch_path.iterdir()),
+                    [],
+                    msg=f"--path dir must be empty on start: {ch_path}",
+                )
+                # Simulate ClickHouse writing view metadata into --path.
+                (ch_path / "metadata").mkdir()
+                (ch_path / "metadata" / "lineitem.sql").write_text("CREATE VIEW ...")
+                seen_paths.append(ch_path)
+
+                if fail_next:
+                    return subprocess.CompletedProcess(
+                        cmd, 1, stdout=b"", stderr=b"simulated failure"
+                    )
+                if any(arg.startswith("EXPLAIN ") for arg in cmd):
+                    return subprocess.CompletedProcess(
+                        cmd, 0, stdout=b"ReadFromFile\n", stderr=b""
+                    )
+                if "--time" in cmd:
+                    ch_stderr = (
+                        b"0.008\n"
+                        b"2026.11.29 05:00:00 [ 0 ] UserTimeMicroseconds: 1200 (increment)\n"
+                        b"2026.11.29 05:00:00 [ 0 ] SystemTimeMicroseconds: 300 (increment)\n"
+                        b"2026.11.29 05:00:00 [ 0 ] ParquetPrefetcherReadBytes: 4096 (increment)\n"
+                        b"2026.11.29 05:00:00 [ 0 ] ParquetReadRowGroups: 1 (increment)\n"
+                        b"0.025\n"
+                    )
+                    return subprocess.CompletedProcess(
+                        cmd, 0, stdout=arrow_bytes, stderr=ch_stderr
+                    )
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=arrow_bytes, stderr=b""
+                )
+
+            runner = ClickHouseRunner(fake_bin, data_dir, threads=8, timeout=30)
+            workload = WORKLOADS["q6"]
+            with patch("harness.subprocess.run", side_effect=fake_run):
+                tbl = runner.query(workload)
+                self.assertEqual(tbl.num_rows, 1)
+                plan = runner.plan(workload)
+                self.assertEqual(plan, "ReadFromFile")
+                sample = runner.measure(workload)
+                self.assertAlmostEqual(sample["seconds"], 0.025)
+                self.assertEqual(sample["output_rows"], 1)
+                self.assertEqual(sample["clickhouse_version"], "26.11.1.2942")
+                # Repeat query() to confirm distinct --path on consecutive calls.
+                runner.query(workload)
+                # Confirm --path directory is still cleaned up on non-zero returncode.
+                fail_next = True
+                with self.assertRaisesRegex(RuntimeError, "simulated failure"):
+                    runner.query(workload)
+
+            self.assertEqual(len(seen_paths), 5)
+            self.assertEqual(len(set(seen_paths)), 5)
+            for ch_path in seen_paths:
+                self.assertFalse(
+                    ch_path.exists(),
+                    msg=f"temporary --path dir was not cleaned up: {ch_path}",
+                )
 
     def test_summarize_jsonl_reports_4way_scorecard_with_clickhouse(self):
         with tempfile.TemporaryDirectory() as tmp:
