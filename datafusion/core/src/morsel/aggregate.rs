@@ -4,26 +4,35 @@
 
 use std::fmt;
 use std::hash::Hash;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use arrow::array::types::{
-    Decimal128Type, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type,
-    UInt32Type, UInt64Type,
+    Date32Type, Date64Type, Decimal128Type, DurationMicrosecondType,
+    DurationMillisecondType, DurationNanosecondType, DurationSecondType, Int8Type,
+    Int16Type, Int32Type, Int64Type, Time32MillisecondType, Time32SecondType,
+    Time64MicrosecondType, Time64NanosecondType, TimestampMicrosecondType,
+    TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType, UInt8Type,
+    UInt16Type, UInt32Type, UInt64Type,
 };
 use arrow::array::{
-    Array, ArrayRef, ArrowPrimitiveType, Decimal128Array, Float64Array, Int32Array,
-    Int64Array, NullBufferBuilder, PrimitiveArray, RecordBatch, StringViewArray,
-    UInt64Array,
+    Array, ArrayRef, ArrowPrimitiveType, BinaryArray, BinaryViewArray, Decimal128Array,
+    Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, LargeBinaryArray,
+    LargeStringArray, NullBufferBuilder, PrimitiveArray, RecordBatch, StringArray,
+    StringViewArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
+use arrow::compute::{take, take_record_batch};
 use arrow::datatypes::{
     DECIMAL128_MAX_PRECISION, DECIMAL128_MAX_SCALE, DataType, DecimalType, Field, Schema,
-    SchemaRef,
+    SchemaRef, TimeUnit,
 };
 use arrow::error::ArrowError;
+use arrow::row::{RowConverter, SortField};
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{
     DataFusionError, HashMap, Result, ScalarValue, exec_err, internal_err,
 };
+use datafusion_common_runtime::SpawnedTask;
 use datafusion_execution::memory_pool::{MemoryPool, MemoryReservation};
 use datafusion_expr::expr::{AggregateFunctionParams, physical_name};
 use datafusion_expr::logical_plan::Aggregate;
@@ -39,6 +48,10 @@ use datafusion_physical_expr::aggregate::{
     AggregateFunctionExpr, LoweredAggregateBuilder,
 };
 use datafusion_physical_expr::expressions::{BinaryExpr, CastExpr, Column, Literal};
+#[cfg(feature = "parquet")]
+use datafusion_physical_expr::expressions::{
+    DynamicFilterPhysicalExpr, InListExpr, IsNullExpr,
+};
 use datafusion_physical_expr::{
     GroupsAccumulatorAdapter, PhysicalExpr, create_physical_expr,
 };
@@ -47,20 +60,25 @@ use datafusion_physical_plan::aggregates::group_values::{GroupValues, new_group_
 use datafusion_physical_plan::aggregates::order::GroupClustering;
 use datafusion_physical_plan::execution_plan::apply_expression_roots;
 use datafusion_session::Session;
-use tokio::sync::mpsc;
+use futures::StreamExt;
+use parking_lot::Mutex;
+use tokio::sync::{Notify, mpsc};
 
 use super::batch::{
     BatchView, Selection, collect_expr_column_indices, remap_expr_columns,
 };
 use super::count::count_overflow;
-use super::group_count::{IntKeyHash, IntKeyType, hash_int_key_array};
+use super::group_count::{GroupCountState, IntKeyHash, IntKeyType, hash_int_key_array};
 use super::metrics::{self, RunMetrics};
+#[cfg(feature = "parquet")]
+use super::parquet::{FrozenGroupFilterBinding, ReadyReaders};
 use super::radix_agg::{
     NULL_GROUP_HASH, PREAGG_FLUSH_BYTES, PREAGG_FLUSH_GROUPS, RADIX_TRANSITION_GROUPS,
     RadixFinalizeConfig, RadixGroupMerger, RadixPartitionStore, ResultOpsRef,
     emit_finalized_batch, finalize_and_emit_radix, has_float_group_type,
     hash_group_columns,
 };
+use super::sort::gc_view_batch;
 use super::spill::SpillContext;
 use super::{Operator, apply_operators, supported_expr};
 
@@ -1969,6 +1987,83 @@ impl AggregateSink {
         }
     }
 
+    fn new_grouped_state_with_spill(
+        &self,
+        reservation: MemoryReservation,
+        spill: Option<SpillContext>,
+    ) -> Result<GroupedState> {
+        let group_schema = self.group_schema.as_ref().ok_or_else(|| {
+            datafusion_common::internal_datafusion_err!("expected grouped schema")
+        })?;
+        let group_values = FastGroupValues::new(Arc::clone(group_schema))?;
+        let aggr_args = self
+            .plan
+            .phys_aggrs
+            .iter()
+            .map(|spec| spec.args.iter().cloned().map(ArgEvaluator::new).collect())
+            .collect();
+        let rebound_aggr_args = self
+            .plan
+            .phys_aggrs
+            .iter()
+            .map(|spec| {
+                spec.rebound_args
+                    .iter()
+                    .cloned()
+                    .map(ArgEvaluator::new)
+                    .collect()
+            })
+            .collect();
+        let group_exprs = self
+            .group_exprs
+            .iter()
+            .cloned()
+            .map(ArgEvaluator::new)
+            .collect();
+        let rebound_group_exprs = self
+            .rebound_group_exprs
+            .iter()
+            .cloned()
+            .map(ArgEvaluator::new)
+            .collect();
+        let accumulators = self
+            .plan
+            .phys_aggrs
+            .iter()
+            .map(FastGroupsAccumulator::from_spec)
+            .collect::<Result<Vec<_>>>()?;
+        let mut fields: Vec<Arc<Field>> = group_schema
+            .fields()
+            .iter()
+            .map(|f| Arc::new((**f).clone().with_nullable(true)))
+            .collect();
+        for (i, phys) in self.plan.phys_aggrs.iter().enumerate() {
+            for (j, dt) in phys.state_types.iter().enumerate() {
+                fields.push(Arc::new(Field::new(format!("s_{i}_{j}"), dt.clone(), true)));
+            }
+        }
+        let partial_schema = Arc::new(Schema::new(fields));
+        Ok(GroupedState {
+            group_values,
+            group_schema: Arc::clone(group_schema),
+            group_exprs,
+            rebound_group_exprs,
+            accumulators,
+            count_star_idx: self.plan.count_star_idx,
+            aggr_args,
+            rebound_aggr_args,
+            needed_columns: self.needed_columns.clone(),
+            group_indices: Vec::new(),
+            partial_schema,
+            has_float_keys: self.has_float_keys,
+            table_tracked_bytes: 0,
+            radix: None,
+            spill,
+            hash_buf: Vec::new(),
+            reservation,
+        })
+    }
+
     pub(super) fn finalize(&self, combined: AggregateState) -> FinalizedAggregate {
         FinalizedAggregate {
             schema: Arc::clone(&self.schema),
@@ -2974,6 +3069,202 @@ impl FastGroupsAccumulator {
                 .saturating_mul(size_of::<f64>())
                 .saturating_add(has_val.as_ref().map_or(0, Vec::capacity)),
             Self::Generic(acc) => acc.size(),
+        }
+    }
+
+    fn init_sparse_groups(&mut self, num_groups: usize) {
+        match self {
+            Self::CountStar { counts } => {
+                if counts.len() < num_groups {
+                    counts.resize(num_groups, 0);
+                }
+            }
+            Self::CountCol {
+                count_star_idx,
+                counts,
+                null_counts,
+                ..
+            } => {
+                if count_star_idx.is_some() {
+                    let nc = null_counts.get_or_insert_with(Vec::new);
+                    if nc.len() < num_groups {
+                        nc.resize(num_groups, 0);
+                    }
+                } else if counts.len() < num_groups {
+                    counts.resize(num_groups, 0);
+                }
+            }
+            Self::SumDecimal128 { sums, has_val, .. } => {
+                if sums.len() < num_groups {
+                    sums.resize(num_groups, 0);
+                }
+                let hv = has_val.get_or_insert_with(Vec::new);
+                if hv.len() < num_groups {
+                    hv.resize(num_groups, false);
+                }
+            }
+            Self::SumInt64 { sums, has_val, .. } => {
+                if sums.len() < num_groups {
+                    sums.resize(num_groups, 0);
+                }
+                let hv = has_val.get_or_insert_with(Vec::new);
+                if hv.len() < num_groups {
+                    hv.resize(num_groups, false);
+                }
+            }
+            Self::SumFloat64 { sums, has_val, .. } => {
+                if sums.len() < num_groups {
+                    sums.resize(num_groups, 0.0);
+                }
+                let hv = has_val.get_or_insert_with(Vec::new);
+                if hv.len() < num_groups {
+                    hv.resize(num_groups, false);
+                }
+            }
+            Self::Generic(_) => {}
+        }
+    }
+
+    /// Direct indexed update for frozen-group Phase-2 matching, avoiding
+    /// `take_record_batch` and full-batch `CastExpr` allocations on dense
+    /// matches (e.g. `SELECT "RegionID", COUNT(*), SUM("ResolutionWidth") ...`).
+    /// Returns `Ok(true)` if handled in-place, or `Ok(false)` to fall back to
+    /// `take_record_batch` + `update_dense`.
+    fn try_update_indexed(
+        &mut self,
+        batch: &RecordBatch,
+        rebound: bool,
+        args: &[ArgEvaluator],
+        matched_rows: &[u32],
+        matched_groups: &[usize],
+    ) -> Result<bool> {
+        match self {
+            Self::CountStar { counts } => {
+                for &gid in matched_groups {
+                    // SAFETY: `gid < num_groups <= counts.len()`.
+                    let c = unsafe { counts.get_unchecked_mut(gid) };
+                    *c = c.checked_add(1).ok_or_else(count_overflow)?;
+                }
+                Ok(true)
+            }
+            Self::SumInt64 {
+                direct_col,
+                rebound_direct_col,
+                sums,
+                has_val,
+            } => {
+                let col_idx = if let Some((c, _)) = if rebound {
+                    *rebound_direct_col
+                } else {
+                    *direct_col
+                } {
+                    Some(c)
+                } else if let Some(arg) = args.first() {
+                    if let Some(c) = arg.expr.downcast_ref::<Column>() {
+                        Some(c.index())
+                    } else if let Some(cast) = arg.expr.downcast_ref::<CastExpr>()
+                        && matches!(cast.cast_type(), DataType::Int64)
+                        && let Some(c) = cast.expr().downcast_ref::<Column>()
+                    {
+                        Some(c.index())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let Some(c) = col_idx else {
+                    return Ok(false);
+                };
+                let arr = batch.column(c);
+                let hv = has_val.as_deref_mut().expect("sparse has_val initialized");
+                macro_rules! sum_int_indexed {
+                    ($arr_ty:ty) => {{
+                        let a = arr.as_any().downcast_ref::<$arr_ty>().unwrap();
+                        let vals = a.values().as_ref();
+                        if a.null_count() == 0 {
+                            for (&row, &gid) in
+                                matched_rows.iter().zip(matched_groups.iter())
+                            {
+                                let v =
+                                    unsafe { *vals.get_unchecked(row as usize) } as i64;
+                                unsafe {
+                                    *sums.get_unchecked_mut(gid) =
+                                        sums.get_unchecked(gid).wrapping_add(v);
+                                    *hv.get_unchecked_mut(gid) = true;
+                                }
+                            }
+                        } else {
+                            for (&row, &gid) in
+                                matched_rows.iter().zip(matched_groups.iter())
+                            {
+                                let r = row as usize;
+                                if !a.is_null(r) {
+                                    let v = unsafe { *vals.get_unchecked(r) } as i64;
+                                    unsafe {
+                                        *sums.get_unchecked_mut(gid) =
+                                            sums.get_unchecked(gid).wrapping_add(v);
+                                        *hv.get_unchecked_mut(gid) = true;
+                                    }
+                                }
+                            }
+                        }
+                        Ok(true)
+                    }};
+                }
+                match arr.data_type() {
+                    DataType::Int64 => sum_int_indexed!(Int64Array),
+                    DataType::Int32 => sum_int_indexed!(Int32Array),
+                    DataType::Int16 => sum_int_indexed!(Int16Array),
+                    DataType::Int8 => sum_int_indexed!(Int8Array),
+                    DataType::UInt32 => sum_int_indexed!(UInt32Array),
+                    DataType::UInt16 => sum_int_indexed!(UInt16Array),
+                    DataType::UInt8 => sum_int_indexed!(UInt8Array),
+                    _ => Ok(false),
+                }
+            }
+            Self::SumFloat64 {
+                direct_col,
+                rebound_direct_col,
+                sums,
+                has_val,
+            } => {
+                let Some(c) = (if rebound {
+                    *rebound_direct_col
+                } else {
+                    *direct_col
+                }) else {
+                    return Ok(false);
+                };
+                let Some(a) = batch.column(c).as_any().downcast_ref::<Float64Array>()
+                else {
+                    return Ok(false);
+                };
+                let hv = has_val.as_deref_mut().expect("sparse has_val initialized");
+                let vals = a.values().as_ref();
+                if a.null_count() == 0 {
+                    for (&row, &gid) in matched_rows.iter().zip(matched_groups.iter()) {
+                        let v = unsafe { *vals.get_unchecked(row as usize) };
+                        unsafe {
+                            *sums.get_unchecked_mut(gid) += v;
+                            *hv.get_unchecked_mut(gid) = true;
+                        }
+                    }
+                } else {
+                    for (&row, &gid) in matched_rows.iter().zip(matched_groups.iter()) {
+                        let r = row as usize;
+                        if !a.is_null(r) {
+                            let v = unsafe { *vals.get_unchecked(r) };
+                            unsafe {
+                                *sums.get_unchecked_mut(gid) += v;
+                                *hv.get_unchecked_mut(gid) = true;
+                            }
+                        }
+                    }
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
         }
     }
 
@@ -7328,6 +7619,4445 @@ impl FinalizedAggregate {
     }
 }
 
+/// Upper bound on `skip + fetch` for `LimitedDistinctSink` (beyond this, fall
+/// back to spillable `AggregateSink` + `LimitSink` so memory remains bounded).
+pub(super) const MAX_LIMITED_DISTINCT_TARGET: usize = 262_144;
+
+/// Upper bound on `skip + fetch` for frozen-group `LimitedAggregateSink`.
+pub(super) const MAX_LIMITED_AGG_TARGET: usize = 4096;
+
+/// Early-terminating sink for unordered `SELECT DISTINCT ... LIMIT K [OFFSET O]`
+/// and zero-aggregate `GROUP BY ... LIMIT K [OFFSET O]` (DuckDB
+/// `PhysicalLimitedDistinct` pattern).
+#[derive(Debug)]
+pub(super) struct LimitedDistinctSink {
+    schema: SchemaRef,
+    group_exprs: Vec<Arc<dyn PhysicalExpr>>,
+    group_names: Vec<String>,
+    needed_columns: Vec<usize>,
+    rebound_group_exprs: Vec<Arc<dyn PhysicalExpr>>,
+    skip: usize,
+    fetch: usize,
+}
+
+impl LimitedDistinctSink {
+    pub(super) fn try_new_from_aggregate(
+        aggregate: &Aggregate,
+        input_schema: &SchemaRef,
+        session: &dyn Session,
+        planning_ctx: &PhysicalPlanningContext,
+        skip: usize,
+        fetch: usize,
+    ) -> Result<std::result::Result<Self, String>> {
+        if aggregate.group_expr.is_empty() || !aggregate.aggr_expr.is_empty() {
+            return internal_err!(
+                "LimitedDistinctSink requires non-empty group_expr and empty aggr_expr"
+            );
+        }
+        let logical_input_schema = aggregate.input.schema();
+        let props = session.execution_props();
+        let mut pairs = Vec::with_capacity(aggregate.group_expr.len());
+        let mut group_exprs = Vec::with_capacity(aggregate.group_expr.len());
+        let mut group_names = Vec::with_capacity(aggregate.group_expr.len());
+        for expr in &aggregate.group_expr {
+            let phys =
+                create_physical_expr(expr, logical_input_schema, props, planning_ctx)?;
+            let name = physical_name(expr)?;
+            group_exprs.push(Arc::clone(&phys));
+            group_names.push(name.clone());
+            pairs.push((phys, name));
+        }
+        let group_by = PhysicalGroupBy::new_single(pairs);
+        let group_schema = group_by.group_schema(input_schema)?;
+        if let Err(err) =
+            new_group_values(Arc::clone(&group_schema), &GroupClustering::None)
+        {
+            return Ok(Err(format!("unsupported GROUP BY key type: {err}")));
+        }
+        let schema = Arc::new(Schema::new_with_metadata(
+            group_schema.fields().to_vec(),
+            input_schema.metadata().clone(),
+        ));
+        let needed_columns = collect_expr_column_indices(&group_exprs);
+        let rebound_group_exprs = group_exprs
+            .iter()
+            .map(|e| remap_expr_columns(Arc::clone(e), &needed_columns))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Ok(Self {
+            schema,
+            group_exprs,
+            group_names,
+            needed_columns,
+            rebound_group_exprs,
+            skip,
+            fetch,
+        }))
+    }
+
+    pub(super) fn try_new_from_distinct(
+        input_schema: &SchemaRef,
+        skip: usize,
+        fetch: usize,
+    ) -> Result<std::result::Result<Self, String>> {
+        if input_schema.fields().is_empty() {
+            return Ok(Err(
+                "DISTINCT on zero-column schema is not supported in native morsels"
+                    .into(),
+            ));
+        }
+        let mut group_exprs: Vec<Arc<dyn PhysicalExpr>> =
+            Vec::with_capacity(input_schema.fields().len());
+        let mut group_names = Vec::with_capacity(input_schema.fields().len());
+        for (idx, field) in input_schema.fields().iter().enumerate() {
+            group_exprs.push(Arc::new(Column::new(field.name(), idx)));
+            group_names.push(field.name().clone());
+        }
+        if let Err(err) =
+            new_group_values(Arc::clone(input_schema), &GroupClustering::None)
+        {
+            return Ok(Err(format!("unsupported DISTINCT key type: {err}")));
+        }
+        let needed_columns: Vec<usize> = (0..input_schema.fields().len()).collect();
+        let rebound_group_exprs = group_exprs.clone();
+        Ok(Ok(Self {
+            schema: Arc::clone(input_schema),
+            group_exprs,
+            group_names,
+            needed_columns,
+            rebound_group_exprs,
+            skip,
+            fetch,
+        }))
+    }
+
+    pub(super) fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    pub(super) fn partial_schema(&self) -> SchemaRef {
+        let fields: Vec<Arc<Field>> = self
+            .schema
+            .fields()
+            .iter()
+            .map(|f| Arc::new((**f).clone().with_nullable(true)))
+            .collect();
+        Arc::new(Schema::new(fields))
+    }
+
+    pub(super) fn fetch(&self) -> usize {
+        self.fetch
+    }
+
+    pub(super) fn target(&self) -> usize {
+        self.skip.saturating_add(self.fetch)
+    }
+
+    pub(super) fn new_shared(
+        &self,
+        reservation: MemoryReservation,
+        spill: Option<SpillContext>,
+    ) -> Result<Arc<SharedLimitedDistinct>> {
+        let group_values =
+            new_group_values(Arc::clone(&self.schema), &GroupClustering::None)?;
+        Ok(Arc::new(SharedLimitedDistinct {
+            target: self.target(),
+            stopped: AtomicBool::new(self.fetch == 0),
+            spilled: AtomicBool::new(false),
+            local_cache_evicted: AtomicBool::new(false),
+            seed_released: AtomicBool::new(self.fetch == 0 || self.target() > 64),
+            seed_notify: Notify::new(),
+            global: Mutex::new(SharedDistinctGlobal {
+                schema: Arc::clone(&self.schema),
+                partial_schema: self.partial_schema(),
+                has_float_keys: has_float_group_type(&self.schema),
+                group_values,
+                scratch_ids: Vec::new(),
+                hash_buf: Vec::new(),
+                table_tracked_bytes: 0,
+                radix: None,
+                spill,
+                reservation,
+            }),
+            #[cfg(feature = "parquet")]
+            cancel_ready: OnceLock::new(),
+        }))
+    }
+
+    pub(super) fn new_worker_state(
+        &self,
+        shared: Arc<SharedLimitedDistinct>,
+        reservation: MemoryReservation,
+    ) -> Result<LimitedDistinctWorkerState> {
+        let direct_int = if self.group_exprs.len() == 1
+            && let Some(col) = self.group_exprs[0].downcast_ref::<Column>()
+            && let Some(key_type) =
+                IntKeyType::from_data_type(self.schema.field(0).data_type())
+        {
+            Some(DirectIntDistinctLocal::new(col.index(), key_type))
+        } else {
+            None
+        };
+        let local_values =
+            new_group_values(Arc::clone(&self.schema), &GroupClustering::None)?;
+        let group_exprs = self
+            .group_exprs
+            .iter()
+            .cloned()
+            .map(ArgEvaluator::new)
+            .collect();
+        let rebound_group_exprs = self
+            .rebound_group_exprs
+            .iter()
+            .cloned()
+            .map(ArgEvaluator::new)
+            .collect();
+        let micro_chunk = shared.target <= 512;
+        Ok(LimitedDistinctWorkerState {
+            schema: Arc::clone(&self.schema),
+            shared,
+            direct_int,
+            local_values,
+            local_cache_disabled: false,
+            group_exprs,
+            rebound_group_exprs,
+            needed_columns: self.needed_columns.clone(),
+            group_indices: Vec::new(),
+            new_row_indices: Vec::new(),
+            seen_new_ids: Vec::new(),
+            micro_chunk,
+            tracked_bytes: 0,
+            reservation,
+        })
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(super) async fn finalize_and_emit(
+        &self,
+        shared: &SharedLimitedDistinct,
+        result_operators: &[Operator],
+        workers: usize,
+        batch_size: usize,
+        memory_pool: &Arc<dyn MemoryPool>,
+        tx: mpsc::Sender<RecordBatch>,
+        measurement: Option<Arc<RunMetrics>>,
+    ) -> Result<()> {
+        if self.fetch == 0 || tx.is_closed() {
+            return Ok(());
+        }
+        let spilled_handoff = {
+            let mut global = shared.global.lock();
+            if global.radix.is_some() {
+                global.flush_to_radix(&tx)?;
+                let store = global.radix.take().expect("radix store");
+                let spill = global.spill.take();
+                let partial_schema = Arc::clone(&global.partial_schema);
+                let has_float_keys = global.has_float_keys;
+                let mut input_res = global.reservation.new_empty();
+                std::mem::swap(&mut input_res, &mut global.reservation);
+                global.table_tracked_bytes = 0;
+                Some((store, spill, partial_schema, has_float_keys, input_res))
+            } else {
+                None
+            }
+        };
+
+        if let Some((store, spill, partial_schema, has_float_keys, input_res)) =
+            spilled_handoff
+        {
+            let (lim_tx, mut lim_rx) = mpsc::channel(4);
+            let merger = Arc::new(DistinctRadixMerger {
+                schema: Arc::clone(&self.schema),
+                partial_schema,
+                has_float_keys,
+            });
+            let pool = Arc::clone(memory_pool);
+            let meas_clone = measurement.clone();
+            let emit_task = SpawnedTask::spawn(async move {
+                finalize_and_emit_radix(
+                    merger,
+                    store,
+                    input_res,
+                    RadixFinalizeConfig {
+                        workers,
+                        batch_size,
+                        memory_pool: &pool,
+                        spill,
+                        consumer_name: "MorselLimitedDistinctFinalize",
+                        result_operators: ResultOpsRef::Empty,
+                        measurement: meas_clone,
+                    },
+                    lim_tx,
+                )
+                .await
+            });
+            let mut remaining_skip = self.skip;
+            let mut remaining_fetch = self.fetch;
+            while let Some(mut batch) = lim_rx.recv().await {
+                let n = batch.num_rows();
+                if n == 0 {
+                    continue;
+                }
+                if remaining_skip >= n {
+                    remaining_skip -= n;
+                    continue;
+                }
+                if remaining_skip > 0 {
+                    batch = batch.slice(remaining_skip, n - remaining_skip);
+                    remaining_skip = 0;
+                }
+                if batch.num_rows() > remaining_fetch {
+                    batch = batch.slice(0, remaining_fetch);
+                }
+                remaining_fetch -= batch.num_rows();
+                emit_finalized_batch(
+                    batch,
+                    result_operators,
+                    batch_size,
+                    &tx,
+                    measurement.as_deref(),
+                )
+                .await?;
+                if remaining_fetch == 0 {
+                    break;
+                }
+            }
+            drop(lim_rx);
+            emit_task.join().await.map_err(|e| {
+                datafusion_common::exec_datafusion_err!(
+                    "LimitedDistinct radix task failed: {e}"
+                )
+            })??;
+            return Ok(());
+        }
+
+        let batch_opt = {
+            let mut global = shared.global.lock();
+            if global.group_values.is_empty() {
+                None
+            } else {
+                let cols = global.group_values.emit(EmitTo::All)?;
+                global.sync_reservation();
+                Some(RecordBatch::try_new(Arc::clone(&self.schema), cols)?)
+            }
+        };
+        let Some(batch) = batch_opt else {
+            return Ok(());
+        };
+        let total = batch.num_rows();
+        if self.skip >= total {
+            return Ok(());
+        }
+        let take_len = (total - self.skip).min(self.fetch);
+        if take_len == 0 {
+            return Ok(());
+        }
+        let mut out = batch.slice(self.skip, take_len);
+        if out.num_columns() > 0
+            && take_len.saturating_mul(2) < total
+            && u32::try_from(take_len).is_ok()
+        {
+            let indices = UInt32Array::from_iter_values(0..take_len as u32);
+            let compacted = take_record_batch(&out, &indices)?;
+            out = gc_view_batch(&compacted)?;
+        }
+        emit_finalized_batch(
+            out,
+            result_operators,
+            batch_size,
+            &tx,
+            measurement.as_deref(),
+        )
+        .await
+    }
+
+    pub(super) fn apply_expressions(
+        &self,
+        f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        apply_expression_roots(&self.group_exprs, f)
+    }
+
+    pub(super) fn display_summary(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "LimitedDistinctSink[group=[{}], skip={}, fetch={}]",
+            self.group_names.join(", "),
+            self.skip,
+            self.fetch
+        )
+    }
+}
+
+struct DistinctPartitionTable {
+    group_values: Box<dyn GroupValues>,
+    scratch_ids: Vec<usize>,
+    tracked_bytes: usize,
+    reservation: MemoryReservation,
+}
+
+impl DistinctPartitionTable {
+    fn update_reservation(&mut self) -> Result<()> {
+        let bytes = self.group_values.size();
+        if bytes > self.tracked_bytes {
+            self.reservation.try_grow(bytes - self.tracked_bytes)?;
+        } else if bytes < self.tracked_bytes {
+            self.reservation.shrink(self.tracked_bytes - bytes);
+        }
+        self.tracked_bytes = bytes;
+        Ok(())
+    }
+}
+
+struct DistinctRadixMerger {
+    schema: SchemaRef,
+    partial_schema: SchemaRef,
+    has_float_keys: bool,
+}
+
+impl RadixGroupMerger for DistinctRadixMerger {
+    type Table = DistinctPartitionTable;
+
+    fn partial_schema(&self) -> &SchemaRef {
+        &self.partial_schema
+    }
+
+    fn num_group_cols(&self) -> usize {
+        self.schema.fields().len()
+    }
+
+    fn new_table(&self, reservation: MemoryReservation) -> Result<Self::Table> {
+        Ok(DistinctPartitionTable {
+            group_values: new_group_values(
+                Arc::clone(&self.schema),
+                &GroupClustering::None,
+            )?,
+            scratch_ids: Vec::new(),
+            tracked_bytes: 0,
+            reservation,
+        })
+    }
+
+    fn merge_partial_batch(
+        &self,
+        table: &mut Self::Table,
+        batch: &RecordBatch,
+    ) -> Result<()> {
+        if batch.num_rows() == 0 {
+            return Ok(());
+        }
+        table
+            .group_values
+            .intern(batch.columns(), &mut table.scratch_ids)?;
+        table.update_reservation()
+    }
+
+    fn merge_partial_slice(
+        &self,
+        table: &mut Self::Table,
+        batch: &RecordBatch,
+        offset: usize,
+        len: usize,
+    ) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let slice = batch.slice(offset, len);
+        self.merge_partial_batch(table, &slice)
+    }
+
+    fn hash_partial_batch(
+        &self,
+        batch: &RecordBatch,
+        hashes: &mut Vec<u64>,
+    ) -> Result<()> {
+        hash_group_columns(batch.columns(), self.has_float_keys, hashes)
+    }
+
+    fn table_is_empty(&self, table: &Self::Table) -> bool {
+        table.group_values.is_empty()
+    }
+
+    fn emit_table<'a>(
+        &'a self,
+        mut table: Self::Table,
+        result_operators: &'a [Operator],
+        batch_size: usize,
+        tx: &'a mpsc::Sender<RecordBatch>,
+        measurement: Option<&'a RunMetrics>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            if table.group_values.is_empty() || tx.is_closed() {
+                return Ok(());
+            }
+            let cols = table.group_values.emit(EmitTo::All)?;
+            let batch = RecordBatch::try_new(Arc::clone(&self.schema), cols)?;
+            let batch_bytes = batch.get_array_memory_size();
+            let batch_res = table.reservation.new_empty();
+            drop(table);
+            batch_res.try_grow(batch_bytes)?;
+            emit_finalized_batch(batch, result_operators, batch_size, tx, measurement)
+                .await?;
+            drop(batch_res);
+            Ok(())
+        })
+    }
+}
+
+struct SharedDistinctGlobal {
+    schema: SchemaRef,
+    partial_schema: SchemaRef,
+    has_float_keys: bool,
+    group_values: Box<dyn GroupValues>,
+    scratch_ids: Vec<usize>,
+    hash_buf: Vec<u64>,
+    table_tracked_bytes: usize,
+    radix: Option<RadixPartitionStore>,
+    spill: Option<SpillContext>,
+    reservation: MemoryReservation,
+}
+
+impl SharedDistinctGlobal {
+    fn update_reservation(&mut self) -> Result<()> {
+        let bytes = self.group_values.size();
+        if bytes > self.table_tracked_bytes {
+            self.reservation
+                .try_grow(bytes - self.table_tracked_bytes)?;
+        } else if bytes < self.table_tracked_bytes {
+            self.reservation.shrink(self.table_tracked_bytes - bytes);
+        }
+        self.table_tracked_bytes = bytes;
+        Ok(())
+    }
+
+    fn sync_reservation(&mut self) {
+        let bytes = self.group_values.size();
+        if bytes > self.table_tracked_bytes {
+            self.reservation.grow(bytes - self.table_tracked_bytes);
+        } else if bytes < self.table_tracked_bytes {
+            self.reservation.shrink(self.table_tracked_bytes - bytes);
+        }
+        self.table_tracked_bytes = bytes;
+    }
+
+    fn check_batch_headroom(&self, est_bytes: usize) -> bool {
+        if est_bytes == 0 {
+            return true;
+        }
+        let probe = self.reservation.new_empty();
+        probe.try_grow(est_bytes).is_ok()
+    }
+
+    fn flush_to_radix(&mut self, tx: &mpsc::Sender<RecordBatch>) -> Result<()> {
+        if self.group_values.is_empty() {
+            return Ok(());
+        }
+        let cols = self.group_values.emit(EmitTo::All)?;
+        self.group_values =
+            new_group_values(Arc::clone(&self.schema), &GroupClustering::None)?;
+        hash_group_columns(&cols, self.has_float_keys, &mut self.hash_buf)?;
+        let batch = RecordBatch::try_new(Arc::clone(&self.partial_schema), cols)?;
+        let radix_bytes = self.radix.as_ref().map_or(0, |r| r.total_mem_bytes);
+        self.table_tracked_bytes = 0;
+        self.reservation.resize(radix_bytes);
+        let radix = self
+            .radix
+            .get_or_insert_with(RadixPartitionStore::new_default);
+        radix.push_partial_batch(
+            batch,
+            &self.hash_buf,
+            0,
+            &self.reservation,
+            self.spill.as_ref(),
+            tx,
+        )
+    }
+
+    fn spill_on_oom(&mut self, tx: &mpsc::Sender<RecordBatch>) -> Result<()> {
+        let Some(spill_ctx) = self.spill.clone() else {
+            return Err(DataFusionError::ResourcesExhausted(
+                "LimitedDistinct spilling is disabled".into(),
+            ));
+        };
+        spill_ctx.mark_spilled();
+        if !self.group_values.is_empty() {
+            self.flush_to_radix(tx)?;
+        }
+        let radix = self
+            .radix
+            .get_or_insert_with(RadixPartitionStore::new_default);
+        radix.spill_all_mem(0, &self.reservation, &spill_ctx, tx)
+    }
+}
+
+/// Cap each worker-local `LimitedDistinct` dedup cache at 512 KiB so
+/// low-cardinality scans (`AdvEngineID`, `SearchEngineID`, `RegionID`) keep
+/// 100% cache hit rates while large-`LIMIT` high-cardinality scans immediately
+/// evict worker caches and avoid doubling memory usage under tight pools.
+const MAX_LOCAL_DISTINCT_CACHE_BYTES: usize = 512 * 1024;
+
+enum DistinctInsertOutcome {
+    Continue,
+    Stopped,
+    RetryAfterLocalEvict,
+}
+
+pub(super) struct SharedLimitedDistinct {
+    target: usize,
+    stopped: AtomicBool,
+    spilled: AtomicBool,
+    local_cache_evicted: AtomicBool,
+    seed_released: AtomicBool,
+    seed_notify: Notify,
+    global: Mutex<SharedDistinctGlobal>,
+    #[cfg(feature = "parquet")]
+    cancel_ready: OnceLock<ReadyReaders>,
+}
+
+impl SharedLimitedDistinct {
+    #[cfg(feature = "parquet")]
+    pub(super) fn attach_parquet_ready(&self, ready: ReadyReaders) {
+        let _ = self.cancel_ready.set(ready);
+        if self.is_stopped()
+            && let Some(r) = self.cancel_ready.get()
+        {
+            r.cancel();
+        }
+    }
+
+    #[cfg(feature = "parquet")]
+    pub(super) fn is_seed_released(&self) -> bool {
+        self.seed_released.load(Ordering::Acquire)
+    }
+
+    pub(super) fn release_seed(&self) {
+        if !self.seed_released.swap(true, Ordering::AcqRel) {
+            self.seed_notify.notify_waiters();
+        }
+    }
+
+    #[cfg(feature = "parquet")]
+    pub(super) async fn wait_seed(&self) {
+        while !self.seed_released.load(Ordering::Acquire) && !self.is_stopped() {
+            let notified = self.seed_notify.notified();
+            if self.seed_released.load(Ordering::Acquire) || self.is_stopped() {
+                break;
+            }
+            notified.await;
+        }
+    }
+
+    pub(super) fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    fn is_spilled(&self) -> bool {
+        self.spilled.load(Ordering::Acquire)
+    }
+
+    fn should_evict_local_cache(&self) -> bool {
+        self.local_cache_evicted.load(Ordering::Acquire)
+    }
+
+    pub(super) fn trigger_stop(&self) {
+        if !self.stopped.swap(true, Ordering::AcqRel) {
+            self.release_seed();
+            #[cfg(feature = "parquet")]
+            if let Some(ready) = self.cancel_ready.get() {
+                ready.cancel();
+            }
+        }
+    }
+
+    fn retry_reservation_after_evict(&self) -> Result<bool> {
+        if self.is_stopped() {
+            return Ok(true);
+        }
+        let mut g = self.global.lock();
+        if self.is_stopped() {
+            return Ok(true);
+        }
+        g.update_reservation()?;
+        if g.radix.is_none() && g.group_values.len() >= self.target {
+            drop(g);
+            self.trigger_stop();
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn insert_new_keys(
+        &self,
+        new_key_cols: &[ArrayRef],
+        tx: &mpsc::Sender<RecordBatch>,
+        caller_has_local_cache: bool,
+    ) -> Result<DistinctInsertOutcome> {
+        if self.is_stopped() {
+            return Ok(DistinctInsertOutcome::Stopped);
+        }
+        let mut g = self.global.lock();
+        if self.is_stopped() {
+            return Ok(DistinctInsertOutcome::Stopped);
+        }
+        let num_rows = new_key_cols.first().map_or(0, |a| a.len());
+        if num_rows == 0 {
+            return Ok(DistinctInsertOutcome::Continue);
+        }
+        if g.spill.is_some() && !g.group_values.is_empty() {
+            let est = arrays_memory_size(new_key_cols)
+                .saturating_add(num_rows.saturating_mul(24));
+            if !g.check_batch_headroom(est) {
+                g.spill_on_oom(tx)?;
+                self.spilled.store(true, Ordering::Release);
+            }
+        }
+        let SharedDistinctGlobal {
+            group_values,
+            scratch_ids,
+            ..
+        } = &mut *g;
+        group_values.intern(new_key_cols, scratch_ids)?;
+        if let Err(err) = g.update_reservation() {
+            if matches!(err, DataFusionError::ResourcesExhausted(_)) {
+                if g.spill.is_some() {
+                    let reached_target_before_spill =
+                        g.radix.is_none() && g.group_values.len() >= self.target;
+                    g.spill_on_oom(tx)?;
+                    self.spilled.store(true, Ordering::Release);
+                    if reached_target_before_spill {
+                        drop(g);
+                        self.trigger_stop();
+                        return Ok(DistinctInsertOutcome::Stopped);
+                    }
+                    return Ok(DistinctInsertOutcome::Continue);
+                }
+                self.local_cache_evicted.store(true, Ordering::Release);
+                if caller_has_local_cache {
+                    return Ok(DistinctInsertOutcome::RetryAfterLocalEvict);
+                }
+            }
+            return Err(err);
+        }
+        if g.radix.is_none() && g.group_values.len() >= self.target {
+            drop(g);
+            self.trigger_stop();
+            return Ok(DistinctInsertOutcome::Stopped);
+        }
+        if g.radix.is_some()
+            && (g.group_values.len() >= PREAGG_FLUSH_GROUPS
+                || g.table_tracked_bytes >= PREAGG_FLUSH_BYTES)
+        {
+            g.spill_on_oom(tx)?;
+        }
+        Ok(DistinctInsertOutcome::Continue)
+    }
+}
+
+/// Direct integer-key deduplicator for single-column integer `SELECT DISTINCT ... LIMIT K`,
+/// avoiding `GroupValuesPrimitive` / `ArgEvaluator` overhead on low-cardinality columns
+/// that never hit `K + O`.
+enum DirectIntDistinctState {
+    Int8 {
+        seen: Box<[bool; 256]>,
+        has_null: bool,
+        count: usize,
+    },
+    UInt8 {
+        seen: Box<[bool; 256]>,
+        has_null: bool,
+        count: usize,
+    },
+    Int16 {
+        seen: Vec<bool>,
+        has_null: bool,
+        count: usize,
+    },
+    UInt16 {
+        seen: Vec<bool>,
+        has_null: bool,
+        count: usize,
+    },
+    Int32 {
+        seen: datafusion_common::HashSet<i32>,
+        has_null: bool,
+    },
+    UInt32 {
+        seen: datafusion_common::HashSet<u32>,
+        has_null: bool,
+    },
+    Int64 {
+        seen: datafusion_common::HashSet<i64>,
+        has_null: bool,
+    },
+    UInt64 {
+        seen: datafusion_common::HashSet<u64>,
+        has_null: bool,
+    },
+}
+
+struct DirectIntDistinctLocal {
+    col_idx: usize,
+    state: DirectIntDistinctState,
+}
+
+impl DirectIntDistinctLocal {
+    fn new(col_idx: usize, key_type: IntKeyType) -> Self {
+        let state = match key_type {
+            IntKeyType::Int8 => DirectIntDistinctState::Int8 {
+                seen: Box::new([false; 256]),
+                has_null: false,
+                count: 0,
+            },
+            IntKeyType::UInt8 => DirectIntDistinctState::UInt8 {
+                seen: Box::new([false; 256]),
+                has_null: false,
+                count: 0,
+            },
+            IntKeyType::Int16 => DirectIntDistinctState::Int16 {
+                seen: vec![false; 65_536],
+                has_null: false,
+                count: 0,
+            },
+            IntKeyType::UInt16 => DirectIntDistinctState::UInt16 {
+                seen: vec![false; 65_536],
+                has_null: false,
+                count: 0,
+            },
+            IntKeyType::Int32 => DirectIntDistinctState::Int32 {
+                seen: datafusion_common::HashSet::new(),
+                has_null: false,
+            },
+            IntKeyType::UInt32 => DirectIntDistinctState::UInt32 {
+                seen: datafusion_common::HashSet::new(),
+                has_null: false,
+            },
+            IntKeyType::Int64 => DirectIntDistinctState::Int64 {
+                seen: datafusion_common::HashSet::new(),
+                has_null: false,
+            },
+            IntKeyType::UInt64 => DirectIntDistinctState::UInt64 {
+                seen: datafusion_common::HashSet::new(),
+                has_null: false,
+            },
+        };
+        Self { col_idx, state }
+    }
+
+    fn size(&self) -> usize {
+        match &self.state {
+            DirectIntDistinctState::Int8 { .. }
+            | DirectIntDistinctState::UInt8 { .. } => 256,
+            DirectIntDistinctState::Int16 { seen, .. }
+            | DirectIntDistinctState::UInt16 { seen, .. } => seen.capacity(),
+            DirectIntDistinctState::Int32 { seen, .. } => {
+                seen.capacity().saturating_mul(8)
+            }
+            DirectIntDistinctState::UInt32 { seen, .. } => {
+                seen.capacity().saturating_mul(8)
+            }
+            DirectIntDistinctState::Int64 { seen, .. } => {
+                seen.capacity().saturating_mul(16)
+            }
+            DirectIntDistinctState::UInt64 { seen, .. } => {
+                seen.capacity().saturating_mul(16)
+            }
+        }
+    }
+
+    /// Scan `arr`, recording newly-seen values and returning `Some(new_keys_array)`
+    /// (capped to `target` new keys) if at least one new value was discovered.
+    fn scan_array(&mut self, arr: &ArrayRef, target: usize) -> Result<Option<ArrayRef>> {
+        macro_rules! scan_dense_small {
+            ($arr_ty:ty, $seen:expr, $has_null:expr, $count:expr, $to_idx:expr) => {{
+                let a = arr.as_any().downcast_ref::<$arr_ty>().ok_or_else(|| {
+                    datafusion_common::internal_datafusion_err!(
+                        "DirectIntDistinct array type mismatch"
+                    )
+                })?;
+                let vals = a.values().as_ref();
+                let mut new_vals = Vec::new();
+                let mut saw_new_null = false;
+                if a.null_count() == 0 {
+                    for &v in vals {
+                        let idx = ($to_idx)(v);
+                        // SAFETY: `idx < $seen.len()` (256 or 65536).
+                        let slot = unsafe { $seen.get_unchecked_mut(idx) };
+                        if !*slot {
+                            *slot = true;
+                            *$count += 1;
+                            new_vals.push(v);
+                            if new_vals.len() >= target {
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    for (i, &v) in vals.iter().enumerate() {
+                        if a.is_null(i) {
+                            if !*$has_null {
+                                *$has_null = true;
+                                *$count += 1;
+                                saw_new_null = true;
+                                if new_vals.len() + usize::from(saw_new_null) >= target {
+                                    break;
+                                }
+                            }
+                        } else {
+                            let idx = ($to_idx)(v);
+                            let slot = unsafe { $seen.get_unchecked_mut(idx) };
+                            if !*slot {
+                                *slot = true;
+                                *$count += 1;
+                                new_vals.push(v);
+                                if new_vals.len() + usize::from(saw_new_null) >= target {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if new_vals.is_empty() && !saw_new_null {
+                    return Ok(None);
+                }
+                let total = new_vals.len() + usize::from(saw_new_null);
+                let mut nb = saw_new_null.then(|| NullBufferBuilder::new(total));
+                if let Some(b) = nb.as_mut() {
+                    b.append_n_non_nulls(new_vals.len());
+                    b.append_null();
+                    new_vals.push(Default::default());
+                }
+                let nulls = nb.and_then(|mut b| b.finish());
+                Ok(Some(
+                    Arc::new(<$arr_ty>::new(new_vals.into(), nulls)) as ArrayRef
+                ))
+            }};
+        }
+
+        macro_rules! scan_hash_int {
+            ($arr_ty:ty, $seen:expr, $has_null:expr) => {{
+                let a = arr.as_any().downcast_ref::<$arr_ty>().ok_or_else(|| {
+                    datafusion_common::internal_datafusion_err!(
+                        "DirectIntDistinct array type mismatch"
+                    )
+                })?;
+                let vals = a.values().as_ref();
+                let mut new_vals = Vec::new();
+                let mut saw_new_null = false;
+                if a.null_count() == 0 {
+                    for &v in vals {
+                        if $seen.insert(v) {
+                            new_vals.push(v);
+                            if new_vals.len() >= target {
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    for (i, &v) in vals.iter().enumerate() {
+                        if a.is_null(i) {
+                            if !*$has_null {
+                                *$has_null = true;
+                                saw_new_null = true;
+                                if new_vals.len() + usize::from(saw_new_null) >= target {
+                                    break;
+                                }
+                            }
+                        } else if $seen.insert(v) {
+                            new_vals.push(v);
+                            if new_vals.len() + usize::from(saw_new_null) >= target {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if new_vals.is_empty() && !saw_new_null {
+                    return Ok(None);
+                }
+                let total = new_vals.len() + usize::from(saw_new_null);
+                let mut nb = saw_new_null.then(|| NullBufferBuilder::new(total));
+                if let Some(b) = nb.as_mut() {
+                    b.append_n_non_nulls(new_vals.len());
+                    b.append_null();
+                    new_vals.push(Default::default());
+                }
+                let nulls = nb.and_then(|mut b| b.finish());
+                Ok(Some(
+                    Arc::new(<$arr_ty>::new(new_vals.into(), nulls)) as ArrayRef
+                ))
+            }};
+        }
+
+        match &mut self.state {
+            DirectIntDistinctState::Int8 {
+                seen,
+                has_null,
+                count,
+            } => scan_dense_small!(Int8Array, seen, has_null, count, |v: i8| (v as u8)
+                as usize),
+            DirectIntDistinctState::UInt8 {
+                seen,
+                has_null,
+                count,
+            } => scan_dense_small!(UInt8Array, seen, has_null, count, |v: u8| v as usize),
+            DirectIntDistinctState::Int16 {
+                seen,
+                has_null,
+                count,
+            } => {
+                scan_dense_small!(Int16Array, seen, has_null, count, |v: i16| (v as u16)
+                    as usize)
+            }
+            DirectIntDistinctState::UInt16 {
+                seen,
+                has_null,
+                count,
+            } => {
+                scan_dense_small!(UInt16Array, seen, has_null, count, |v: u16| v as usize)
+            }
+            DirectIntDistinctState::Int32 { seen, has_null } => {
+                scan_hash_int!(Int32Array, seen, has_null)
+            }
+            DirectIntDistinctState::UInt32 { seen, has_null } => {
+                scan_hash_int!(UInt32Array, seen, has_null)
+            }
+            DirectIntDistinctState::Int64 { seen, has_null } => {
+                scan_hash_int!(Int64Array, seen, has_null)
+            }
+            DirectIntDistinctState::UInt64 { seen, has_null } => {
+                scan_hash_int!(UInt64Array, seen, has_null)
+            }
+        }
+    }
+}
+
+pub(super) struct LimitedDistinctWorkerState {
+    schema: SchemaRef,
+    shared: Arc<SharedLimitedDistinct>,
+    direct_int: Option<DirectIntDistinctLocal>,
+    local_values: Box<dyn GroupValues>,
+    local_cache_disabled: bool,
+    group_exprs: Vec<ArgEvaluator>,
+    rebound_group_exprs: Vec<ArgEvaluator>,
+    needed_columns: Vec<usize>,
+    group_indices: Vec<usize>,
+    new_row_indices: Vec<u32>,
+    seen_new_ids: Vec<bool>,
+    micro_chunk: bool,
+    tracked_bytes: usize,
+    reservation: MemoryReservation,
+}
+
+fn collect_new_group_row_indices(
+    group_indices: &[usize],
+    prev_len: usize,
+    new_len: usize,
+    max_count: usize,
+    seen_new_ids: &mut Vec<bool>,
+    out: &mut Vec<u32>,
+) {
+    out.clear();
+    let delta = new_len.saturating_sub(prev_len);
+    let mut remaining = delta.min(max_count);
+    if remaining == 0 {
+        return;
+    }
+    seen_new_ids.clear();
+    seen_new_ids.resize(delta, false);
+    for (row_idx, &gid) in group_indices.iter().enumerate() {
+        if gid >= prev_len {
+            let rel = gid - prev_len;
+            if rel < delta && !seen_new_ids[rel] {
+                seen_new_ids[rel] = true;
+                out.push(row_idx as u32);
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+impl LimitedDistinctWorkerState {
+    pub(super) fn is_stopped(&self) -> bool {
+        self.shared.is_stopped()
+    }
+
+    #[cfg(feature = "parquet")]
+    pub(super) fn on_parquet_rg_completed(&self) {
+        self.shared.release_seed();
+    }
+
+    fn evict_local_cache(&mut self) -> Result<()> {
+        self.direct_int = None;
+        self.local_values =
+            new_group_values(Arc::clone(&self.schema), &GroupClustering::None)?;
+        self.local_cache_disabled = true;
+        self.reservation.free();
+        self.tracked_bytes = 0;
+        Ok(())
+    }
+
+    fn update_reservation(&mut self) -> Result<()> {
+        let bytes = if self.local_cache_disabled {
+            0
+        } else {
+            self.direct_int
+                .as_ref()
+                .map_or_else(|| self.local_values.size(), DirectIntDistinctLocal::size)
+        };
+        if bytes > MAX_LOCAL_DISTINCT_CACHE_BYTES {
+            return Err(DataFusionError::ResourcesExhausted(
+                "LimitedDistinct worker cache exceeded cap".into(),
+            ));
+        }
+        if bytes > self.tracked_bytes {
+            self.reservation.try_grow(bytes - self.tracked_bytes)?;
+        } else if bytes < self.tracked_bytes {
+            self.reservation.shrink(self.tracked_bytes - bytes);
+        }
+        self.tracked_bytes = bytes;
+        Ok(())
+    }
+
+    fn insert_into_shared(
+        &mut self,
+        keys: &[ArrayRef],
+        tx: &mpsc::Sender<RecordBatch>,
+    ) -> Result<bool> {
+        match self
+            .shared
+            .insert_new_keys(keys, tx, !self.local_cache_disabled)?
+        {
+            DistinctInsertOutcome::Continue => Ok(false),
+            DistinctInsertOutcome::Stopped => Ok(true),
+            DistinctInsertOutcome::RetryAfterLocalEvict => {
+                self.evict_local_cache()?;
+                self.shared.retry_reservation_after_evict()
+            }
+        }
+    }
+
+    /// Consume a batch view, returning `Ok(true)` to continue scanning or
+    /// `Ok(false)` once `skip + fetch` distinct groups have been collected.
+    pub(super) fn add_view(
+        &mut self,
+        view: &BatchView,
+        tx: &mpsc::Sender<RecordBatch>,
+    ) -> Result<bool> {
+        if self.shared.is_stopped() {
+            return Ok(false);
+        }
+        if view.is_empty() {
+            return Ok(true);
+        }
+        if !self.local_cache_disabled
+            && (self.shared.is_spilled() || self.shared.should_evict_local_cache())
+        {
+            self.evict_local_cache()?;
+        }
+
+        // Fast path for single-column integer DISTINCT: direct dense/hash set
+        // scan with zero `GroupValuesPrimitive` or `ArgEvaluator` overhead.
+        if !self.local_cache_disabled
+            && let Some(direct) = self.direct_int.as_mut()
+        {
+            let col_idx = direct.col_idx;
+            let arr = if view.is_all() {
+                Arc::clone(view.batch().column(col_idx))
+            } else {
+                let compact = view.materialize_columns(&[col_idx])?;
+                Arc::clone(compact.column(0))
+            };
+            if let Some(new_keys) = direct.scan_array(&arr, self.shared.target)? {
+                match self.update_reservation() {
+                    Ok(()) => {
+                        if self.insert_into_shared(&[new_keys], tx)? {
+                            return Ok(false);
+                        }
+                    }
+                    Err(DataFusionError::ResourcesExhausted(_)) => {
+                        // Local cache hit memory cap/ceiling: evict it and let global dedupe.
+                        self.evict_local_cache()?;
+                        if self.insert_into_shared(&[arr], tx)? {
+                            return Ok(false);
+                        }
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            // Release any 1-RG seed gate after the first batch does not stop
+            // so low-cardinality scans immediately engage all parallel lanes.
+            self.shared.release_seed();
+            return Ok(!self.shared.is_stopped());
+        }
+
+        let (batch, rebound) = if view.is_all() {
+            (view.batch().clone(), false)
+        } else {
+            (view.materialize_columns(&self.needed_columns)?, true)
+        };
+        let num_rows = batch.num_rows();
+        if num_rows == 0 {
+            return Ok(true);
+        }
+
+        let mut offset = 0usize;
+        while offset < num_rows {
+            if self.shared.is_stopped() {
+                return Ok(false);
+            }
+            if !self.local_cache_disabled
+                && (self.shared.is_spilled() || self.shared.should_evict_local_cache())
+            {
+                self.evict_local_cache()?;
+            }
+            let remaining = self
+                .shared
+                .target
+                .saturating_sub(self.local_values.len())
+                .max(1);
+            let near_target = !self.local_cache_disabled && remaining <= 256;
+            let chunk_len = if !self.shared.is_spilled()
+                && (self.micro_chunk || (near_target && offset == 0))
+            {
+                remaining
+                    .saturating_mul(2)
+                    .clamp(64, 1024)
+                    .min(num_rows - offset)
+            } else {
+                num_rows - offset
+            };
+            let chunk = if offset == 0 && chunk_len == num_rows {
+                batch.clone()
+            } else {
+                batch.slice(offset, chunk_len)
+            };
+            let exprs = if rebound {
+                &mut self.rebound_group_exprs
+            } else {
+                &mut self.group_exprs
+            };
+            let mut group_cols = Vec::with_capacity(exprs.len());
+            for eval in exprs.iter_mut() {
+                group_cols.push(eval.evaluate(&chunk)?);
+            }
+
+            if self.local_cache_disabled {
+                if self.insert_into_shared(&group_cols, tx)? {
+                    return Ok(false);
+                }
+                offset += chunk_len;
+                continue;
+            }
+
+            let prev_len = self.local_values.len();
+            self.local_values
+                .intern(&group_cols, &mut self.group_indices)?;
+            let new_len = self.local_values.len();
+            let added = new_len - prev_len;
+            if added > 0 {
+                match self.update_reservation() {
+                    Ok(()) => {
+                        collect_new_group_row_indices(
+                            &self.group_indices,
+                            prev_len,
+                            new_len,
+                            self.shared.target,
+                            &mut self.seen_new_ids,
+                            &mut self.new_row_indices,
+                        );
+                        if !self.new_row_indices.is_empty() {
+                            let take_idx =
+                                UInt32Array::from(self.new_row_indices.clone());
+                            let new_key_cols: Vec<ArrayRef> = group_cols
+                                .iter()
+                                .map(|c| Ok(take(c.as_ref(), &take_idx, None)?))
+                                .collect::<Result<Vec<_>>>()?;
+                            if self.insert_into_shared(&new_key_cols, tx)? {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                    Err(DataFusionError::ResourcesExhausted(_)) => {
+                        // Treat worker-local table as an evictable cache: drop it
+                        // to free half of peak memory and let `shared.global` dedupe.
+                        self.evict_local_cache()?;
+                        if self.insert_into_shared(&group_cols, tx)? {
+                            return Ok(false);
+                        }
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            // If a small probe chunk produced very few new keys, switch to
+            // whole-batch interning so low-cardinality scans never slice.
+            if chunk_len < num_rows - offset && added <= remaining / 4 {
+                self.micro_chunk = false;
+            }
+            offset += chunk_len;
+        }
+        // Release any 1-RG seed gate after the first batch completes without stopping.
+        self.shared.release_seed();
+        Ok(!self.shared.is_stopped())
+    }
+}
+
+/// Returns `true` if `group_schema` can be keyed with `RowConverter` without
+/// floating-point `-0.0`/`NaN` normalization issues for frozen-group aggregation.
+pub(super) fn can_freeze_group_schema(group_schema: &SchemaRef) -> bool {
+    if has_float_group_type(group_schema) {
+        return false;
+    }
+    let sort_fields: Vec<SortField> = group_schema
+        .fields()
+        .iter()
+        .map(|f| SortField::new(f.data_type().clone()))
+        .collect();
+    RowConverter::new(sort_fields).is_ok()
+}
+
+/// Unordered `GROUP BY ... agg(...) LIMIT K [OFFSET O]` sink that freezes the
+/// global set of `K + O` distinct groups as soon as `K + O` groups are observed
+/// and then only probes/updates those `K + O` groups for the remainder of the
+/// scan (plus pushes a dynamic `IN (...)` filter into `NativeParquet`).
+#[derive(Debug)]
+pub(super) struct LimitedAggregateSink {
+    inner: AggregateSink,
+    skip: usize,
+    fetch: usize,
+    /// When `GROUP BY` is a single integer column and the sole aggregate is
+    /// `COUNT(*)`, Phase 1 uses `GroupCountState` directly (matching
+    /// `GroupCountSink` speed when unfrozen) and Phase 2 counts straight into
+    /// `FastPrimitiveLookup` slots.
+    single_int_count: Option<(usize, IntKeyType)>,
+}
+
+impl LimitedAggregateSink {
+    pub(super) fn try_new_with_context(
+        aggregate: &Aggregate,
+        input_schema: &SchemaRef,
+        session: &dyn Session,
+        planning_ctx: &PhysicalPlanningContext,
+        skip: usize,
+        fetch: usize,
+    ) -> Result<std::result::Result<Option<Self>, String>> {
+        if aggregate.group_expr.is_empty() || aggregate.aggr_expr.is_empty() {
+            return internal_err!(
+                "LimitedAggregateSink requires non-empty group_expr and aggr_expr"
+            );
+        }
+        let inner = match AggregateSink::try_new_with_context(
+            aggregate,
+            input_schema,
+            session,
+            planning_ctx,
+        )? {
+            Ok(s) => s,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        if fetch > 0
+            && (inner.aggr_exprs.iter().any(|a| a.is_distinct())
+                || !inner
+                    .group_schema
+                    .as_ref()
+                    .is_some_and(can_freeze_group_schema))
+        {
+            return Ok(Ok(None));
+        }
+        let single_int_count = if inner.group_exprs.len() == 1
+            && inner.plan.phys_aggrs.len() == 1
+            && matches!(inner.plan.phys_aggrs[0].kind, PhysAggKind::CountStar)
+            && inner.plan.output_plan.len() == 1
+            && matches!(
+                inner.plan.output_plan[0],
+                OutputAggPlan::Direct { phys_idx: 0 }
+            )
+            && let Some(col) = inner.group_exprs[0].downcast_ref::<Column>()
+            && let Some(gs) = inner.group_schema.as_ref()
+            && let Some(kt) = IntKeyType::from_data_type(gs.field(0).data_type())
+        {
+            Some((col.index(), kt))
+        } else {
+            None
+        };
+        Ok(Ok(Some(Self {
+            inner,
+            skip,
+            fetch,
+            single_int_count,
+        })))
+    }
+
+    pub(super) fn schema(&self) -> &SchemaRef {
+        &self.inner.schema
+    }
+
+    #[cfg(feature = "parquet")]
+    pub(super) fn group_exprs(&self) -> &[Arc<dyn PhysicalExpr>] {
+        &self.inner.group_exprs
+    }
+
+    pub(super) fn partial_schema(&self) -> Option<SchemaRef> {
+        let group_schema = self.inner.group_schema.as_ref()?;
+        let mut fields: Vec<Arc<Field>> = group_schema
+            .fields()
+            .iter()
+            .map(|f| Arc::new((**f).clone().with_nullable(true)))
+            .collect();
+        for (i, phys) in self.inner.plan.phys_aggrs.iter().enumerate() {
+            for (j, dt) in phys.state_types.iter().enumerate() {
+                fields.push(Arc::new(Field::new(format!("s_{i}_{j}"), dt.clone(), true)));
+            }
+        }
+        Some(Arc::new(Schema::new(fields)))
+    }
+
+    pub(super) fn fetch(&self) -> usize {
+        self.fetch
+    }
+
+    pub(super) fn target(&self) -> usize {
+        self.skip.saturating_add(self.fetch)
+    }
+
+    pub(super) fn new_shared(
+        &self,
+        reservation: MemoryReservation,
+        can_spill: bool,
+        #[cfg(feature = "parquet")] dynamic_filter_binding: Option<
+            &FrozenGroupFilterBinding,
+        >,
+    ) -> Result<Arc<SharedFrozenGroups>> {
+        let group_schema = Arc::clone(
+            self.inner
+                .group_schema
+                .as_ref()
+                .expect("limited aggregate group_schema"),
+        );
+        let candidate_gv =
+            new_group_values(Arc::clone(&group_schema), &GroupClustering::None)?;
+        #[cfg(feature = "parquet")]
+        let dynamic_filter = dynamic_filter_binding.map(|binding| {
+            let expr = Arc::new(DynamicFilterPhysicalExpr::new(
+                vec![Arc::new(binding.scan_column.clone()) as Arc<dyn PhysicalExpr>],
+                Arc::new(Literal::new(ScalarValue::Boolean(Some(true)))),
+            ));
+            FrozenDynamicFilterState {
+                group_key_idx: binding.group_key_idx,
+                scan_column: binding.scan_column.clone(),
+                scan_schema: Arc::clone(&binding.scan_schema),
+                expr,
+            }
+        });
+        let frozen_reservation = reservation.new_empty();
+        Ok(Arc::new(SharedFrozenGroups {
+            target: self.target(),
+            group_schema,
+            can_spill,
+            frozen: OnceLock::new(),
+            frozen_reservation: Mutex::new(frozen_reservation),
+            candidates: Mutex::new(Some(SharedCandidateKeys {
+                group_values: candidate_gv,
+                scratch_ids: Vec::new(),
+                tracked_bytes: 0,
+                reservation,
+            })),
+            #[cfg(feature = "parquet")]
+            dynamic_filter,
+        }))
+    }
+
+    pub(super) fn new_worker_state(
+        &self,
+        shared: Arc<SharedFrozenGroups>,
+        reservation: MemoryReservation,
+        spill: Option<SpillContext>,
+    ) -> Result<LimitedAggregateWorkerState> {
+        let phase = if let Some((key_col_idx, key_type)) = self.single_int_count {
+            let state = GroupCountState::new_with_spill(key_type, reservation, spill);
+            LimitedAggPhase::CollectingIntCount {
+                state: Box::new(state),
+                key_col_idx,
+            }
+        } else {
+            let state = self
+                .inner
+                .new_grouped_state_with_spill(reservation, spill)?;
+            LimitedAggPhase::Collecting {
+                state: Box::new(state),
+                new_row_indices: Vec::new(),
+                seen_new_ids: Vec::new(),
+            }
+        };
+        let single_key_col_idx = if self.inner.group_exprs.len() == 1 {
+            self.inner.group_exprs[0]
+                .downcast_ref::<Column>()
+                .map(Column::index)
+        } else {
+            None
+        };
+        let two_key_col_indices = if self.inner.group_exprs.len() == 2
+            && let (Some(c0), Some(c1)) = (
+                self.inner.group_exprs[0].downcast_ref::<Column>(),
+                self.inner.group_exprs[1].downcast_ref::<Column>(),
+            ) {
+            Some((c0.index(), c1.index()))
+        } else {
+            None
+        };
+        Ok(LimitedAggregateWorkerState {
+            shared,
+            phase,
+            plan: (*self.inner.plan).clone(),
+            group_exprs: self.inner.group_exprs.clone(),
+            rebound_group_exprs: self.inner.rebound_group_exprs.clone(),
+            needed_columns: self.inner.needed_columns.clone(),
+            single_key_col_idx,
+            two_key_col_indices,
+            all_count_star: !self.inner.plan.phys_aggrs.is_empty()
+                && self
+                    .inner
+                    .plan
+                    .phys_aggrs
+                    .iter()
+                    .all(|p| matches!(p.kind, PhysAggKind::CountStar)),
+        })
+    }
+
+    pub(super) fn new_combiner(
+        &self,
+        shared: Arc<SharedFrozenGroups>,
+        reservation: MemoryReservation,
+        spill: Option<SpillContext>,
+    ) -> Result<LimitedAggregateCombiner> {
+        let sink_spill = spill.clone();
+        let frozen_reservation = reservation.new_empty();
+        let (unfrozen, unfrozen_int_count) =
+            if let Some((_, key_type)) = self.single_int_count {
+                let dummy_res = reservation.new_empty();
+                let gc = GroupCountState::new_with_spill(key_type, reservation, spill);
+                let g = self.inner.new_grouped_state_with_spill(dummy_res, None)?;
+                (g, Some(gc))
+            } else {
+                let g = self
+                    .inner
+                    .new_grouped_state_with_spill(reservation, spill)?;
+                (g, None)
+            };
+        Ok(LimitedAggregateCombiner {
+            schema: Arc::clone(&self.inner.schema),
+            group_schema: Arc::clone(
+                self.inner
+                    .group_schema
+                    .as_ref()
+                    .expect("limited aggregate group_schema"),
+            ),
+            plan: (*self.inner.plan).clone(),
+            state_col_counts: self
+                .inner
+                .plan
+                .phys_aggrs
+                .iter()
+                .map(|p| p.state_types.len())
+                .collect(),
+            has_float_keys: self.inner.has_float_keys,
+            skip: self.skip,
+            fetch: self.fetch,
+            shared,
+            sink_spill,
+            unfrozen,
+            unfrozen_int_count,
+            frozen_accs: None,
+            frozen_reservation,
+            frozen_has_updates: false,
+        })
+    }
+
+    pub(super) fn apply_expressions(
+        &self,
+        f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        self.inner.apply_expressions(f)
+    }
+
+    pub(super) fn display_summary(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "LimitedAggregateSink[group=[{}], aggr=[",
+            self.inner.group_names.join(", ")
+        )?;
+        for (i, aggr) in self.inner.aggr_exprs.iter().enumerate() {
+            if i > 0 {
+                write!(f, ", ")?;
+            }
+            write!(f, "{}", aggr.name())?;
+        }
+        write!(f, "], skip={}, fetch={}]", self.skip, self.fetch)
+    }
+}
+
+const EMPTY_SLOT: u16 = u16::MAX;
+const MAX_DENSE_LUT_SPAN: i128 = 65_535;
+
+#[inline]
+fn hash_i64_fast(v: i64) -> usize {
+    ((v as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize
+}
+
+#[inline]
+fn hash_i128_fast(v: i128) -> usize {
+    let lo = v as u64;
+    let hi = (v >> 64) as u64;
+    ((lo ^ hi.wrapping_mul(0x9e37_79b9_7f4a_7c15)).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+        >> 32) as usize
+}
+
+enum FastPrimTable {
+    /// Dense direct lookup table for small ranges (`max - min <= 65_535`, e.g.
+    /// `Int8`, `UInt8`, `Int16`, `UInt16`, `Date32`, narrow `Int32`/`Int64`).
+    DenseLut {
+        min: i128,
+        lut: Vec<u16>,
+        null_slot: Option<u16>,
+    },
+    /// L1-cache-resident flat open-addressed table for 64-bit-representable primitives.
+    FlatHash64 {
+        keys: Vec<i64>,
+        slots: Vec<u16>,
+        mask: usize,
+        null_slot: Option<u16>,
+    },
+    /// Flat open-addressed table for `UInt64` and `Decimal128`.
+    FlatHash128 {
+        keys: Vec<i128>,
+        slots: Vec<u16>,
+        mask: usize,
+        null_slot: Option<u16>,
+    },
+}
+
+impl FastPrimTable {
+    fn from_pairs(pairs: &[(i128, u16)], null_slot: Option<u16>, wide_128: bool) -> Self {
+        if let (Some(&min), Some(&max)) = (
+            pairs.iter().map(|(v, _)| v).min(),
+            pairs.iter().map(|(v, _)| v).max(),
+        ) && let Some(span) = max.checked_sub(min)
+            && span <= MAX_DENSE_LUT_SPAN
+        {
+            let mut lut = vec![EMPTY_SLOT; (span as usize) + 1];
+            for &(v, slot) in pairs {
+                let idx = (v - min) as usize;
+                if lut[idx] == EMPTY_SLOT {
+                    lut[idx] = slot;
+                }
+            }
+            return Self::DenseLut {
+                min,
+                lut,
+                null_slot,
+            };
+        }
+
+        let cap = pairs.len().saturating_mul(2).next_power_of_two().max(8);
+        let mask = cap - 1;
+        if wide_128 {
+            let mut keys = vec![0i128; cap];
+            let mut slots = vec![EMPTY_SLOT; cap];
+            for &(v, slot) in pairs {
+                let mut pos = hash_i128_fast(v) & mask;
+                loop {
+                    if slots[pos] == EMPTY_SLOT {
+                        keys[pos] = v;
+                        slots[pos] = slot;
+                        break;
+                    }
+                    if keys[pos] == v {
+                        break;
+                    }
+                    pos = (pos + 1) & mask;
+                }
+            }
+            Self::FlatHash128 {
+                keys,
+                slots,
+                mask,
+                null_slot,
+            }
+        } else {
+            let mut keys = vec![0i64; cap];
+            let mut slots = vec![EMPTY_SLOT; cap];
+            for &(v, slot) in pairs {
+                let k = v as i64;
+                let mut pos = hash_i64_fast(k) & mask;
+                loop {
+                    if slots[pos] == EMPTY_SLOT {
+                        keys[pos] = k;
+                        slots[pos] = slot;
+                        break;
+                    }
+                    if keys[pos] == k {
+                        break;
+                    }
+                    pos = (pos + 1) & mask;
+                }
+            }
+            Self::FlatHash64 {
+                keys,
+                slots,
+                mask,
+                null_slot,
+            }
+        }
+    }
+
+    fn memory_size(&self) -> usize {
+        match self {
+            Self::DenseLut { lut, .. } => lut.capacity().saturating_mul(size_of::<u16>()),
+            Self::FlatHash64 { keys, slots, .. } => keys
+                .capacity()
+                .saturating_mul(size_of::<i64>())
+                .saturating_add(slots.capacity().saturating_mul(size_of::<u16>())),
+            Self::FlatHash128 { keys, slots, .. } => keys
+                .capacity()
+                .saturating_mul(size_of::<i128>())
+                .saturating_add(slots.capacity().saturating_mul(size_of::<u16>())),
+        }
+    }
+
+    #[inline]
+    fn null_slot(&self) -> Option<u16> {
+        match self {
+            Self::DenseLut { null_slot, .. }
+            | Self::FlatHash64 { null_slot, .. }
+            | Self::FlatHash128 { null_slot, .. } => *null_slot,
+        }
+    }
+
+    #[inline]
+    fn lookup_i64(&self, v: i64) -> u16 {
+        match self {
+            Self::DenseLut { min, lut, .. } => {
+                if let Some(diff) = (v as i128).checked_sub(*min)
+                    && diff >= 0
+                    && diff < lut.len() as i128
+                {
+                    unsafe { *lut.get_unchecked(diff as usize) }
+                } else {
+                    EMPTY_SLOT
+                }
+            }
+            Self::FlatHash64 {
+                keys, slots, mask, ..
+            } => {
+                let mut pos = hash_i64_fast(v) & *mask;
+                loop {
+                    let s = unsafe { *slots.get_unchecked(pos) };
+                    if s == EMPTY_SLOT {
+                        return EMPTY_SLOT;
+                    }
+                    if unsafe { *keys.get_unchecked(pos) } == v {
+                        return s;
+                    }
+                    pos = (pos + 1) & *mask;
+                }
+            }
+            Self::FlatHash128 { .. } => self.lookup_i128(v as i128),
+        }
+    }
+
+    #[inline]
+    fn lookup_i128(&self, v: i128) -> u16 {
+        match self {
+            Self::DenseLut { min, lut, .. } => {
+                if let Some(diff) = v.checked_sub(*min)
+                    && diff >= 0
+                    && diff < lut.len() as i128
+                {
+                    unsafe { *lut.get_unchecked(diff as usize) }
+                } else {
+                    EMPTY_SLOT
+                }
+            }
+            Self::FlatHash128 {
+                keys, slots, mask, ..
+            } => {
+                let mut pos = hash_i128_fast(v) & *mask;
+                loop {
+                    let s = unsafe { *slots.get_unchecked(pos) };
+                    if s == EMPTY_SLOT {
+                        return EMPTY_SLOT;
+                    }
+                    if unsafe { *keys.get_unchecked(pos) } == v {
+                        return s;
+                    }
+                    pos = (pos + 1) & *mask;
+                }
+            }
+            Self::FlatHash64 { .. } => self.lookup_i64(v as i64),
+        }
+    }
+}
+
+/// Fast O(1) lookup table for primitive integer, date, time, timestamp,
+/// duration, and decimal128 group keys (`num_groups <= 4096`).
+/// Used both as a direct value->slot map for single-column frozen keys (no
+/// `RowConverter` or `HashMap<Vec<u8>>`) and as a first-column pre-filter for
+/// multi-column frozen keys.
+struct FastPrimitiveLookup {
+    data_type: DataType,
+    table: FastPrimTable,
+}
+
+trait PrimLookupVal: Copy {
+    fn to_i64(self) -> i64;
+    fn to_i128(self) -> i128;
+}
+
+impl PrimLookupVal for i64 {
+    #[inline]
+    fn to_i64(self) -> i64 {
+        self
+    }
+
+    #[inline]
+    fn to_i128(self) -> i128 {
+        self as i128
+    }
+}
+
+impl PrimLookupVal for i128 {
+    #[inline]
+    fn to_i64(self) -> i64 {
+        self as i64
+    }
+
+    #[inline]
+    fn to_i128(self) -> i128 {
+        self
+    }
+}
+
+macro_rules! dispatch_prim_array {
+    ($col:expr, $dt:expr, $arr:ident, $to_val:ident, $wide:ident => $body:expr) => {
+        match $dt {
+            DataType::Int8 => {
+                let $arr = $col.as_any().downcast_ref::<PrimitiveArray<Int8Type>>()?;
+                let $to_val = |v: i8| v as i64;
+                let $wide = false;
+                $body
+            }
+            DataType::UInt8 => {
+                let $arr = $col.as_any().downcast_ref::<PrimitiveArray<UInt8Type>>()?;
+                let $to_val = |v: u8| v as i64;
+                let $wide = false;
+                $body
+            }
+            DataType::Int16 => {
+                let $arr = $col.as_any().downcast_ref::<PrimitiveArray<Int16Type>>()?;
+                let $to_val = |v: i16| v as i64;
+                let $wide = false;
+                $body
+            }
+            DataType::UInt16 => {
+                let $arr = $col.as_any().downcast_ref::<PrimitiveArray<UInt16Type>>()?;
+                let $to_val = |v: u16| v as i64;
+                let $wide = false;
+                $body
+            }
+            DataType::Int32 => {
+                let $arr = $col.as_any().downcast_ref::<PrimitiveArray<Int32Type>>()?;
+                let $to_val = |v: i32| v as i64;
+                let $wide = false;
+                $body
+            }
+            DataType::UInt32 => {
+                let $arr = $col.as_any().downcast_ref::<PrimitiveArray<UInt32Type>>()?;
+                let $to_val = |v: u32| v as i64;
+                let $wide = false;
+                $body
+            }
+            DataType::Int64 => {
+                let $arr = $col.as_any().downcast_ref::<PrimitiveArray<Int64Type>>()?;
+                let $to_val = |v: i64| v;
+                let $wide = false;
+                $body
+            }
+            DataType::Date32 => {
+                let $arr = $col.as_any().downcast_ref::<PrimitiveArray<Date32Type>>()?;
+                let $to_val = |v: i32| v as i64;
+                let $wide = false;
+                $body
+            }
+            DataType::Date64 => {
+                let $arr = $col.as_any().downcast_ref::<PrimitiveArray<Date64Type>>()?;
+                let $to_val = |v: i64| v;
+                let $wide = false;
+                $body
+            }
+            DataType::Time32(TimeUnit::Second) => {
+                let $arr = $col
+                    .as_any()
+                    .downcast_ref::<PrimitiveArray<Time32SecondType>>()?;
+                let $to_val = |v: i32| v as i64;
+                let $wide = false;
+                $body
+            }
+            DataType::Time32(TimeUnit::Millisecond) => {
+                let $arr = $col
+                    .as_any()
+                    .downcast_ref::<PrimitiveArray<Time32MillisecondType>>()?;
+                let $to_val = |v: i32| v as i64;
+                let $wide = false;
+                $body
+            }
+            DataType::Time64(TimeUnit::Microsecond) => {
+                let $arr = $col
+                    .as_any()
+                    .downcast_ref::<PrimitiveArray<Time64MicrosecondType>>()?;
+                let $to_val = |v: i64| v;
+                let $wide = false;
+                $body
+            }
+            DataType::Time64(TimeUnit::Nanosecond) => {
+                let $arr = $col
+                    .as_any()
+                    .downcast_ref::<PrimitiveArray<Time64NanosecondType>>()?;
+                let $to_val = |v: i64| v;
+                let $wide = false;
+                $body
+            }
+            DataType::Timestamp(TimeUnit::Second, _) => {
+                let $arr = $col
+                    .as_any()
+                    .downcast_ref::<PrimitiveArray<TimestampSecondType>>()?;
+                let $to_val = |v: i64| v;
+                let $wide = false;
+                $body
+            }
+            DataType::Timestamp(TimeUnit::Millisecond, _) => {
+                let $arr = $col
+                    .as_any()
+                    .downcast_ref::<PrimitiveArray<TimestampMillisecondType>>()?;
+                let $to_val = |v: i64| v;
+                let $wide = false;
+                $body
+            }
+            DataType::Timestamp(TimeUnit::Microsecond, _) => {
+                let $arr = $col
+                    .as_any()
+                    .downcast_ref::<PrimitiveArray<TimestampMicrosecondType>>()?;
+                let $to_val = |v: i64| v;
+                let $wide = false;
+                $body
+            }
+            DataType::Timestamp(TimeUnit::Nanosecond, _) => {
+                let $arr = $col
+                    .as_any()
+                    .downcast_ref::<PrimitiveArray<TimestampNanosecondType>>()?;
+                let $to_val = |v: i64| v;
+                let $wide = false;
+                $body
+            }
+            DataType::Duration(TimeUnit::Second) => {
+                let $arr = $col
+                    .as_any()
+                    .downcast_ref::<PrimitiveArray<DurationSecondType>>()?;
+                let $to_val = |v: i64| v;
+                let $wide = false;
+                $body
+            }
+            DataType::Duration(TimeUnit::Millisecond) => {
+                let $arr = $col
+                    .as_any()
+                    .downcast_ref::<PrimitiveArray<DurationMillisecondType>>()?;
+                let $to_val = |v: i64| v;
+                let $wide = false;
+                $body
+            }
+            DataType::Duration(TimeUnit::Microsecond) => {
+                let $arr = $col
+                    .as_any()
+                    .downcast_ref::<PrimitiveArray<DurationMicrosecondType>>()?;
+                let $to_val = |v: i64| v;
+                let $wide = false;
+                $body
+            }
+            DataType::Duration(TimeUnit::Nanosecond) => {
+                let $arr = $col
+                    .as_any()
+                    .downcast_ref::<PrimitiveArray<DurationNanosecondType>>()?;
+                let $to_val = |v: i64| v;
+                let $wide = false;
+                $body
+            }
+            DataType::UInt64 => {
+                let $arr = $col.as_any().downcast_ref::<PrimitiveArray<UInt64Type>>()?;
+                let $to_val = |v: u64| v as i128;
+                let $wide = true;
+                $body
+            }
+            DataType::Decimal128(_, _) => {
+                let $arr = $col
+                    .as_any()
+                    .downcast_ref::<PrimitiveArray<Decimal128Type>>()?;
+                let $to_val = |v: i128| v;
+                let $wide = true;
+                $body
+            }
+            _ => return None,
+        }
+    };
+}
+
+impl FastPrimitiveLookup {
+    fn try_new(col0: &ArrayRef, num_groups: usize) -> Option<Self> {
+        if num_groups == 0 || num_groups >= EMPTY_SLOT as usize {
+            return None;
+        }
+        let dt = col0.data_type().clone();
+        let mut pairs: Vec<(i128, u16)> = Vec::with_capacity(num_groups);
+        let mut null_slot: Option<u16> = None;
+        let wide_128: bool = dispatch_prim_array!(col0, &dt, arr, to_val, wide => {
+            for i in 0..arr.len() {
+                if arr.is_null(i) {
+                    if null_slot.is_none() {
+                        null_slot = Some(i as u16);
+                    }
+                } else {
+                    pairs.push((to_val(arr.value(i)).to_i128(), i as u16));
+                }
+            }
+            wide
+        });
+        let table = FastPrimTable::from_pairs(&pairs, null_slot, wide_128);
+        Some(Self {
+            data_type: dt,
+            table,
+        })
+    }
+
+    fn memory_size(&self) -> usize {
+        self.table.memory_size()
+    }
+
+    /// Increment `counts[slot] += 1` directly in place for single-column
+    /// `COUNT(*)` frozen aggregation. Returns `Some(any_matched)` on type match.
+    fn count_into_slots(&self, col0: &ArrayRef, counts: &mut [i64]) -> Option<bool> {
+        let null_slot = self.table.null_slot();
+        let mut any = false;
+        dispatch_prim_array!(col0, &self.data_type, arr, to_val, wide => {
+            let vals = arr.values().as_ref();
+            if !wide {
+                if arr.null_count() == 0 {
+                    for &v in vals {
+                        let s = self.table.lookup_i64(to_val(v).to_i64());
+                        if s != EMPTY_SLOT {
+                            // SAFETY: `s < num_groups <= counts.len()`.
+                            unsafe { *counts.get_unchecked_mut(s as usize) += 1 };
+                            any = true;
+                        }
+                    }
+                } else {
+                    for (i, &v) in vals.iter().enumerate() {
+                        let s = if arr.is_null(i) {
+                            null_slot.unwrap_or(EMPTY_SLOT)
+                        } else {
+                            self.table.lookup_i64(to_val(v).to_i64())
+                        };
+                        if s != EMPTY_SLOT {
+                            unsafe { *counts.get_unchecked_mut(s as usize) += 1 };
+                            any = true;
+                        }
+                    }
+                }
+            } else if arr.null_count() == 0 {
+                for &v in vals {
+                    let s = self.table.lookup_i128(to_val(v).to_i128());
+                    if s != EMPTY_SLOT {
+                        unsafe { *counts.get_unchecked_mut(s as usize) += 1 };
+                        any = true;
+                    }
+                }
+            } else {
+                for (i, &v) in vals.iter().enumerate() {
+                    let s = if arr.is_null(i) {
+                        null_slot.unwrap_or(EMPTY_SLOT)
+                    } else {
+                        self.table.lookup_i128(to_val(v).to_i128())
+                    };
+                    if s != EMPTY_SLOT {
+                        unsafe { *counts.get_unchecked_mut(s as usize) += 1 };
+                        any = true;
+                    }
+                }
+            }
+            Some(any)
+        })
+    }
+
+    /// Populate `(matched_rows, matched_groups)` directly for single-column
+    /// primitive keys without `RowConverter` or `HashMap<Vec<u8>>`.
+    fn match_slots(
+        &self,
+        col0: &ArrayRef,
+        matched_rows: &mut Vec<u32>,
+        matched_groups: &mut Vec<usize>,
+    ) -> Option<()> {
+        matched_rows.clear();
+        matched_groups.clear();
+        let null_slot = self.table.null_slot();
+        dispatch_prim_array!(col0, &self.data_type, arr, to_val, wide => {
+            let vals = arr.values().as_ref();
+            if !wide {
+                if arr.null_count() == 0 {
+                    for (i, &v) in vals.iter().enumerate() {
+                        let s = self.table.lookup_i64(to_val(v).to_i64());
+                        if s != EMPTY_SLOT {
+                            matched_rows.push(i as u32);
+                            matched_groups.push(s as usize);
+                        }
+                    }
+                } else {
+                    for (i, &v) in vals.iter().enumerate() {
+                        let s = if arr.is_null(i) {
+                            null_slot.unwrap_or(EMPTY_SLOT)
+                        } else {
+                            self.table.lookup_i64(to_val(v).to_i64())
+                        };
+                        if s != EMPTY_SLOT {
+                            matched_rows.push(i as u32);
+                            matched_groups.push(s as usize);
+                        }
+                    }
+                }
+            } else if arr.null_count() == 0 {
+                for (i, &v) in vals.iter().enumerate() {
+                    let s = self.table.lookup_i128(to_val(v).to_i128());
+                    if s != EMPTY_SLOT {
+                        matched_rows.push(i as u32);
+                        matched_groups.push(s as usize);
+                    }
+                }
+            } else {
+                for (i, &v) in vals.iter().enumerate() {
+                    let s = if arr.is_null(i) {
+                        null_slot.unwrap_or(EMPTY_SLOT)
+                    } else {
+                        self.table.lookup_i128(to_val(v).to_i128())
+                    };
+                    if s != EMPTY_SLOT {
+                        matched_rows.push(i as u32);
+                        matched_groups.push(s as usize);
+                    }
+                }
+            }
+            Some(())
+        })
+    }
+
+    /// Filter candidate row indices for multi-column frozen keys based on
+    /// column 0 membership.
+    fn filter_matching_rows(
+        &self,
+        col0: &ArrayRef,
+        out_rows: &mut Vec<u32>,
+    ) -> Option<()> {
+        out_rows.clear();
+        let has_null = self.table.null_slot().is_some();
+        dispatch_prim_array!(col0, &self.data_type, arr, to_val, wide => {
+            let vals = arr.values().as_ref();
+            if !wide {
+                if arr.null_count() == 0 {
+                    for (i, &v) in vals.iter().enumerate() {
+                        if self.table.lookup_i64(to_val(v).to_i64()) != EMPTY_SLOT {
+                            out_rows.push(i as u32);
+                        }
+                    }
+                } else {
+                    for (i, &v) in vals.iter().enumerate() {
+                        if arr.is_null(i) {
+                            if has_null {
+                                out_rows.push(i as u32);
+                            }
+                        } else if self.table.lookup_i64(to_val(v).to_i64()) != EMPTY_SLOT {
+                            out_rows.push(i as u32);
+                        }
+                    }
+                }
+            } else if arr.null_count() == 0 {
+                for (i, &v) in vals.iter().enumerate() {
+                    if self.table.lookup_i128(to_val(v).to_i128()) != EMPTY_SLOT {
+                        out_rows.push(i as u32);
+                    }
+                }
+            } else {
+                for (i, &v) in vals.iter().enumerate() {
+                    if arr.is_null(i) {
+                        if has_null {
+                            out_rows.push(i as u32);
+                        }
+                    } else if self.table.lookup_i128(to_val(v).to_i128()) != EMPTY_SLOT {
+                        out_rows.push(i as u32);
+                    }
+                }
+            }
+            Some(())
+        })
+    }
+}
+
+#[inline]
+fn hash_bytes_fast(bytes: &[u8]) -> u64 {
+    let len = bytes.len();
+    let mut h = (len as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mut i = 0usize;
+    while i + 8 <= len {
+        let chunk = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
+        h = (h ^ chunk).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        i += 8;
+    }
+    if i < len {
+        let mut tail = 0u64;
+        for (shift, &b) in bytes[i..].iter().enumerate() {
+            tail |= (b as u64) << (shift * 8);
+        }
+        h = (h ^ tail).wrapping_mul(0x94d0_49bb_1331_11eb);
+    }
+    h ^ (h >> 31)
+}
+
+#[inline]
+fn hash_pair_i64_fast(k0: i64, k1: i64, nm: u8) -> usize {
+    let h = (k0 as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ (k1 as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+        ^ (nm as u64).wrapping_mul(0x94d0_49bb_1331_11eb);
+    ((h ^ (h >> 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize
+}
+
+/// Fast L1-cache flat open-addressed lookup table for single-column string /
+/// binary frozen keys (`Utf8`, `LargeUtf8`, `Utf8View`, `Binary`, `LargeBinary`,
+/// `BinaryView`), eliminating `RowConverter` + `HashMap<Vec<u8>>` overhead.
+struct FastBytesLookup {
+    data_type: DataType,
+    arena: Vec<u8>,
+    hashes: Vec<u64>,
+    offsets: Vec<u32>,
+    lens: Vec<u32>,
+    slots: Vec<u16>,
+    mask: usize,
+    empty_slot: Option<u16>,
+    null_slot: Option<u16>,
+}
+
+macro_rules! dispatch_bytes_array {
+    ($col:expr, $dt:expr, $arr:ident, $get_bytes:ident => $body:expr) => {
+        match $dt {
+            DataType::Utf8 => {
+                let $arr = $col.as_any().downcast_ref::<StringArray>()?;
+                #[inline]
+                fn $get_bytes(a: &StringArray, i: usize) -> &[u8] {
+                    a.value(i).as_bytes()
+                }
+                $body
+            }
+            DataType::LargeUtf8 => {
+                let $arr = $col.as_any().downcast_ref::<LargeStringArray>()?;
+                #[inline]
+                fn $get_bytes(a: &LargeStringArray, i: usize) -> &[u8] {
+                    a.value(i).as_bytes()
+                }
+                $body
+            }
+            DataType::Utf8View => {
+                let $arr = $col.as_any().downcast_ref::<StringViewArray>()?;
+                #[inline]
+                fn $get_bytes(a: &StringViewArray, i: usize) -> &[u8] {
+                    a.value(i).as_bytes()
+                }
+                $body
+            }
+            DataType::Binary => {
+                let $arr = $col.as_any().downcast_ref::<BinaryArray>()?;
+                #[inline]
+                fn $get_bytes(a: &BinaryArray, i: usize) -> &[u8] {
+                    a.value(i)
+                }
+                $body
+            }
+            DataType::LargeBinary => {
+                let $arr = $col.as_any().downcast_ref::<LargeBinaryArray>()?;
+                #[inline]
+                fn $get_bytes(a: &LargeBinaryArray, i: usize) -> &[u8] {
+                    a.value(i)
+                }
+                $body
+            }
+            DataType::BinaryView => {
+                let $arr = $col.as_any().downcast_ref::<BinaryViewArray>()?;
+                #[inline]
+                fn $get_bytes(a: &BinaryViewArray, i: usize) -> &[u8] {
+                    a.value(i)
+                }
+                $body
+            }
+            _ => return None,
+        }
+    };
+}
+
+impl FastBytesLookup {
+    fn try_new(col0: &ArrayRef, num_groups: usize) -> Option<Self> {
+        if num_groups == 0 || num_groups >= EMPTY_SLOT as usize {
+            return None;
+        }
+        let dt = col0.data_type().clone();
+        let cap = num_groups.saturating_mul(2).next_power_of_two().max(8);
+        let mask = cap - 1;
+        let mut arena = Vec::new();
+        let mut hashes = vec![0u64; cap];
+        let mut offsets = vec![0u32; cap];
+        let mut lens = vec![0u32; cap];
+        let mut slots = vec![EMPTY_SLOT; cap];
+        let mut empty_slot: Option<u16> = None;
+        let mut null_slot: Option<u16> = None;
+
+        dispatch_bytes_array!(col0, &dt, arr, get_bytes => {
+            for i in 0..arr.len() {
+                if arr.is_null(i) {
+                    if null_slot.is_none() {
+                        null_slot = Some(i as u16);
+                    }
+                    continue;
+                }
+                let bytes = get_bytes(arr, i);
+                if bytes.is_empty() {
+                    if empty_slot.is_none() {
+                        empty_slot = Some(i as u16);
+                    }
+                    continue;
+                }
+                let offset = u32::try_from(arena.len()).ok()?;
+                let len = u32::try_from(bytes.len()).ok()?;
+                let h = hash_bytes_fast(bytes);
+                let mut pos = (h as usize) & mask;
+                loop {
+                    if slots[pos] == EMPTY_SLOT {
+                        arena.extend_from_slice(bytes);
+                        hashes[pos] = h;
+                        offsets[pos] = offset;
+                        lens[pos] = len;
+                        slots[pos] = i as u16;
+                        break;
+                    }
+                    if hashes[pos] == h && lens[pos] == len {
+                        let o = offsets[pos] as usize;
+                        if &arena[o..o + len as usize] == bytes {
+                            break;
+                        }
+                    }
+                    pos = (pos + 1) & mask;
+                }
+            }
+        });
+        Some(Self {
+            data_type: dt,
+            arena,
+            hashes,
+            offsets,
+            lens,
+            slots,
+            mask,
+            empty_slot,
+            null_slot,
+        })
+    }
+
+    fn memory_size(&self) -> usize {
+        self.arena
+            .capacity()
+            .saturating_add(self.hashes.capacity().saturating_mul(size_of::<u64>()))
+            .saturating_add(self.offsets.capacity().saturating_mul(size_of::<u32>()))
+            .saturating_add(self.lens.capacity().saturating_mul(size_of::<u32>()))
+            .saturating_add(self.slots.capacity().saturating_mul(size_of::<u16>()))
+    }
+
+    #[inline]
+    fn lookup_bytes(&self, bytes: &[u8]) -> u16 {
+        if bytes.is_empty() {
+            return self.empty_slot.unwrap_or(EMPTY_SLOT);
+        }
+        let h = hash_bytes_fast(bytes);
+        let len = bytes.len() as u32;
+        let mut pos = (h as usize) & self.mask;
+        loop {
+            let s = unsafe { *self.slots.get_unchecked(pos) };
+            if s == EMPTY_SLOT {
+                return EMPTY_SLOT;
+            }
+            if unsafe { *self.hashes.get_unchecked(pos) } == h
+                && unsafe { *self.lens.get_unchecked(pos) } == len
+            {
+                let o = unsafe { *self.offsets.get_unchecked(pos) } as usize;
+                if unsafe { self.arena.get_unchecked(o..o + bytes.len()) } == bytes {
+                    return s;
+                }
+            }
+            pos = (pos + 1) & self.mask;
+        }
+    }
+
+    fn count_into_slots(&self, col0: &ArrayRef, counts: &mut [i64]) -> Option<bool> {
+        let null_slot = self.null_slot;
+        let mut any = false;
+        dispatch_bytes_array!(col0, &self.data_type, arr, get_bytes => {
+            if arr.null_count() == 0 {
+                for i in 0..arr.len() {
+                    let s = self.lookup_bytes(get_bytes(arr, i));
+                    if s != EMPTY_SLOT {
+                        unsafe { *counts.get_unchecked_mut(s as usize) += 1 };
+                        any = true;
+                    }
+                }
+            } else {
+                for i in 0..arr.len() {
+                    let s = if arr.is_null(i) {
+                        null_slot.unwrap_or(EMPTY_SLOT)
+                    } else {
+                        self.lookup_bytes(get_bytes(arr, i))
+                    };
+                    if s != EMPTY_SLOT {
+                        unsafe { *counts.get_unchecked_mut(s as usize) += 1 };
+                        any = true;
+                    }
+                }
+            }
+            Some(any)
+        })
+    }
+
+    fn match_slots(
+        &self,
+        col0: &ArrayRef,
+        matched_rows: &mut Vec<u32>,
+        matched_groups: &mut Vec<usize>,
+    ) -> Option<()> {
+        matched_rows.clear();
+        matched_groups.clear();
+        let null_slot = self.null_slot;
+        dispatch_bytes_array!(col0, &self.data_type, arr, get_bytes => {
+            if arr.null_count() == 0 {
+                for i in 0..arr.len() {
+                    let s = self.lookup_bytes(get_bytes(arr, i));
+                    if s != EMPTY_SLOT {
+                        matched_rows.push(i as u32);
+                        matched_groups.push(s as usize);
+                    }
+                }
+            } else {
+                for i in 0..arr.len() {
+                    let s = if arr.is_null(i) {
+                        null_slot.unwrap_or(EMPTY_SLOT)
+                    } else {
+                        self.lookup_bytes(get_bytes(arr, i))
+                    };
+                    if s != EMPTY_SLOT {
+                        matched_rows.push(i as u32);
+                        matched_groups.push(s as usize);
+                    }
+                }
+            }
+            Some(())
+        })
+    }
+}
+
+/// Zero-copy borrowed slice over any `<= 64-bit` signed/unsigned/temporal Arrow
+/// primitive array, allowing `FastTwoPrimLookup` to probe arbitrary 2-column
+/// primitive pairs with zero allocations or `RowConverter` serialization.
+enum PrimI64Slice<'a> {
+    Int8(&'a [i8]),
+    UInt8(&'a [u8]),
+    Int16(&'a [i16]),
+    UInt16(&'a [u16]),
+    Int32(&'a [i32]),
+    UInt32(&'a [u32]),
+    Int64(&'a [i64]),
+}
+
+impl<'a> PrimI64Slice<'a> {
+    fn from_array(col: &'a ArrayRef, dt: &DataType) -> Option<Self> {
+        match dt {
+            DataType::Int8 => Some(Self::Int8(
+                col.as_any()
+                    .downcast_ref::<PrimitiveArray<Int8Type>>()?
+                    .values()
+                    .as_ref(),
+            )),
+            DataType::UInt8 => Some(Self::UInt8(
+                col.as_any()
+                    .downcast_ref::<PrimitiveArray<UInt8Type>>()?
+                    .values()
+                    .as_ref(),
+            )),
+            DataType::Int16 => Some(Self::Int16(
+                col.as_any()
+                    .downcast_ref::<PrimitiveArray<Int16Type>>()?
+                    .values()
+                    .as_ref(),
+            )),
+            DataType::UInt16 => Some(Self::UInt16(
+                col.as_any()
+                    .downcast_ref::<PrimitiveArray<UInt16Type>>()?
+                    .values()
+                    .as_ref(),
+            )),
+            DataType::Int32 => Some(Self::Int32(
+                col.as_any()
+                    .downcast_ref::<PrimitiveArray<Int32Type>>()?
+                    .values()
+                    .as_ref(),
+            )),
+            DataType::UInt32 => Some(Self::UInt32(
+                col.as_any()
+                    .downcast_ref::<PrimitiveArray<UInt32Type>>()?
+                    .values()
+                    .as_ref(),
+            )),
+            DataType::Int64 => Some(Self::Int64(
+                col.as_any()
+                    .downcast_ref::<PrimitiveArray<Int64Type>>()?
+                    .values()
+                    .as_ref(),
+            )),
+            DataType::Date32 => Some(Self::Int32(
+                col.as_any()
+                    .downcast_ref::<PrimitiveArray<Date32Type>>()?
+                    .values()
+                    .as_ref(),
+            )),
+            DataType::Date64 => Some(Self::Int64(
+                col.as_any()
+                    .downcast_ref::<PrimitiveArray<Date64Type>>()?
+                    .values()
+                    .as_ref(),
+            )),
+            DataType::Time32(TimeUnit::Second) => Some(Self::Int32(
+                col.as_any()
+                    .downcast_ref::<PrimitiveArray<Time32SecondType>>()?
+                    .values()
+                    .as_ref(),
+            )),
+            DataType::Time32(TimeUnit::Millisecond) => Some(Self::Int32(
+                col.as_any()
+                    .downcast_ref::<PrimitiveArray<Time32MillisecondType>>()?
+                    .values()
+                    .as_ref(),
+            )),
+            DataType::Time64(TimeUnit::Microsecond) => Some(Self::Int64(
+                col.as_any()
+                    .downcast_ref::<PrimitiveArray<Time64MicrosecondType>>()?
+                    .values()
+                    .as_ref(),
+            )),
+            DataType::Time64(TimeUnit::Nanosecond) => Some(Self::Int64(
+                col.as_any()
+                    .downcast_ref::<PrimitiveArray<Time64NanosecondType>>()?
+                    .values()
+                    .as_ref(),
+            )),
+            DataType::Timestamp(TimeUnit::Second, _) => Some(Self::Int64(
+                col.as_any()
+                    .downcast_ref::<PrimitiveArray<TimestampSecondType>>()?
+                    .values()
+                    .as_ref(),
+            )),
+            DataType::Timestamp(TimeUnit::Millisecond, _) => Some(Self::Int64(
+                col.as_any()
+                    .downcast_ref::<PrimitiveArray<TimestampMillisecondType>>()?
+                    .values()
+                    .as_ref(),
+            )),
+            DataType::Timestamp(TimeUnit::Microsecond, _) => Some(Self::Int64(
+                col.as_any()
+                    .downcast_ref::<PrimitiveArray<TimestampMicrosecondType>>()?
+                    .values()
+                    .as_ref(),
+            )),
+            DataType::Timestamp(TimeUnit::Nanosecond, _) => Some(Self::Int64(
+                col.as_any()
+                    .downcast_ref::<PrimitiveArray<TimestampNanosecondType>>()?
+                    .values()
+                    .as_ref(),
+            )),
+            DataType::Duration(TimeUnit::Second) => Some(Self::Int64(
+                col.as_any()
+                    .downcast_ref::<PrimitiveArray<DurationSecondType>>()?
+                    .values()
+                    .as_ref(),
+            )),
+            DataType::Duration(TimeUnit::Millisecond) => Some(Self::Int64(
+                col.as_any()
+                    .downcast_ref::<PrimitiveArray<DurationMillisecondType>>()?
+                    .values()
+                    .as_ref(),
+            )),
+            DataType::Duration(TimeUnit::Microsecond) => Some(Self::Int64(
+                col.as_any()
+                    .downcast_ref::<PrimitiveArray<DurationMicrosecondType>>()?
+                    .values()
+                    .as_ref(),
+            )),
+            DataType::Duration(TimeUnit::Nanosecond) => Some(Self::Int64(
+                col.as_any()
+                    .downcast_ref::<PrimitiveArray<DurationNanosecondType>>()?
+                    .values()
+                    .as_ref(),
+            )),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    unsafe fn get_unchecked(&self, idx: usize) -> i64 {
+        match self {
+            Self::Int8(s) => (unsafe { *s.get_unchecked(idx) }) as i64,
+            Self::UInt8(s) => (unsafe { *s.get_unchecked(idx) }) as i64,
+            Self::Int16(s) => (unsafe { *s.get_unchecked(idx) }) as i64,
+            Self::UInt16(s) => (unsafe { *s.get_unchecked(idx) }) as i64,
+            Self::Int32(s) => (unsafe { *s.get_unchecked(idx) }) as i64,
+            Self::UInt32(s) => (unsafe { *s.get_unchecked(idx) }) as i64,
+            Self::Int64(s) => unsafe { *s.get_unchecked(idx) },
+        }
+    }
+}
+
+/// Fast L1-cache flat open-addressed lookup table for 2-column `<= 64-bit`
+/// primitive frozen keys (e.g. `("SearchEngineID", "OS")`, `("OS", "AdvEngineID")`).
+struct FastTwoPrimLookup {
+    dt0: DataType,
+    dt1: DataType,
+    keys0: Vec<i64>,
+    keys1: Vec<i64>,
+    null_masks: Vec<u8>,
+    slots: Vec<u16>,
+    mask: usize,
+}
+
+impl FastTwoPrimLookup {
+    fn try_new(col0: &ArrayRef, col1: &ArrayRef, num_groups: usize) -> Option<Self> {
+        if num_groups == 0 || num_groups >= EMPTY_SLOT as usize {
+            return None;
+        }
+        let dt0 = col0.data_type().clone();
+        let dt1 = col1.data_type().clone();
+        let s0 = PrimI64Slice::from_array(col0, &dt0)?;
+        let s1 = PrimI64Slice::from_array(col1, &dt1)?;
+        let cap = num_groups.saturating_mul(2).next_power_of_two().max(8);
+        let mask = cap - 1;
+        let mut keys0 = vec![0i64; cap];
+        let mut keys1 = vec![0i64; cap];
+        let mut null_masks = vec![0u8; cap];
+        let mut slots = vec![EMPTY_SLOT; cap];
+        for i in 0..num_groups {
+            let n0 = col0.is_null(i);
+            let n1 = col1.is_null(i);
+            let nm = u8::from(n0) | (u8::from(n1) << 1);
+            let k0 = if n0 {
+                0
+            } else {
+                unsafe { s0.get_unchecked(i) }
+            };
+            let k1 = if n1 {
+                0
+            } else {
+                unsafe { s1.get_unchecked(i) }
+            };
+            let mut pos = hash_pair_i64_fast(k0, k1, nm) & mask;
+            loop {
+                if slots[pos] == EMPTY_SLOT {
+                    keys0[pos] = k0;
+                    keys1[pos] = k1;
+                    null_masks[pos] = nm;
+                    slots[pos] = i as u16;
+                    break;
+                }
+                if keys0[pos] == k0 && keys1[pos] == k1 && null_masks[pos] == nm {
+                    break;
+                }
+                pos = (pos + 1) & mask;
+            }
+        }
+        Some(Self {
+            dt0,
+            dt1,
+            keys0,
+            keys1,
+            null_masks,
+            slots,
+            mask,
+        })
+    }
+
+    fn memory_size(&self) -> usize {
+        self.keys0
+            .capacity()
+            .saturating_mul(size_of::<i64>() * 2)
+            .saturating_add(self.null_masks.capacity())
+            .saturating_add(self.slots.capacity().saturating_mul(size_of::<u16>()))
+    }
+
+    #[inline]
+    fn lookup(&self, k0: i64, k1: i64, nm: u8) -> u16 {
+        let mut pos = hash_pair_i64_fast(k0, k1, nm) & self.mask;
+        loop {
+            let s = unsafe { *self.slots.get_unchecked(pos) };
+            if s == EMPTY_SLOT {
+                return EMPTY_SLOT;
+            }
+            if unsafe { *self.keys0.get_unchecked(pos) } == k0
+                && unsafe { *self.keys1.get_unchecked(pos) } == k1
+                && unsafe { *self.null_masks.get_unchecked(pos) } == nm
+            {
+                return s;
+            }
+            pos = (pos + 1) & self.mask;
+        }
+    }
+
+    fn count_into_slots(
+        &self,
+        col0: &ArrayRef,
+        col1: &ArrayRef,
+        counts: &mut [i64],
+    ) -> Option<bool> {
+        let s0 = PrimI64Slice::from_array(col0, &self.dt0)?;
+        let s1 = PrimI64Slice::from_array(col1, &self.dt1)?;
+        let len = col0.len();
+        let mut any = false;
+        if col0.null_count() == 0 && col1.null_count() == 0 {
+            for i in 0..len {
+                let k0 = unsafe { s0.get_unchecked(i) };
+                let k1 = unsafe { s1.get_unchecked(i) };
+                let slot = self.lookup(k0, k1, 0);
+                if slot != EMPTY_SLOT {
+                    unsafe { *counts.get_unchecked_mut(slot as usize) += 1 };
+                    any = true;
+                }
+            }
+        } else {
+            for i in 0..len {
+                let n0 = col0.is_null(i);
+                let n1 = col1.is_null(i);
+                let nm = u8::from(n0) | (u8::from(n1) << 1);
+                let k0 = if n0 {
+                    0
+                } else {
+                    unsafe { s0.get_unchecked(i) }
+                };
+                let k1 = if n1 {
+                    0
+                } else {
+                    unsafe { s1.get_unchecked(i) }
+                };
+                let slot = self.lookup(k0, k1, nm);
+                if slot != EMPTY_SLOT {
+                    unsafe { *counts.get_unchecked_mut(slot as usize) += 1 };
+                    any = true;
+                }
+            }
+        }
+        Some(any)
+    }
+
+    fn match_slots(
+        &self,
+        col0: &ArrayRef,
+        col1: &ArrayRef,
+        matched_rows: &mut Vec<u32>,
+        matched_groups: &mut Vec<usize>,
+    ) -> Option<()> {
+        matched_rows.clear();
+        matched_groups.clear();
+        let s0 = PrimI64Slice::from_array(col0, &self.dt0)?;
+        let s1 = PrimI64Slice::from_array(col1, &self.dt1)?;
+        let len = col0.len();
+        if col0.null_count() == 0 && col1.null_count() == 0 {
+            for i in 0..len {
+                let k0 = unsafe { s0.get_unchecked(i) };
+                let k1 = unsafe { s1.get_unchecked(i) };
+                let slot = self.lookup(k0, k1, 0);
+                if slot != EMPTY_SLOT {
+                    matched_rows.push(i as u32);
+                    matched_groups.push(slot as usize);
+                }
+            }
+        } else {
+            for i in 0..len {
+                let n0 = col0.is_null(i);
+                let n1 = col1.is_null(i);
+                let nm = u8::from(n0) | (u8::from(n1) << 1);
+                let k0 = if n0 {
+                    0
+                } else {
+                    unsafe { s0.get_unchecked(i) }
+                };
+                let k1 = if n1 {
+                    0
+                } else {
+                    unsafe { s1.get_unchecked(i) }
+                };
+                let slot = self.lookup(k0, k1, nm);
+                if slot != EMPTY_SLOT {
+                    matched_rows.push(i as u32);
+                    matched_groups.push(slot as usize);
+                }
+            }
+        }
+        Some(())
+    }
+}
+
+pub(super) struct FrozenKeySet {
+    key_arrays: Vec<ArrayRef>,
+    row_converter: RowConverter,
+    key_to_slot: HashMap<Vec<u8>, usize>,
+    fast_first_key: Option<FastPrimitiveLookup>,
+    fast_single_bytes: Option<FastBytesLookup>,
+    fast_two_prim: Option<FastTwoPrimLookup>,
+    is_single_col: bool,
+    num_groups: usize,
+}
+
+impl FrozenKeySet {
+    fn try_new(group_schema: &SchemaRef, key_arrays: Vec<ArrayRef>) -> Result<Self> {
+        let num_groups = key_arrays.first().map_or(0, |a| a.len());
+        let compacted_batch = RecordBatch::try_new(Arc::clone(group_schema), key_arrays)?;
+        let indices = UInt32Array::from_iter_values(0..num_groups as u32);
+        let compacted = take_record_batch(&compacted_batch, &indices)?;
+        let compacted = gc_view_batch(&compacted)?;
+        let key_arrays = compacted.columns().to_vec();
+
+        let sort_fields: Vec<SortField> = group_schema
+            .fields()
+            .iter()
+            .map(|f| SortField::new(f.data_type().clone()))
+            .collect();
+        let row_converter = RowConverter::new(sort_fields)?;
+        let rows = row_converter.convert_columns(&key_arrays)?;
+        let mut key_to_slot = HashMap::with_capacity(num_groups);
+        for (slot, row) in rows.iter().enumerate() {
+            key_to_slot.insert(row.as_ref().to_vec(), slot);
+        }
+        let is_single_col = group_schema.fields().len() == 1;
+        let fast_first_key = key_arrays
+            .first()
+            .and_then(|c0| FastPrimitiveLookup::try_new(c0, num_groups));
+        let fast_single_bytes = if is_single_col && fast_first_key.is_none() {
+            key_arrays
+                .first()
+                .and_then(|c0| FastBytesLookup::try_new(c0, num_groups))
+        } else {
+            None
+        };
+        let fast_two_prim = if key_arrays.len() == 2 {
+            FastTwoPrimLookup::try_new(&key_arrays[0], &key_arrays[1], num_groups)
+        } else {
+            None
+        };
+        Ok(Self {
+            key_arrays,
+            row_converter,
+            key_to_slot,
+            fast_first_key,
+            fast_single_bytes,
+            fast_two_prim,
+            is_single_col,
+            num_groups,
+        })
+    }
+
+    fn memory_size(&self) -> usize {
+        let key_bytes = arrays_memory_size(&self.key_arrays);
+        let map_bytes = self
+            .key_to_slot
+            .iter()
+            .map(|(k, _)| k.capacity().saturating_add(size_of::<(Vec<u8>, usize)>()))
+            .fold(0usize, usize::saturating_add);
+        let fast_bytes = self
+            .fast_first_key
+            .as_ref()
+            .map_or(0, FastPrimitiveLookup::memory_size)
+            .saturating_add(
+                self.fast_single_bytes
+                    .as_ref()
+                    .map_or(0, FastBytesLookup::memory_size),
+            )
+            .saturating_add(
+                self.fast_two_prim
+                    .as_ref()
+                    .map_or(0, FastTwoPrimLookup::memory_size),
+            );
+        key_bytes
+            .saturating_add(map_bytes)
+            .saturating_add(fast_bytes)
+    }
+
+    fn match_key_columns(
+        &self,
+        key_cols: &[ArrayRef],
+        matched_rows: &mut Vec<u32>,
+        matched_groups: &mut Vec<usize>,
+    ) -> Result<()> {
+        matched_rows.clear();
+        matched_groups.clear();
+        let num_rows = key_cols.first().map_or(0, |c| c.len());
+        if num_rows == 0 {
+            return Ok(());
+        }
+        if self.is_single_col {
+            if let Some(fast) = &self.fast_first_key
+                && fast
+                    .match_slots(&key_cols[0], matched_rows, matched_groups)
+                    .is_some()
+            {
+                return Ok(());
+            }
+            if let Some(fast) = &self.fast_single_bytes
+                && fast
+                    .match_slots(&key_cols[0], matched_rows, matched_groups)
+                    .is_some()
+            {
+                return Ok(());
+            }
+        } else if key_cols.len() == 2
+            && let Some(fast) = &self.fast_two_prim
+            && fast
+                .match_slots(&key_cols[0], &key_cols[1], matched_rows, matched_groups)
+                .is_some()
+        {
+            return Ok(());
+        }
+        let rows = self.row_converter.convert_columns(key_cols)?;
+        for (row_idx, row) in rows.iter().enumerate() {
+            if let Some(&slot) = self.key_to_slot.get(row.as_ref()) {
+                matched_rows.push(row_idx as u32);
+                matched_groups.push(slot);
+            }
+        }
+        Ok(())
+    }
+
+    fn has_fast_single_col(&self) -> bool {
+        self.is_single_col
+            && (self.fast_first_key.is_some() || self.fast_single_bytes.is_some())
+    }
+
+    fn count_single_col_into_slots(
+        &self,
+        col0: &ArrayRef,
+        counts: &mut [i64],
+    ) -> Option<bool> {
+        if !self.is_single_col {
+            return None;
+        }
+        if let Some(fast) = &self.fast_first_key {
+            return fast.count_into_slots(col0, counts);
+        }
+        self.fast_single_bytes
+            .as_ref()?
+            .count_into_slots(col0, counts)
+    }
+
+    fn count_two_col_into_slots(
+        &self,
+        col0: &ArrayRef,
+        col1: &ArrayRef,
+        counts: &mut [i64],
+    ) -> Option<bool> {
+        self.fast_two_prim
+            .as_ref()?
+            .count_into_slots(col0, col1, counts)
+    }
+
+    fn match_batch(
+        &self,
+        batch: &RecordBatch,
+        group_exprs: &mut [ArgEvaluator],
+        cand_rows: &mut Vec<u32>,
+        matched_rows: &mut Vec<u32>,
+        matched_groups: &mut Vec<usize>,
+    ) -> Result<()> {
+        matched_rows.clear();
+        matched_groups.clear();
+        if batch.num_rows() == 0 {
+            return Ok(());
+        }
+        if self.is_single_col {
+            if let Some(fast) = &self.fast_first_key {
+                let col0 = group_exprs[0].evaluate(batch)?;
+                if fast
+                    .match_slots(&col0, matched_rows, matched_groups)
+                    .is_some()
+                {
+                    return Ok(());
+                }
+            } else if let Some(fast) = &self.fast_single_bytes {
+                let col0 = group_exprs[0].evaluate(batch)?;
+                if fast
+                    .match_slots(&col0, matched_rows, matched_groups)
+                    .is_some()
+                {
+                    return Ok(());
+                }
+            }
+        } else if group_exprs.len() == 2
+            && let Some(fast) = &self.fast_two_prim
+        {
+            let col0 = group_exprs[0].evaluate(batch)?;
+            let col1 = group_exprs[1].evaluate(batch)?;
+            if fast
+                .match_slots(&col0, &col1, matched_rows, matched_groups)
+                .is_some()
+            {
+                return Ok(());
+            }
+        }
+        if let Some(fast) = &self.fast_first_key {
+            let col0 = group_exprs[0].evaluate(batch)?;
+            if fast.filter_matching_rows(&col0, cand_rows).is_some() {
+                if cand_rows.is_empty() {
+                    return Ok(());
+                }
+                if cand_rows.len().saturating_mul(2) < batch.num_rows() {
+                    let take_idx = UInt32Array::from(cand_rows.clone());
+                    let taken_col0 = take(col0.as_ref(), &take_idx, None)?;
+                    let mut cand_cols = Vec::with_capacity(group_exprs.len());
+                    cand_cols.push(taken_col0);
+                    if group_exprs.len() > 1 {
+                        let sub_batch = take_record_batch(batch, &take_idx)?;
+                        for eval in &mut group_exprs[1..] {
+                            cand_cols.push(eval.evaluate(&sub_batch)?);
+                        }
+                    }
+                    let rows = self.row_converter.convert_columns(&cand_cols)?;
+                    for (j, row) in rows.iter().enumerate() {
+                        if let Some(&slot) = self.key_to_slot.get(row.as_ref()) {
+                            matched_rows.push(cand_rows[j]);
+                            matched_groups.push(slot);
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        let mut key_cols = Vec::with_capacity(group_exprs.len());
+        for eval in group_exprs.iter_mut() {
+            key_cols.push(eval.evaluate(batch)?);
+        }
+        self.match_key_columns(&key_cols, matched_rows, matched_groups)
+    }
+}
+
+struct SharedCandidateKeys {
+    group_values: Box<dyn GroupValues>,
+    scratch_ids: Vec<usize>,
+    tracked_bytes: usize,
+    reservation: MemoryReservation,
+}
+
+impl SharedCandidateKeys {
+    fn update_reservation(&mut self) -> Result<()> {
+        let bytes = self.group_values.size();
+        if bytes > self.tracked_bytes {
+            self.reservation.try_grow(bytes - self.tracked_bytes)?;
+        } else if bytes < self.tracked_bytes {
+            self.reservation.shrink(self.tracked_bytes - bytes);
+        }
+        self.tracked_bytes = bytes;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "parquet")]
+struct FrozenDynamicFilterState {
+    group_key_idx: usize,
+    scan_column: Column,
+    scan_schema: SchemaRef,
+    expr: Arc<DynamicFilterPhysicalExpr>,
+}
+
+pub(super) struct SharedFrozenGroups {
+    target: usize,
+    group_schema: SchemaRef,
+    can_spill: bool,
+    frozen: OnceLock<Arc<FrozenKeySet>>,
+    frozen_reservation: Mutex<MemoryReservation>,
+    candidates: Mutex<Option<SharedCandidateKeys>>,
+    #[cfg(feature = "parquet")]
+    dynamic_filter: Option<FrozenDynamicFilterState>,
+}
+
+impl SharedFrozenGroups {
+    #[cfg(feature = "parquet")]
+    pub(super) fn dynamic_filter_expr(&self) -> Option<Arc<DynamicFilterPhysicalExpr>> {
+        self.dynamic_filter.as_ref().map(|d| Arc::clone(&d.expr))
+    }
+
+    fn get_frozen(&self) -> Option<&Arc<FrozenKeySet>> {
+        self.frozen.get()
+    }
+
+    fn try_install_frozen(
+        &self,
+        key_arrays: Vec<ArrayRef>,
+    ) -> Result<Option<Arc<FrozenKeySet>>> {
+        if let Some(existing) = self.frozen.get() {
+            return Ok(Some(Arc::clone(existing)));
+        }
+        let frozen = Arc::new(FrozenKeySet::try_new(&self.group_schema, key_arrays)?);
+        let bytes = frozen.memory_size();
+        let res = self.frozen_reservation.lock();
+        if let Some(existing) = self.frozen.get() {
+            return Ok(Some(Arc::clone(existing)));
+        }
+        // Release candidate keys before reserving the frozen key set so we
+        // do not double-charge during the handoff.
+        *self.candidates.lock() = None;
+        if let Err(err) = res.try_resize(bytes) {
+            if self.can_spill && matches!(err, DataFusionError::ResourcesExhausted(_)) {
+                res.free();
+                return Ok(None);
+            }
+            return Err(err);
+        }
+        let _ = self.frozen.set(Arc::clone(&frozen));
+        drop(res);
+        #[cfg(feature = "parquet")]
+        if let Some(df) = &self.dynamic_filter {
+            if let Ok(pred) = build_frozen_dynamic_predicate(
+                &frozen.key_arrays[df.group_key_idx],
+                &df.scan_column,
+                &df.scan_schema,
+            ) {
+                let _ = df.expr.update(pred);
+            }
+            df.expr.mark_complete();
+        }
+        Ok(Some(frozen))
+    }
+
+    fn report_candidate_keys(
+        &self,
+        new_key_cols: &[ArrayRef],
+    ) -> Result<Option<Arc<FrozenKeySet>>> {
+        if let Some(f) = self.frozen.get() {
+            return Ok(Some(Arc::clone(f)));
+        }
+        let mut guard = self.candidates.lock();
+        if let Some(f) = self.frozen.get() {
+            *guard = None;
+            return Ok(Some(Arc::clone(f)));
+        }
+        let Some(cands) = guard.as_mut() else {
+            return Ok(self.frozen.get().cloned());
+        };
+        cands
+            .group_values
+            .intern(new_key_cols, &mut cands.scratch_ids)?;
+        if let Err(err) = cands.update_reservation() {
+            if self.can_spill && matches!(err, DataFusionError::ResourcesExhausted(_)) {
+                // Tight memory pool with spilling enabled: release candidate
+                // memory and let workers spill/finalize via the unfrozen radix path.
+                *guard = None;
+                return Ok(None);
+            }
+            return Err(err);
+        }
+        if cands.group_values.len() >= self.target {
+            let emitted = cands.group_values.emit(EmitTo::First(self.target))?;
+            *guard = None;
+            drop(guard);
+            return self.try_install_frozen(emitted);
+        }
+        Ok(None)
+    }
+}
+
+impl Drop for SharedFrozenGroups {
+    fn drop(&mut self) {
+        #[cfg(feature = "parquet")]
+        if let Some(df) = &self.dynamic_filter {
+            df.expr.mark_complete();
+        }
+    }
+}
+
+#[cfg(feature = "parquet")]
+fn build_frozen_dynamic_predicate(
+    key_col: &ArrayRef,
+    scan_column: &Column,
+    scan_schema: &SchemaRef,
+) -> Result<Arc<dyn PhysicalExpr>> {
+    let mut non_nulls: Vec<ScalarValue> = Vec::with_capacity(key_col.len());
+    let mut has_null = false;
+    for i in 0..key_col.len() {
+        if key_col.is_null(i) {
+            has_null = true;
+        } else {
+            let sv = ScalarValue::try_from_array(key_col.as_ref(), i)?;
+            if !non_nulls.contains(&sv) {
+                non_nulls.push(sv);
+            }
+        }
+    }
+    let col_expr: Arc<dyn PhysicalExpr> = Arc::new(scan_column.clone());
+    if non_nulls.is_empty() {
+        return Ok(if has_null {
+            Arc::new(IsNullExpr::new(col_expr))
+        } else {
+            Arc::new(Literal::new(ScalarValue::Boolean(Some(false))))
+        });
+    }
+    let base: Arc<dyn PhysicalExpr> = if non_nulls.len() == 1 {
+        Arc::new(BinaryExpr::new(
+            Arc::clone(&col_expr),
+            ExprOperator::Eq,
+            Arc::new(Literal::new(non_nulls.into_iter().next().unwrap())),
+        ))
+    } else {
+        let lits: Vec<Arc<dyn PhysicalExpr>> = non_nulls
+            .into_iter()
+            .map(|sv| Arc::new(Literal::new(sv)) as Arc<dyn PhysicalExpr>)
+            .collect();
+        Arc::new(InListExpr::try_new(
+            Arc::clone(&col_expr),
+            lits,
+            false,
+            scan_schema.as_ref(),
+        )?)
+    };
+    if has_null {
+        Ok(Arc::new(BinaryExpr::new(
+            base,
+            ExprOperator::Or,
+            Arc::new(IsNullExpr::new(col_expr)),
+        )))
+    } else {
+        Ok(base)
+    }
+}
+
+struct FrozenWorkerState {
+    frozen: Arc<FrozenKeySet>,
+    accumulators: Vec<FastGroupsAccumulator>,
+    count_star_idx: Option<usize>,
+    group_exprs: Vec<ArgEvaluator>,
+    rebound_group_exprs: Vec<ArgEvaluator>,
+    aggr_args: Vec<Vec<ArgEvaluator>>,
+    rebound_aggr_args: Vec<Vec<ArgEvaluator>>,
+    cand_rows: Vec<u32>,
+    matched_rows: Vec<u32>,
+    matched_groups: Vec<usize>,
+    has_any_update: bool,
+    /// Deferred Phase-1 radix/spill store (with its active memory reservation)
+    /// if Phase 1 had already flushed before freezing.
+    deferred_radix:
+        Option<(RadixPartitionStore, Option<SpillContext>, MemoryReservation)>,
+    reservation: MemoryReservation,
+}
+
+impl FrozenWorkerState {
+    fn update_reservation(&mut self) -> Result<()> {
+        let bytes = self
+            .accumulators
+            .iter()
+            .map(FastGroupsAccumulator::size)
+            .fold(0usize, usize::saturating_add)
+            .saturating_add(self.cand_rows.capacity().saturating_mul(size_of::<u32>()))
+            .saturating_add(
+                self.matched_rows
+                    .capacity()
+                    .saturating_mul(size_of::<u32>()),
+            )
+            .saturating_add(
+                self.matched_groups
+                    .capacity()
+                    .saturating_mul(size_of::<usize>()),
+            );
+        self.reservation.try_resize(bytes)
+    }
+}
+
+enum LimitedAggPhase {
+    Collecting {
+        state: Box<GroupedState>,
+        new_row_indices: Vec<u32>,
+        seen_new_ids: Vec<bool>,
+    },
+    CollectingIntCount {
+        state: Box<GroupCountState>,
+        key_col_idx: usize,
+    },
+    Frozen(Box<FrozenWorkerState>),
+}
+
+pub(super) struct LimitedAggregateWorkerState {
+    shared: Arc<SharedFrozenGroups>,
+    phase: LimitedAggPhase,
+    plan: AggregatePlan,
+    group_exprs: Vec<Arc<dyn PhysicalExpr>>,
+    rebound_group_exprs: Vec<Arc<dyn PhysicalExpr>>,
+    needed_columns: Vec<usize>,
+    single_key_col_idx: Option<usize>,
+    two_key_col_indices: Option<(usize, usize)>,
+    all_count_star: bool,
+}
+
+#[expect(clippy::too_many_arguments)]
+fn merge_key_and_state_arrays_into_frozen(
+    frozen: &FrozenKeySet,
+    key_arrays: &[ArrayRef],
+    state_arrays: &[Vec<ArrayRef>],
+    count_star_idx: Option<usize>,
+    dst_accs: &mut [FastGroupsAccumulator],
+    has_any_update: &mut bool,
+    matched_rows: &mut Vec<u32>,
+    matched_groups: &mut Vec<usize>,
+) -> Result<()> {
+    frozen.match_key_columns(key_arrays, matched_rows, matched_groups)?;
+    if matched_groups.is_empty() {
+        return Ok(());
+    }
+    let take_idx = UInt32Array::from(matched_rows.clone());
+    let taken_states: Vec<Vec<ArrayRef>> = state_arrays
+        .iter()
+        .map(|states| {
+            states
+                .iter()
+                .map(|arr| Ok(take(arr.as_ref(), &take_idx, None)?))
+                .collect::<Result<Vec<_>>>()
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let cs_arr = count_star_idx.map(|cs_idx| Arc::clone(&taken_states[cs_idx][0]));
+    let cs_vals = cs_arr.as_ref().map(|a| {
+        a.as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("CountStar partial array must be Int64")
+            .values()
+            .as_ref()
+    });
+    for (acc, states) in dst_accs.iter_mut().zip(&taken_states) {
+        let same_as_cs = cs_arr
+            .as_ref()
+            .is_some_and(|cs| states.len() == 1 && Arc::ptr_eq(&states[0], cs));
+        acc.merge_state(
+            states,
+            matched_groups,
+            frozen.num_groups,
+            frozen.num_groups,
+            cs_vals,
+            same_as_cs,
+        )?;
+    }
+    *has_any_update = true;
+    Ok(())
+}
+
+#[expect(clippy::too_many_arguments)]
+fn merge_partial_batch_into_frozen(
+    frozen: &FrozenKeySet,
+    batch: &RecordBatch,
+    num_key_cols: usize,
+    state_col_counts: &[usize],
+    count_star_idx: Option<usize>,
+    dst_accs: &mut [FastGroupsAccumulator],
+    has_any_update: &mut bool,
+    matched_rows: &mut Vec<u32>,
+    matched_groups: &mut Vec<usize>,
+) -> Result<()> {
+    if batch.num_rows() == 0 {
+        return Ok(());
+    }
+    let key_arrays = &batch.columns()[..num_key_cols];
+    let mut state_arrays = Vec::with_capacity(state_col_counts.len());
+    let mut col_offset = num_key_cols;
+    for &cnt in state_col_counts {
+        state_arrays.push(batch.columns()[col_offset..col_offset + cnt].to_vec());
+        col_offset += cnt;
+    }
+    merge_key_and_state_arrays_into_frozen(
+        frozen,
+        key_arrays,
+        &state_arrays,
+        count_star_idx,
+        dst_accs,
+        has_any_update,
+        matched_rows,
+        matched_groups,
+    )
+}
+
+#[expect(clippy::too_many_arguments)]
+async fn merge_radix_into_frozen(
+    frozen: &FrozenKeySet,
+    radix: RadixPartitionStore,
+    spill: Option<&SpillContext>,
+    num_key_cols: usize,
+    state_col_counts: &[usize],
+    count_star_idx: Option<usize>,
+    dst_accs: &mut [FastGroupsAccumulator],
+    has_any_update: &mut bool,
+) -> Result<()> {
+    let mut matched_rows = Vec::new();
+    let mut matched_groups = Vec::new();
+    for chunk in radix.mem_chunks {
+        merge_partial_batch_into_frozen(
+            frozen,
+            &chunk.batch,
+            num_key_cols,
+            state_col_counts,
+            count_star_idx,
+            dst_accs,
+            has_any_update,
+            &mut matched_rows,
+            &mut matched_groups,
+        )?;
+    }
+    for part_files in radix.spill_files {
+        for spill_file in part_files {
+            let spill_ctx = spill.ok_or_else(|| {
+                datafusion_common::internal_datafusion_err!(
+                    "Spilled Phase-1 LimitedAggregate partition requires SpillContext"
+                )
+            })?;
+            let mut stream = spill_ctx
+                .manager
+                .read_spill_as_stream_unbuffered(spill_file, None)?;
+            while let Some(batch_res) = stream.next().await {
+                let batch = batch_res?;
+                merge_partial_batch_into_frozen(
+                    frozen,
+                    &batch,
+                    num_key_cols,
+                    state_col_counts,
+                    count_star_idx,
+                    dst_accs,
+                    has_any_update,
+                    &mut matched_rows,
+                    &mut matched_groups,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn build_frozen_worker(
+    plan: &AggregatePlan,
+    group_exprs: &[Arc<dyn PhysicalExpr>],
+    rebound_group_exprs: &[Arc<dyn PhysicalExpr>],
+    frozen: Arc<FrozenKeySet>,
+    reservation: MemoryReservation,
+) -> Result<FrozenWorkerState> {
+    let mut accumulators = plan
+        .phys_aggrs
+        .iter()
+        .map(FastGroupsAccumulator::from_spec)
+        .collect::<Result<Vec<_>>>()?;
+    for acc in &mut accumulators {
+        acc.init_sparse_groups(frozen.num_groups);
+    }
+    let group_exprs = group_exprs.iter().cloned().map(ArgEvaluator::new).collect();
+    let rebound_group_exprs = rebound_group_exprs
+        .iter()
+        .cloned()
+        .map(ArgEvaluator::new)
+        .collect();
+    let aggr_args = plan
+        .phys_aggrs
+        .iter()
+        .map(|spec| spec.args.iter().cloned().map(ArgEvaluator::new).collect())
+        .collect();
+    let rebound_aggr_args = plan
+        .phys_aggrs
+        .iter()
+        .map(|spec| {
+            spec.rebound_args
+                .iter()
+                .cloned()
+                .map(ArgEvaluator::new)
+                .collect()
+        })
+        .collect();
+    let mut fw = FrozenWorkerState {
+        frozen,
+        accumulators,
+        count_star_idx: plan.count_star_idx,
+        group_exprs,
+        rebound_group_exprs,
+        aggr_args,
+        rebound_aggr_args,
+        cand_rows: Vec::new(),
+        matched_rows: Vec::new(),
+        matched_groups: Vec::new(),
+        has_any_update: false,
+        deferred_radix: None,
+        reservation,
+    };
+    fw.update_reservation()?;
+    Ok(fw)
+}
+
+impl LimitedAggregateWorkerState {
+    fn build_frozen_worker(
+        &self,
+        frozen: Arc<FrozenKeySet>,
+        reservation: MemoryReservation,
+    ) -> Result<FrozenWorkerState> {
+        build_frozen_worker(
+            &self.plan,
+            &self.group_exprs,
+            &self.rebound_group_exprs,
+            frozen,
+            reservation,
+        )
+    }
+
+    fn transition_to_frozen(
+        &mut self,
+        frozen: &Arc<FrozenKeySet>,
+        mut state: Box<GroupedState>,
+    ) -> Result<()> {
+        let fw_res = state.reservation.new_empty();
+        let mut fw = self.build_frozen_worker(Arc::clone(frozen), fw_res)?;
+        if !state.group_values.is_empty() {
+            let group_arrays = state.group_values.emit(EmitTo::All)?;
+            let state_arrays =
+                drain_fast_groups_state(&mut state.accumulators, state.count_star_idx)?;
+            merge_key_and_state_arrays_into_frozen(
+                frozen,
+                &group_arrays,
+                &state_arrays,
+                state.count_star_idx,
+                &mut fw.accumulators,
+                &mut fw.has_any_update,
+                &mut fw.matched_rows,
+                &mut fw.matched_groups,
+            )?;
+        }
+        if let Some(radix) = state.radix.take() {
+            let radix_bytes = radix.total_mem_bytes;
+            let mut radix_res = state.reservation.new_empty();
+            state.reservation.resize(radix_bytes);
+            std::mem::swap(&mut radix_res, &mut state.reservation);
+            fw.deferred_radix = Some((radix, state.spill.take(), radix_res));
+        }
+        drop(state);
+        fw.update_reservation()?;
+        self.phase = LimitedAggPhase::Frozen(Box::new(fw));
+        Ok(())
+    }
+
+    fn transition_int_count_to_frozen(
+        &mut self,
+        frozen: &Arc<FrozenKeySet>,
+        mut state: Box<GroupCountState>,
+    ) -> Result<()> {
+        let fw_res = state.reservation_new_empty();
+        let mut fw = self.build_frozen_worker(Arc::clone(frozen), fw_res)?;
+        if !state.is_empty_in_memory() {
+            let (partial, _) = state.drain_to_partial_batch()?;
+            merge_partial_batch_into_frozen(
+                frozen,
+                &partial,
+                1,
+                &[1],
+                fw.count_star_idx,
+                &mut fw.accumulators,
+                &mut fw.has_any_update,
+                &mut fw.matched_rows,
+                &mut fw.matched_groups,
+            )?;
+        }
+        if let Some((radix, spill, radix_res)) = state.take_radix_and_reservation() {
+            fw.deferred_radix = Some((radix, spill, radix_res));
+        }
+        drop(state);
+        fw.update_reservation()?;
+        self.phase = LimitedAggPhase::Frozen(Box::new(fw));
+        Ok(())
+    }
+
+    pub(super) fn add_view_spillable(
+        &mut self,
+        view: &BatchView,
+        tx: &mpsc::Sender<RecordBatch>,
+    ) -> Result<()> {
+        if view.is_empty() {
+            return Ok(());
+        }
+        // Transition Collecting / CollectingIntCount -> Frozen as soon as another worker freezes.
+        if !matches!(self.phase, LimitedAggPhase::Frozen(_))
+            && let Some(frozen) = self.shared.get_frozen().cloned()
+        {
+            let placeholder_res = match &self.phase {
+                LimitedAggPhase::Collecting { state, .. } => {
+                    state.reservation.new_empty()
+                }
+                LimitedAggPhase::CollectingIntCount { state, .. } => {
+                    state.reservation_new_empty()
+                }
+                LimitedAggPhase::Frozen(_) => unreachable!(),
+            };
+            let placeholder = LimitedAggPhase::Frozen(Box::new(
+                self.build_frozen_worker(Arc::clone(&frozen), placeholder_res)?,
+            ));
+            let old = std::mem::replace(&mut self.phase, placeholder);
+            match old {
+                LimitedAggPhase::Collecting { state, .. } => {
+                    self.transition_to_frozen(&frozen, state)?;
+                }
+                LimitedAggPhase::CollectingIntCount { state, .. } => {
+                    self.transition_int_count_to_frozen(&frozen, state)?;
+                }
+                LimitedAggPhase::Frozen(_) => unreachable!(),
+            }
+        }
+
+        match &mut self.phase {
+            LimitedAggPhase::Frozen(fw) => {
+                // Direct in-place slot counting for single-column (primitive or
+                // string/binary) and 2-column primitive `COUNT(*)`: zero
+                // RowConverter, zero HashMap<Vec<u8>>, zero matched_rows/take!
+                if self.all_count_star && fw.accumulators.len() == 1 {
+                    if let Some(key_col_idx) = self.single_key_col_idx
+                        && fw.frozen.has_fast_single_col()
+                    {
+                        let col0 = if view.is_all() {
+                            Arc::clone(view.batch().column(key_col_idx))
+                        } else {
+                            let compact = view.materialize_columns(&[key_col_idx])?;
+                            Arc::clone(compact.column(0))
+                        };
+                        if let FastGroupsAccumulator::CountStar { counts } =
+                            &mut fw.accumulators[0]
+                            && let Some(any) =
+                                fw.frozen.count_single_col_into_slots(&col0, counts)
+                        {
+                            if any {
+                                fw.has_any_update = true;
+                            }
+                            return Ok(());
+                        }
+                    } else if let Some((c0, c1)) = self.two_key_col_indices
+                        && fw.frozen.fast_two_prim.is_some()
+                    {
+                        let (col0, col1) = if view.is_all() {
+                            (
+                                Arc::clone(view.batch().column(c0)),
+                                Arc::clone(view.batch().column(c1)),
+                            )
+                        } else {
+                            let compact = view.materialize_columns(&[c0, c1])?;
+                            (Arc::clone(compact.column(0)), Arc::clone(compact.column(1)))
+                        };
+                        if let FastGroupsAccumulator::CountStar { counts } =
+                            &mut fw.accumulators[0]
+                            && let Some(any) =
+                                fw.frozen.count_two_col_into_slots(&col0, &col1, counts)
+                        {
+                            if any {
+                                fw.has_any_update = true;
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
+                let (batch, rebound) = if view.is_all() {
+                    (view.batch().clone(), false)
+                } else {
+                    (view.materialize_columns(&self.needed_columns)?, true)
+                };
+                if batch.num_rows() == 0 {
+                    return Ok(());
+                }
+                let g_exprs = if rebound {
+                    &mut fw.rebound_group_exprs
+                } else {
+                    &mut fw.group_exprs
+                };
+                fw.frozen.match_batch(
+                    &batch,
+                    g_exprs,
+                    &mut fw.cand_rows,
+                    &mut fw.matched_rows,
+                    &mut fw.matched_groups,
+                )?;
+                if fw.matched_groups.is_empty() {
+                    return Ok(());
+                }
+                fw.has_any_update = true;
+                if self.all_count_star {
+                    for acc in &mut fw.accumulators {
+                        if let FastGroupsAccumulator::CountStar { counts } = acc {
+                            for &gid in &fw.matched_groups {
+                                let c = unsafe { counts.get_unchecked_mut(gid) };
+                                *c = c.checked_add(1).ok_or_else(count_overflow)?;
+                            }
+                        }
+                    }
+                    fw.update_reservation()?;
+                    return Ok(());
+                }
+                let args_iter = if rebound {
+                    &mut fw.rebound_aggr_args
+                } else {
+                    &mut fw.aggr_args
+                };
+                let n = fw.frozen.num_groups;
+                let all_rows_matched = fw.matched_rows.len() == batch.num_rows();
+                let mut taken_opt: Option<RecordBatch> = None;
+                for (acc, args) in fw.accumulators.iter_mut().zip(args_iter.iter_mut()) {
+                    if acc.try_update_indexed(
+                        &batch,
+                        rebound,
+                        args,
+                        &fw.matched_rows,
+                        &fw.matched_groups,
+                    )? {
+                        continue;
+                    }
+                    let target_batch = if all_rows_matched {
+                        &batch
+                    } else {
+                        match taken_opt.as_ref() {
+                            Some(t) => t,
+                            None => {
+                                let take_idx = UInt32Array::from(fw.matched_rows.clone());
+                                let t = take_record_batch(&batch, &take_idx)?;
+                                taken_opt.insert(t)
+                            }
+                        }
+                    };
+                    acc.update_dense(
+                        target_batch,
+                        rebound,
+                        args,
+                        &fw.matched_groups,
+                        n,
+                        n,
+                    )?;
+                }
+                fw.update_reservation()?;
+                Ok(())
+            }
+            LimitedAggPhase::CollectingIntCount { state, key_col_idx } => {
+                let col_idx = *key_col_idx;
+                let prev_len = state.in_memory_len();
+                if view.is_all() {
+                    state.add_column_spillable(view.batch().column(col_idx), tx)?;
+                } else {
+                    state.add_view_spillable(view, col_idx, tx)?;
+                }
+                let new_len = state.in_memory_len();
+                let mut newly_frozen: Option<Arc<FrozenKeySet>> = None;
+                if self.shared.get_frozen().is_none() {
+                    if new_len >= self.shared.target {
+                        let (partial, hashes) = state.drain_to_partial_batch()?;
+                        let target_keys =
+                            vec![partial.column(0).slice(0, self.shared.target)];
+                        if let Some(frozen) =
+                            self.shared.try_install_frozen(target_keys)?
+                        {
+                            let fw_res = state.reservation_new_empty();
+                            let mut fw = build_frozen_worker(
+                                &self.plan,
+                                &self.group_exprs,
+                                &self.rebound_group_exprs,
+                                Arc::clone(&frozen),
+                                fw_res,
+                            )?;
+                            merge_partial_batch_into_frozen(
+                                &frozen,
+                                &partial,
+                                1,
+                                &[1],
+                                fw.count_star_idx,
+                                &mut fw.accumulators,
+                                &mut fw.has_any_update,
+                                &mut fw.matched_rows,
+                                &mut fw.matched_groups,
+                            )?;
+                            if let Some((radix, spill, radix_res)) =
+                                state.take_radix_and_reservation()
+                            {
+                                fw.deferred_radix = Some((radix, spill, radix_res));
+                            }
+                            fw.update_reservation()?;
+                            self.phase = LimitedAggPhase::Frozen(Box::new(fw));
+                            return Ok(());
+                        }
+                        return state.push_partial_to_radix(partial, &hashes, tx);
+                    } else if new_len > prev_len {
+                        let keys = state.export_keys();
+                        newly_frozen = self.shared.report_candidate_keys(&[keys])?;
+                    }
+                } else {
+                    newly_frozen = self.shared.get_frozen().cloned();
+                }
+
+                if let Some(frozen) = newly_frozen {
+                    let placeholder_res = state.reservation_new_empty();
+                    let placeholder =
+                        LimitedAggPhase::Frozen(Box::new(build_frozen_worker(
+                            &self.plan,
+                            &self.group_exprs,
+                            &self.rebound_group_exprs,
+                            Arc::clone(&frozen),
+                            placeholder_res,
+                        )?));
+                    let old = std::mem::replace(&mut self.phase, placeholder);
+                    if let LimitedAggPhase::CollectingIntCount { state, .. } = old {
+                        self.transition_int_count_to_frozen(&frozen, state)?;
+                    }
+                }
+                Ok(())
+            }
+            LimitedAggPhase::Collecting {
+                state,
+                new_row_indices,
+                seen_new_ids,
+            } => {
+                let (batch, rebound) = if view.is_all() {
+                    (view.batch().clone(), false)
+                } else {
+                    (view.materialize_columns(&self.needed_columns)?, true)
+                };
+                if batch.num_rows() == 0 {
+                    return Ok(());
+                }
+                let group_arrays = state.eval_group_exprs(&batch, rebound)?;
+                if state.spill.is_some() && !state.group_values.is_empty() {
+                    let est = state.estimate_batch_delta(batch.num_rows(), &group_arrays);
+                    if !state.check_batch_headroom(est) {
+                        state.spill_on_oom(tx)?;
+                    }
+                }
+                let prev_len = state.group_values.len();
+                state.ingest_dense_with_group_arrays(&batch, rebound, &group_arrays)?;
+                let new_len = state.group_values.len();
+
+                let mut newly_frozen: Option<Arc<FrozenKeySet>> = None;
+                if self.shared.get_frozen().is_none() {
+                    if new_len >= self.shared.target {
+                        // This worker alone reached `target` distinct groups:
+                        // drain its in-memory state, freeze the first `target` keys,
+                        // and immediately switch to Phase 2.
+                        let emitted_keys = state.group_values.emit(EmitTo::All)?;
+                        let emitted_states = drain_fast_groups_state(
+                            &mut state.accumulators,
+                            state.count_star_idx,
+                        )?;
+                        // Reset Phase-1 table and release its reservation before
+                        // charging `FrozenKeySet` so we don't double-charge.
+                        state.group_values =
+                            FastGroupValues::new(Arc::clone(&state.group_schema))?;
+                        let radix_bytes =
+                            state.radix.as_ref().map_or(0, |r| r.total_mem_bytes);
+                        state.table_tracked_bytes = 0;
+                        state.reservation.resize(radix_bytes);
+                        let target_keys: Vec<ArrayRef> = emitted_keys
+                            .iter()
+                            .map(|c| c.slice(0, self.shared.target))
+                            .collect();
+                        if let Some(frozen) =
+                            self.shared.try_install_frozen(target_keys)?
+                        {
+                            let fw_res = state.reservation.new_empty();
+                            let mut fw = build_frozen_worker(
+                                &self.plan,
+                                &self.group_exprs,
+                                &self.rebound_group_exprs,
+                                Arc::clone(&frozen),
+                                fw_res,
+                            )?;
+                            merge_key_and_state_arrays_into_frozen(
+                                &frozen,
+                                &emitted_keys,
+                                &emitted_states,
+                                state.count_star_idx,
+                                &mut fw.accumulators,
+                                &mut fw.has_any_update,
+                                &mut fw.matched_rows,
+                                &mut fw.matched_groups,
+                            )?;
+                            if let Some(radix) = state.radix.take() {
+                                let mut radix_res = state.reservation.new_empty();
+                                state.reservation.resize(radix.total_mem_bytes);
+                                std::mem::swap(&mut radix_res, &mut state.reservation);
+                                fw.deferred_radix =
+                                    Some((radix, state.spill.take(), radix_res));
+                            }
+                            fw.update_reservation()?;
+                            self.phase = LimitedAggPhase::Frozen(Box::new(fw));
+                            return Ok(());
+                        }
+                        // Tight spillable pool could not hold the frozen key set:
+                        // flush the drained partial batch into `state.radix` and
+                        // continue in spillable Collecting mode.
+                        hash_group_columns(
+                            &emitted_keys,
+                            state.has_float_keys,
+                            &mut state.hash_buf,
+                        )?;
+                        let mut cols = emitted_keys;
+                        for states in emitted_states {
+                            cols.extend(states);
+                        }
+                        let partial_batch = RecordBatch::try_new(
+                            Arc::clone(&state.partial_schema),
+                            cols,
+                        )?;
+                        let radix = state
+                            .radix
+                            .get_or_insert_with(RadixPartitionStore::new_default);
+                        return radix.push_partial_batch(
+                            partial_batch,
+                            &state.hash_buf,
+                            0,
+                            &state.reservation,
+                            state.spill.as_ref(),
+                            tx,
+                        );
+                    } else if new_len > prev_len {
+                        // Report newly discovered keys to cross-worker candidates.
+                        collect_new_group_row_indices(
+                            &state.group_indices,
+                            prev_len,
+                            new_len,
+                            new_len - prev_len,
+                            seen_new_ids,
+                            new_row_indices,
+                        );
+                        if !new_row_indices.is_empty() {
+                            let take_idx = UInt32Array::from(new_row_indices.clone());
+                            let new_key_cols: Vec<ArrayRef> = group_arrays
+                                .iter()
+                                .map(|c| Ok(take(c.as_ref(), &take_idx, None)?))
+                                .collect::<Result<Vec<_>>>()?;
+                            newly_frozen =
+                                self.shared.report_candidate_keys(&new_key_cols)?;
+                        }
+                    }
+                } else {
+                    newly_frozen = self.shared.get_frozen().cloned();
+                }
+
+                if let Some(frozen) = newly_frozen {
+                    let placeholder_res = state.reservation.new_empty();
+                    let placeholder =
+                        LimitedAggPhase::Frozen(Box::new(build_frozen_worker(
+                            &self.plan,
+                            &self.group_exprs,
+                            &self.rebound_group_exprs,
+                            Arc::clone(&frozen),
+                            placeholder_res,
+                        )?));
+                    let old = std::mem::replace(&mut self.phase, placeholder);
+                    if let LimitedAggPhase::Collecting { state, .. } = old {
+                        self.transition_to_frozen(&frozen, state)?;
+                    }
+                    return Ok(());
+                }
+
+                if let Err(err) = state.update_reservation() {
+                    if matches!(err, DataFusionError::ResourcesExhausted(_))
+                        && state.spill.is_some()
+                    {
+                        state.spill_on_oom(tx)?;
+                        return Ok(());
+                    }
+                    return Err(err);
+                }
+                state.maybe_flush_preagg(tx)
+            }
+        }
+    }
+}
+
+pub(super) struct LimitedAggregateCombiner {
+    schema: SchemaRef,
+    group_schema: SchemaRef,
+    plan: AggregatePlan,
+    state_col_counts: Vec<usize>,
+    has_float_keys: bool,
+    skip: usize,
+    fetch: usize,
+    shared: Arc<SharedFrozenGroups>,
+    sink_spill: Option<SpillContext>,
+    unfrozen: GroupedState,
+    unfrozen_int_count: Option<GroupCountState>,
+    frozen_accs: Option<Vec<FastGroupsAccumulator>>,
+    frozen_reservation: MemoryReservation,
+    frozen_has_updates: bool,
+}
+
+impl LimitedAggregateCombiner {
+    fn update_frozen_reservation(&mut self) -> Result<()> {
+        let bytes = self
+            .frozen_accs
+            .as_ref()
+            .map(|accs| {
+                accs.iter()
+                    .map(FastGroupsAccumulator::size)
+                    .fold(0usize, usize::saturating_add)
+            })
+            .unwrap_or(0);
+        self.frozen_reservation.try_resize(bytes)
+    }
+
+    fn ensure_frozen_accs(
+        &mut self,
+        num_groups: usize,
+    ) -> Result<&mut Vec<FastGroupsAccumulator>> {
+        if self.frozen_accs.is_none() {
+            let mut accs = self
+                .plan
+                .phys_aggrs
+                .iter()
+                .map(FastGroupsAccumulator::from_spec)
+                .collect::<Result<Vec<_>>>()?;
+            for acc in &mut accs {
+                acc.init_sparse_groups(num_groups);
+            }
+            self.frozen_accs = Some(accs);
+        }
+        Ok(self.frozen_accs.as_mut().expect("frozen_accs initialized"))
+    }
+
+    pub(super) async fn merge_worker(
+        &mut self,
+        worker: LimitedAggregateWorkerState,
+        tx: &mpsc::Sender<RecordBatch>,
+    ) -> Result<bool> {
+        match worker.phase {
+            LimitedAggPhase::Collecting { state, .. } => {
+                if let Some(frozen) = self.shared.get_frozen().cloned() {
+                    self.merge_grouped_into_frozen(*state, &frozen).await?;
+                    Ok(!tx.is_closed())
+                } else {
+                    self.unfrozen.merge_from(*state, tx).await
+                }
+            }
+            LimitedAggPhase::CollectingIntCount { state, .. } => {
+                if let Some(frozen) = self.shared.get_frozen().cloned() {
+                    self.merge_int_count_into_frozen(*state, &frozen).await?;
+                    Ok(!tx.is_closed())
+                } else if let Some(combined) = self.unfrozen_int_count.as_mut() {
+                    combined.merge_from(*state, tx).await
+                } else {
+                    internal_err!(
+                        "LimitedAggregateCombiner missing unfrozen GroupCountState"
+                    )
+                }
+            }
+            LimitedAggPhase::Frozen(mut fw) => {
+                let frozen = Arc::clone(&fw.frozen);
+                if let Some((radix, spill, radix_res)) = fw.deferred_radix.take() {
+                    let num_keys = self.group_schema.fields().len();
+                    let state_col_counts = self.state_col_counts.clone();
+                    let cs_idx = self.plan.count_star_idx;
+                    let mut has_upd = self.frozen_has_updates;
+                    let accs = self.ensure_frozen_accs(frozen.num_groups)?;
+                    merge_radix_into_frozen(
+                        &frozen,
+                        radix,
+                        spill.as_ref(),
+                        num_keys,
+                        &state_col_counts,
+                        cs_idx,
+                        accs,
+                        &mut has_upd,
+                    )
+                    .await?;
+                    drop(radix_res);
+                    self.frozen_has_updates = has_upd;
+                    self.update_frozen_reservation()?;
+                }
+                if fw.has_any_update {
+                    let state_arrays =
+                        drain_fast_groups_state(&mut fw.accumulators, fw.count_star_idx)?;
+                    fw.reservation.free();
+                    let n = frozen.num_groups;
+                    let all_gids: Vec<usize> = (0..n).collect();
+                    let cs_arr =
+                        fw.count_star_idx.map(|i| Arc::clone(&state_arrays[i][0]));
+                    let cs_vals = cs_arr.as_ref().map(|a| {
+                        a.as_any()
+                            .downcast_ref::<Int64Array>()
+                            .expect("CountStar partial array must be Int64")
+                            .values()
+                            .as_ref()
+                    });
+                    let accs = self.ensure_frozen_accs(n)?;
+                    for (acc, states) in accs.iter_mut().zip(&state_arrays) {
+                        let same_as_cs = cs_arr.as_ref().is_some_and(|cs| {
+                            states.len() == 1 && Arc::ptr_eq(&states[0], cs)
+                        });
+                        acc.merge_state(states, &all_gids, n, n, cs_vals, same_as_cs)?;
+                    }
+                    self.frozen_has_updates = true;
+                    self.update_frozen_reservation()?;
+                }
+                Ok(!tx.is_closed())
+            }
+        }
+    }
+
+    async fn merge_grouped_into_frozen(
+        &mut self,
+        mut state: GroupedState,
+        frozen: &FrozenKeySet,
+    ) -> Result<()> {
+        let num_keys = self.group_schema.fields().len();
+        let state_col_counts = self.state_col_counts.clone();
+        let cs_idx = self.plan.count_star_idx;
+        let mut has_upd = self.frozen_has_updates;
+        let accs = self.ensure_frozen_accs(frozen.num_groups)?;
+        if !state.group_values.is_empty() {
+            let group_arrays = state.group_values.emit(EmitTo::All)?;
+            let state_arrays =
+                drain_fast_groups_state(&mut state.accumulators, state.count_star_idx)?;
+            let mut matched_rows = Vec::new();
+            let mut matched_groups = Vec::new();
+            merge_key_and_state_arrays_into_frozen(
+                frozen,
+                &group_arrays,
+                &state_arrays,
+                cs_idx,
+                accs,
+                &mut has_upd,
+                &mut matched_rows,
+                &mut matched_groups,
+            )?;
+        }
+        if let Some(radix) = state.radix.take() {
+            merge_radix_into_frozen(
+                frozen,
+                radix,
+                state.spill.as_ref(),
+                num_keys,
+                &state_col_counts,
+                cs_idx,
+                accs,
+                &mut has_upd,
+            )
+            .await?;
+        }
+        self.frozen_has_updates = has_upd;
+        self.update_frozen_reservation()?;
+        Ok(())
+    }
+
+    async fn merge_int_count_into_frozen(
+        &mut self,
+        mut state: GroupCountState,
+        frozen: &FrozenKeySet,
+    ) -> Result<()> {
+        let cs_idx = self.plan.count_star_idx;
+        let mut has_upd = self.frozen_has_updates;
+        let accs = self.ensure_frozen_accs(frozen.num_groups)?;
+        if !state.is_empty_in_memory() {
+            let (partial, _) = state.drain_to_partial_batch()?;
+            let mut matched_rows = Vec::new();
+            let mut matched_groups = Vec::new();
+            merge_partial_batch_into_frozen(
+                frozen,
+                &partial,
+                1,
+                &[1],
+                cs_idx,
+                accs,
+                &mut has_upd,
+                &mut matched_rows,
+                &mut matched_groups,
+            )?;
+        }
+        if let Some((radix, spill, radix_res)) = state.take_radix_and_reservation() {
+            merge_radix_into_frozen(
+                frozen,
+                radix,
+                spill.as_ref(),
+                1,
+                &[1],
+                cs_idx,
+                accs,
+                &mut has_upd,
+            )
+            .await?;
+            drop(radix_res);
+        }
+        self.frozen_has_updates = has_upd;
+        self.update_frozen_reservation()?;
+        Ok(())
+    }
+
+    pub(super) async fn finalize_and_emit(
+        mut self,
+        result_operators: ResultOpsRef,
+        workers: usize,
+        batch_size: usize,
+        memory_pool: &Arc<dyn MemoryPool>,
+        tx: mpsc::Sender<RecordBatch>,
+        measurement: Option<Arc<RunMetrics>>,
+    ) -> Result<bool> {
+        if self.fetch == 0 || tx.is_closed() {
+            return Ok(false);
+        }
+        if let Some(frozen) = self.shared.get_frozen().cloned() {
+            // Merge any early-finishing worker state that arrived before `frozen` was set.
+            if let Some(int_state) = self.unfrozen_int_count.take()
+                && (!int_state.is_empty_in_memory() || int_state.has_radix())
+            {
+                self.merge_int_count_into_frozen(int_state, &frozen).await?;
+            }
+            let unfrozen_empty =
+                self.unfrozen.group_values.is_empty() && self.unfrozen.radix.is_none();
+            if !unfrozen_empty {
+                let dummy_res = self.unfrozen.reservation.new_empty();
+                let dummy = GroupedState {
+                    group_values: FastGroupValues::new(Arc::clone(&self.group_schema))?,
+                    group_schema: Arc::clone(&self.group_schema),
+                    group_exprs: Vec::new(),
+                    rebound_group_exprs: Vec::new(),
+                    accumulators: Vec::new(),
+                    count_star_idx: self.plan.count_star_idx,
+                    aggr_args: Vec::new(),
+                    rebound_aggr_args: Vec::new(),
+                    needed_columns: Vec::new(),
+                    group_indices: Vec::new(),
+                    partial_schema: Arc::clone(&self.unfrozen.partial_schema),
+                    has_float_keys: self.has_float_keys,
+                    table_tracked_bytes: 0,
+                    radix: None,
+                    spill: None,
+                    hash_buf: Vec::new(),
+                    reservation: dummy_res,
+                };
+                let prev_unfrozen = std::mem::replace(&mut self.unfrozen, dummy);
+                self.merge_grouped_into_frozen(prev_unfrozen, &frozen)
+                    .await?;
+            }
+            // Replay any Phase-1 partial states spilled to the shared
+            // SpillContext partition writers before freezing.
+            if let Some(spill_ctx) = self.sink_spill.take()
+                && let Some(finished) = spill_ctx.finish_partition_writers()?
+            {
+                let num_keys = self.group_schema.fields().len();
+                let state_col_counts = self.state_col_counts.clone();
+                let cs_idx = self.plan.count_star_idx;
+                let mut has_upd = self.frozen_has_updates;
+                let accs = self.ensure_frozen_accs(frozen.num_groups)?;
+                let mut matched_rows = Vec::new();
+                let mut matched_groups = Vec::new();
+                for spill_file in finished.into_iter().flatten() {
+                    if tx.is_closed() {
+                        return Ok(true);
+                    }
+                    let mut stream = spill_ctx
+                        .manager
+                        .read_spill_as_stream_unbuffered(spill_file, None)?;
+                    while let Some(batch_res) = stream.next().await {
+                        if tx.is_closed() {
+                            return Ok(true);
+                        }
+                        let batch = batch_res?;
+                        merge_partial_batch_into_frozen(
+                            &frozen,
+                            &batch,
+                            num_keys,
+                            &state_col_counts,
+                            cs_idx,
+                            accs,
+                            &mut has_upd,
+                            &mut matched_rows,
+                            &mut matched_groups,
+                        )?;
+                    }
+                }
+                self.frozen_has_updates = has_upd;
+                self.update_frozen_reservation()?;
+            }
+            if !self.frozen_has_updates {
+                return Ok(true);
+            }
+            let mut accs = self.frozen_accs.take().expect("frozen accumulators");
+            let mut columns = frozen.key_arrays.clone();
+            columns.extend(evaluate_fast_groups(
+                &mut accs,
+                self.plan.count_star_idx,
+                &self.plan.output_plan,
+            )?);
+            let batch = RecordBatch::try_new(Arc::clone(&self.schema), columns)?;
+            let total = batch.num_rows();
+            if self.skip >= total {
+                return Ok(true);
+            }
+            let take_len = (total - self.skip).min(self.fetch);
+            if take_len == 0 {
+                return Ok(true);
+            }
+            let mut out = batch.slice(self.skip, take_len);
+            if out.num_columns() > 0
+                && take_len.saturating_mul(2) < total
+                && u32::try_from(take_len).is_ok()
+            {
+                let indices = UInt32Array::from_iter_values(0..take_len as u32);
+                let compacted = take_record_batch(&out, &indices)?;
+                out = gc_view_batch(&compacted)?;
+            }
+            emit_finalized_batch(
+                out,
+                result_operators.ops(),
+                batch_size,
+                &tx,
+                measurement.as_deref(),
+            )
+            .await?;
+            return Ok(true);
+        }
+
+        // Fewer than `skip + fetch` distinct groups existed in the entire input:
+        // finalize via normal `GroupCountState` / `GroupedState` and apply `skip` / `fetch`.
+        if let Some(int_state) = self.unfrozen_int_count.take() {
+            int_state
+                .emit_limited(
+                    &self.schema,
+                    self.skip,
+                    self.fetch,
+                    result_operators,
+                    workers,
+                    batch_size,
+                    memory_pool,
+                    tx,
+                    measurement,
+                )
+                .await?;
+            return Ok(false);
+        }
+        if self.unfrozen.radix.is_some() {
+            let (lim_tx, mut lim_rx) = mpsc::channel(4);
+            let schema = Arc::clone(&self.schema);
+            let group_schema = Arc::clone(&self.group_schema);
+            let partial_schema = Arc::clone(&self.unfrozen.partial_schema);
+            let plan = self.plan;
+            let state_col_counts = self.state_col_counts;
+            let has_float_keys = self.has_float_keys;
+            self.unfrozen.flush_to_radix(&lim_tx)?;
+            let store = self.unfrozen.radix.take().expect("radix store");
+            let spill = self.unfrozen.spill.take();
+            let input_res = self.unfrozen.reservation;
+            let merger = Arc::new(GroupedRadixMerger {
+                schema,
+                group_schema,
+                partial_schema,
+                plan,
+                state_col_counts,
+                has_float_keys,
+            });
+            let pool = Arc::clone(memory_pool);
+            let skip = self.skip;
+            let fetch = self.fetch;
+            let meas_clone = measurement.clone();
+            let emit_task = SpawnedTask::spawn(async move {
+                finalize_and_emit_radix(
+                    merger,
+                    store,
+                    input_res,
+                    RadixFinalizeConfig {
+                        workers,
+                        batch_size,
+                        memory_pool: &pool,
+                        spill,
+                        consumer_name: "MorselLimitedAggregateFinalize",
+                        result_operators: ResultOpsRef::Empty,
+                        measurement: meas_clone,
+                    },
+                    lim_tx,
+                )
+                .await
+            });
+            let mut remaining_skip = skip;
+            let mut remaining_fetch = fetch;
+            while let Some(mut batch) = lim_rx.recv().await {
+                let n = batch.num_rows();
+                if n == 0 {
+                    continue;
+                }
+                if remaining_skip >= n {
+                    remaining_skip -= n;
+                    continue;
+                }
+                if remaining_skip > 0 {
+                    batch = batch.slice(remaining_skip, n - remaining_skip);
+                    remaining_skip = 0;
+                }
+                if batch.num_rows() > remaining_fetch {
+                    batch = batch.slice(0, remaining_fetch);
+                }
+                remaining_fetch -= batch.num_rows();
+                emit_finalized_batch(
+                    batch,
+                    result_operators.ops(),
+                    batch_size,
+                    &tx,
+                    measurement.as_deref(),
+                )
+                .await?;
+                if remaining_fetch == 0 {
+                    break;
+                }
+            }
+            drop(lim_rx);
+            emit_task.join().await.map_err(|e| {
+                datafusion_common::exec_datafusion_err!(
+                    "LimitedAggregate radix task failed: {e}"
+                )
+            })??;
+            return Ok(false);
+        }
+
+        if self.unfrozen.group_values.is_empty() {
+            return Ok(false);
+        }
+        let mut columns = self.unfrozen.group_values.emit(EmitTo::All)?;
+        columns.extend(evaluate_fast_groups(
+            &mut self.unfrozen.accumulators,
+            self.plan.count_star_idx,
+            &self.plan.output_plan,
+        )?);
+        let batch = RecordBatch::try_new(Arc::clone(&self.schema), columns)?;
+        let total = batch.num_rows();
+        if self.skip >= total {
+            return Ok(false);
+        }
+        let take_len = (total - self.skip).min(self.fetch);
+        if take_len == 0 {
+            return Ok(false);
+        }
+        let out = batch.slice(self.skip, take_len);
+        emit_finalized_batch(
+            out,
+            result_operators.ops(),
+            batch_size,
+            &tx,
+            measurement.as_deref(),
+        )
+        .await?;
+        Ok(false)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8000,5 +12730,37 @@ mod tests {
             other => panic!("expected AVG(b) to share COUNT(b), got {other:?}"),
         }
         Ok(())
+    }
+
+    #[test]
+    fn collect_new_group_row_indices_handles_out_of_order_group_ids() {
+        // Simulate `GroupValuesColumn::scalarized_intern_remaining` assigning
+        // new group IDs out of row order (e.g. row 0 gets prev_len+2, row 2
+        // gets prev_len+0, row 3 repeats prev_len+2, row 4 gets prev_len+1).
+        let prev_len = 10usize;
+        let new_len = 13usize;
+        let group_indices = [12, 3, 10, 12, 11, 10, 0];
+        let mut seen = Vec::new();
+        let mut out = Vec::new();
+        collect_new_group_row_indices(
+            &group_indices,
+            prev_len,
+            new_len,
+            10,
+            &mut seen,
+            &mut out,
+        );
+        assert_eq!(out, vec![0, 2, 4]);
+
+        // Also verify `max_count` caps the collected rows cleanly.
+        collect_new_group_row_indices(
+            &group_indices,
+            prev_len,
+            new_len,
+            2,
+            &mut seen,
+            &mut out,
+        );
+        assert_eq!(out, vec![0, 2]);
     }
 }

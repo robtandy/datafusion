@@ -784,11 +784,24 @@ class ClickBenchEndToEndSmokeTests(unittest.TestCase):
             timeout=60,
             query_names=list(ALL_CLICKBENCH_QUERIES),
         )
-        first_admitted = matrix["admitted"][0]
-        spec = QUERIES[first_admitted]
         morsel = DataFusionRunner(
             self.runner, self.smoke_dir, 4, 60, mode="required", profile="pushdown"
         )
+        # Metadata-folded q0 stays native with 0 Parquet morsels claimed.
+        q0_spec = QUERIES["q0"]
+        q0_res = morsel.measure(q0_spec)
+        validate_plan(q0_res, ARMS["morsel_pushdown"], q0_spec)
+        self.assertIn("MetadataValues[", q0_res["plan"])
+        self.assertEqual(q0_res["parquet_morsels_claimed"], 0)
+
+        # Pick the first admitted scan query (`NativeParquet[`) to confirm
+        # Parquet morsel claims > 0 and cross-engine measure parity.
+        scan_admitted = next(
+            q
+            for q in matrix["admitted"]
+            if "NativeParquet[" in morsel.plan(QUERIES[q]).get("plan", "")
+        )
+        spec = QUERIES[scan_admitted]
         m_res = morsel.measure(spec)
         validate_plan(m_res, ARMS["morsel_pushdown"], spec)
         self.assertGreater(m_res["parquet_morsels_claimed"], 0)

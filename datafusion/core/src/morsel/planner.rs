@@ -13,6 +13,8 @@ use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::row::{OwnedRow, RowConverter, SortField};
 #[cfg(feature = "parquet")]
 use datafusion_common::DFSchemaRef;
+#[cfg(feature = "parquet")]
+use datafusion_common::stats::Precision;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::utils::combine_limit;
 use datafusion_common::{
@@ -45,7 +47,12 @@ use datafusion_session::Session;
 
 use crate::datasource::{MemTable, source_as_provider};
 
-use super::aggregate::{self, AggregateSink};
+#[cfg(feature = "parquet")]
+use super::MetadataValuesSource;
+use super::aggregate::{
+    self, AggregateSink, LimitedAggregateSink, LimitedDistinctSink,
+    MAX_LIMITED_AGG_TARGET, MAX_LIMITED_DISTINCT_TARGET,
+};
 use super::count::{self, CountSink};
 use super::cse::{CseOccurrence, CsePlan};
 use super::dag::{
@@ -59,7 +66,8 @@ use super::hash_join::{
 };
 #[cfg(feature = "parquet")]
 use super::parquet::{
-    ParquetScan, bind_dag_dynamic_join_filters, bind_dag_dynamic_topn_filters,
+    ParquetScan, bind_dag_dynamic_frozen_group_filters, bind_dag_dynamic_join_filters,
+    bind_dag_dynamic_topn_filters,
 };
 use super::sort::{SortSink, TopNSink};
 use super::{
@@ -249,6 +257,12 @@ impl MorselQueryPlanner {
                 && opt.enable_topk_dynamic_filter_pushdown
             {
                 bind_dag_dynamic_topn_filters(&mut builder.stages, &mut pipeline)?;
+            }
+            if opt.enable_dynamic_filter_pushdown {
+                bind_dag_dynamic_frozen_group_filters(
+                    &mut builder.stages,
+                    &mut pipeline,
+                )?;
             }
         }
 
@@ -529,6 +543,14 @@ async fn estimate_source_rows_and_selectivity(
             }
             mem.batches.iter().map(RecordBatch::num_rows).sum::<usize>() as f64
         }
+        Source::MetadataValues(_) => {
+            for pred in leading_filters {
+                for c in split_conjunction(pred) {
+                    sel *= estimate_non_interval_conjunct_selectivity(c);
+                }
+            }
+            1.0
+        }
         #[cfg(feature = "parquet")]
         Source::Parquet(pq) => {
             if pq.is_empty() {
@@ -606,6 +628,7 @@ async fn estimate_equijoin_build_fanout(
         .collect();
 
     match &build_pipeline.source {
+        Source::MetadataValues(_) => Some((1.0, 1.0, 1.0)),
         Source::Memory(mem) => {
             let (raw_rows, sel) = estimate_source_rows_and_selectivity(
                 &build_pipeline.source,
@@ -1564,7 +1587,7 @@ impl DagBuilder<'_, '_> {
             .any(|op| matches!(op, Operator::HashProbe(_)));
         if !hint.skip_filter_pruning && !has_join {
             let prune_filter = match open.source {
-                Source::Memory(_) | Source::Stage(_) => {
+                Source::Memory(_) | Source::MetadataValues(_) | Source::Stage(_) => {
                     self.workers == NonZeroUsize::MIN
                         || hint.is_general_agg
                         || hint.has_sort
@@ -1768,6 +1791,411 @@ impl DagBuilder<'_, '_> {
         }))))
     }
 
+    async fn lower_limited_distinct_plan(
+        &mut self,
+        distinct: &Distinct,
+        skip: usize,
+        fetch: usize,
+        post_nodes: Vec<&LogicalPlan>,
+    ) -> Result<std::result::Result<LoweredNode, String>> {
+        let Distinct::All(input) = distinct else {
+            return Ok(Err(
+                "DISTINCT ON is not supported in native morsel execution".into(),
+            ));
+        };
+        let open = match self.lower_as_open(input, false).await? {
+            Ok(v) => v,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        let sink = match LimitedDistinctSink::try_new_from_distinct(
+            &open.schema,
+            skip,
+            fetch,
+        )? {
+            Ok(s) => s,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        let (result_operators, out_schema) = match self
+            .lower_operators(post_nodes, Arc::clone(sink.schema()))
+            .await?
+        {
+            Ok(v) => v,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        let estimate = SideEstimate {
+            is_empty: fetch == 0,
+            mem_rows: Some(fetch),
+            approx_bytes: (fetch as u64).saturating_mul(64).max(64),
+        };
+        Ok(Ok(LoweredNode::Blocking(Box::new(BlockingPipeline {
+            source: open.source,
+            operators: open.operators,
+            sink: Sink::LimitedDistinct {
+                sink,
+                result_operators,
+            },
+            schema: out_schema,
+            ordering: None,
+            estimate,
+        }))))
+    }
+
+    async fn lower_limited_distinct_aggregate_plan(
+        &mut self,
+        aggregate: &Aggregate,
+        skip: usize,
+        fetch: usize,
+        post_nodes: Vec<&LogicalPlan>,
+    ) -> Result<std::result::Result<LoweredNode, String>> {
+        if let Err(reason) = aggregate::validate_aggregate(aggregate)? {
+            return Ok(Err(reason));
+        }
+        for expr in &aggregate.group_expr {
+            if let Err(reason) = self.ensure_expr_scalar_subqueries(expr).await? {
+                return Ok(Err(reason));
+            }
+        }
+        let child = match self.lower_node(&aggregate.input, false).await? {
+            Ok(n) => n,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        let mut open = match child {
+            LoweredNode::Open(open) => *open,
+            LoweredNode::Blocking(blocking) => {
+                let binding =
+                    self.seal_into_stage(LoweredNode::Blocking(blocking), None)?;
+                OpenPipeline {
+                    source: Source::Stage(StageSource {
+                        stage_id: binding.stage_id,
+                        schema: Arc::clone(&binding.schema),
+                        ordered: binding.ordered,
+                    }),
+                    #[cfg(feature = "parquet")]
+                    parquet_scan_meta: None,
+                    operators: Vec::new(),
+                    schema: binding.schema,
+                    ordering: binding.ordering,
+                }
+            }
+        };
+        self.optimize_open_pipeline(
+            &mut open,
+            OpenOptimizeHint {
+                is_general_agg: true,
+                ..Default::default()
+            },
+        )?;
+        let sink = match LimitedDistinctSink::try_new_from_aggregate(
+            aggregate,
+            &open.schema,
+            self.session,
+            &self.planning_ctx,
+            skip,
+            fetch,
+        )? {
+            Ok(s) => s,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        let (result_operators, out_schema) = match self
+            .lower_operators(post_nodes, Arc::clone(sink.schema()))
+            .await?
+        {
+            Ok(v) => v,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        let estimate = SideEstimate {
+            is_empty: fetch == 0,
+            mem_rows: Some(fetch),
+            approx_bytes: (fetch as u64).saturating_mul(64).max(64),
+        };
+        Ok(Ok(LoweredNode::Blocking(Box::new(BlockingPipeline {
+            source: open.source,
+            operators: open.operators,
+            sink: Sink::LimitedDistinct {
+                sink,
+                result_operators,
+            },
+            schema: out_schema,
+            ordering: None,
+            estimate,
+        }))))
+    }
+
+    async fn lower_limited_aggregate_plan(
+        &mut self,
+        aggregate: &Aggregate,
+        skip: usize,
+        fetch: usize,
+        post_nodes: Vec<&LogicalPlan>,
+    ) -> Result<std::result::Result<LoweredNode, String>> {
+        if let Err(reason) = aggregate::validate_aggregate(aggregate)? {
+            return Ok(Err(reason));
+        }
+        for expr in aggregate.group_expr.iter().chain(&aggregate.aggr_expr) {
+            if let Err(reason) = self.ensure_expr_scalar_subqueries(expr).await? {
+                return Ok(Err(reason));
+            }
+        }
+        let child = match self.lower_node(&aggregate.input, false).await? {
+            Ok(n) => n,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        let mut open = match child {
+            LoweredNode::Open(open) => *open,
+            LoweredNode::Blocking(blocking) => {
+                let binding =
+                    self.seal_into_stage(LoweredNode::Blocking(blocking), None)?;
+                OpenPipeline {
+                    source: Source::Stage(StageSource {
+                        stage_id: binding.stage_id,
+                        schema: Arc::clone(&binding.schema),
+                        ordered: binding.ordered,
+                    }),
+                    #[cfg(feature = "parquet")]
+                    parquet_scan_meta: None,
+                    operators: Vec::new(),
+                    schema: binding.schema,
+                    ordering: binding.ordering,
+                }
+            }
+        };
+        self.optimize_open_pipeline(
+            &mut open,
+            OpenOptimizeHint {
+                is_general_agg: true,
+                ..Default::default()
+            },
+        )?;
+        let sink = match LimitedAggregateSink::try_new_with_context(
+            aggregate,
+            &open.schema,
+            self.session,
+            &self.planning_ctx,
+            skip,
+            fetch,
+        )? {
+            Ok(Some(s)) => s,
+            Ok(None) => {
+                // Physical key types could not be frozen (e.g. float); fall back
+                // to a regular blocking AggregateSink + Limit.
+                let agg_sink = match AggregateSink::try_new_with_context(
+                    aggregate,
+                    &open.schema,
+                    self.session,
+                    &self.planning_ctx,
+                )? {
+                    Ok(s) => s,
+                    Err(reason) => return Ok(Err(reason)),
+                };
+                let agg_schema = Arc::clone(agg_sink.schema());
+                let blocking = LoweredNode::Blocking(Box::new(BlockingPipeline {
+                    source: open.source,
+                    operators: open.operators,
+                    sink: Sink::Aggregate {
+                        sink: agg_sink,
+                        result_operators: Vec::new(),
+                        post_sort: None,
+                    },
+                    schema: Arc::clone(&agg_schema),
+                    ordering: None,
+                    estimate: SideEstimate {
+                        is_empty: false,
+                        mem_rows: None,
+                        approx_bytes: 64,
+                    },
+                }));
+                let binding = self.seal_into_stage(blocking, None)?;
+                let stage_open = OpenPipeline {
+                    source: Source::Stage(StageSource {
+                        stage_id: binding.stage_id,
+                        schema: Arc::clone(&binding.schema),
+                        ordered: binding.ordered,
+                    }),
+                    #[cfg(feature = "parquet")]
+                    parquet_scan_meta: None,
+                    operators: Vec::new(),
+                    schema: binding.schema,
+                    ordering: binding.ordering,
+                };
+                return self
+                    .finish_limit_plan(stage_open, skip, Some(fetch), post_nodes)
+                    .await;
+            }
+            Err(reason) => return Ok(Err(reason)),
+        };
+        let (result_operators, out_schema) = match self
+            .lower_operators(post_nodes, Arc::clone(sink.schema()))
+            .await?
+        {
+            Ok(v) => v,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        let estimate = SideEstimate {
+            is_empty: fetch == 0,
+            mem_rows: Some(fetch),
+            approx_bytes: (fetch as u64).saturating_mul(64).max(64),
+        };
+        Ok(Ok(LoweredNode::Blocking(Box::new(BlockingPipeline {
+            source: open.source,
+            operators: open.operators,
+            sink: Sink::LimitedAggregate {
+                sink,
+                result_operators,
+            },
+            schema: out_schema,
+            ordering: None,
+            estimate,
+        }))))
+    }
+
+    #[cfg(feature = "parquet")]
+    async fn try_fold_parquet_metadata_aggregate(
+        &mut self,
+        aggregate: &Aggregate,
+        open: &OpenPipeline,
+        post_nodes: &[&LogicalPlan],
+    ) -> Result<Option<std::result::Result<LoweredNode, String>>> {
+        if !aggregate.group_expr.is_empty() || aggregate.aggr_expr.is_empty() {
+            return Ok(None);
+        }
+        let Source::Parquet(ref parquet_scan) = open.source else {
+            return Ok(None);
+        };
+        if open
+            .parquet_scan_meta
+            .as_ref()
+            .is_some_and(|meta| !meta.filters.is_empty())
+        {
+            return Ok(None);
+        }
+        let collect_stats = self.session.config_options().execution.collect_statistics;
+        let Some(mut stats) = parquet_scan.exact_statistics(collect_stats)? else {
+            return Ok(None);
+        };
+        let mut cur_schema = Arc::clone(&parquet_scan.schema);
+        for op in &open.operators {
+            match op {
+                Operator::Projection(projector) => {
+                    let next_schema = Arc::clone(projector.output_schema());
+                    stats = projector
+                        .projection()
+                        .project_statistics_with_input_schema(
+                            stats,
+                            &cur_schema,
+                            &next_schema,
+                        )?;
+                    cur_schema = next_schema;
+                }
+                Operator::Filter { .. } | Operator::HashProbe(_) => return Ok(None),
+            }
+        }
+        let Precision::Exact(num_rows) = stats.num_rows else {
+            return Ok(None);
+        };
+
+        let logical_input_schema = aggregate.input.schema();
+        let props = self.session.execution_props();
+        let mut fields = Vec::with_capacity(aggregate.aggr_expr.len());
+        let mut columns = Vec::with_capacity(aggregate.aggr_expr.len());
+
+        for expr in &aggregate.aggr_expr {
+            let lowered = LoweredAggregateBuilder::new(
+                expr,
+                logical_input_schema,
+                &open.schema,
+                props,
+                &self.planning_ctx,
+            )
+            .build()?;
+            let aggr = &lowered.aggregate;
+            if lowered.filter.is_some()
+                || !lowered.order_bys.is_empty()
+                || aggr.is_distinct()
+                || aggr.ignore_nulls()
+            {
+                return Ok(None);
+            }
+            let field = aggr.field();
+            // Parquet min/max statistics exclude NaN, while Arrow's total order
+            // for MIN/MAX includes NaN. Guard non-empty floating-point MIN/MAX.
+            if num_rows > 0
+                && (aggr
+                    .fun()
+                    .inner()
+                    .is::<datafusion_functions_aggregate::min_max::Min>()
+                    || aggr
+                        .fun()
+                        .inner()
+                        .is::<datafusion_functions_aggregate::min_max::Max>())
+                && matches!(
+                    field.data_type(),
+                    DataType::Float16 | DataType::Float32 | DataType::Float64
+                )
+            {
+                return Ok(None);
+            }
+            let args = aggr.expressions();
+            let stats_args = datafusion_physical_plan::udaf::StatisticsArgs {
+                statistics: &stats,
+                return_type: field.data_type(),
+                is_distinct: aggr.is_distinct(),
+                exprs: args.as_slice(),
+            };
+            let Some(mut val) = aggr.fun().value_from_stats(&stats_args) else {
+                return Ok(None);
+            };
+            if val.data_type() != *field.data_type() {
+                let lossless_str_or_bin = matches!(
+                    (val.data_type(), field.data_type()),
+                    (
+                        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+                        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                    ) | (
+                        DataType::Binary | DataType::LargeBinary | DataType::BinaryView,
+                        DataType::Binary | DataType::LargeBinary | DataType::BinaryView
+                    )
+                );
+                if lossless_str_or_bin {
+                    let Ok(casted) = val.cast_to(field.data_type()) else {
+                        return Ok(None);
+                    };
+                    val = casted;
+                } else {
+                    return Ok(None);
+                }
+            }
+            if val.is_null() && !field.is_nullable() {
+                return Ok(None);
+            }
+            columns.push(val.to_array_of_size(1)?);
+            fields.push(field);
+        }
+
+        let agg_schema = Arc::new(Schema::new_with_metadata(
+            fields,
+            open.schema.metadata().clone(),
+        ));
+        let batch = RecordBatch::try_new(Arc::clone(&agg_schema), columns)?;
+        let (result_operators, result_schema) = match self
+            .lower_operators(post_nodes.to_vec(), Arc::clone(&agg_schema))
+            .await?
+        {
+            Ok(v) => v,
+            Err(reason) => return Ok(Some(Err(reason))),
+        };
+        Ok(Some(Ok(LoweredNode::Open(Box::new(OpenPipeline {
+            source: Source::MetadataValues(MetadataValuesSource {
+                table: parquet_scan.table.clone(),
+                batch,
+                schema: agg_schema,
+            }),
+            parquet_scan_meta: None,
+            operators: result_operators,
+            schema: result_schema,
+            ordering: None,
+        })))))
+    }
+
     async fn lower_aggregate_plan(
         &mut self,
         aggregate: &Aggregate,
@@ -1843,6 +2271,13 @@ impl DagBuilder<'_, '_> {
                 }
             }
         };
+        #[cfg(feature = "parquet")]
+        if let Some(folded) = self
+            .try_fold_parquet_metadata_aggregate(aggregate, &open, &post_nodes)
+            .await?
+        {
+            return Ok(folded);
+        }
         self.optimize_open_pipeline(
             &mut open,
             OpenOptimizeHint {
@@ -2303,6 +2738,77 @@ impl DagBuilder<'_, '_> {
                     let (skip, fetch) =
                         combine_limit(combined_skip, combined_fetch, 0, sort.fetch);
                     return self.lower_sort_plan(sort, skip, fetch, all_post).await;
+                }
+                LogicalPlan::Distinct(distinct) if combined_fetch.is_some() => {
+                    let fetch = combined_fetch.unwrap();
+                    if let Some(target) = combined_skip.checked_add(fetch)
+                        && target <= MAX_LIMITED_DISTINCT_TARGET
+                    {
+                        let mut all_post = post_nodes;
+                        all_post.extend(between_projections);
+                        all_post.extend(projs);
+                        return self
+                            .lower_limited_distinct_plan(
+                                distinct,
+                                combined_skip,
+                                fetch,
+                                all_post,
+                            )
+                            .await;
+                    }
+                    let mut all_post = post_nodes;
+                    all_post.extend(between_projections);
+                    break (cur_limit.input.as_ref(), all_post);
+                }
+                LogicalPlan::Aggregate(aggregate)
+                    if combined_fetch.is_some() && !aggregate.group_expr.is_empty() =>
+                {
+                    let fetch = combined_fetch.unwrap();
+                    if let Some(target) = combined_skip.checked_add(fetch) {
+                        if aggregate.aggr_expr.is_empty()
+                            && target <= MAX_LIMITED_DISTINCT_TARGET
+                        {
+                            let mut all_post = post_nodes;
+                            all_post.extend(between_projections);
+                            all_post.extend(projs);
+                            return self
+                                .lower_limited_distinct_aggregate_plan(
+                                    aggregate,
+                                    combined_skip,
+                                    fetch,
+                                    all_post,
+                                )
+                                .await;
+                        }
+                        if !aggregate.aggr_expr.is_empty()
+                            && (fetch == 0 || target <= MAX_LIMITED_AGG_TARGET)
+                        {
+                            let group_fields = &aggregate.schema.as_arrow().fields()
+                                [..aggregate.group_expr.len()];
+                            let logical_group_schema =
+                                Arc::new(Schema::new(group_fields.to_vec()));
+                            if fetch == 0
+                                || aggregate::can_freeze_group_schema(
+                                    &logical_group_schema,
+                                )
+                            {
+                                let mut all_post = post_nodes;
+                                all_post.extend(between_projections);
+                                all_post.extend(projs);
+                                return self
+                                    .lower_limited_aggregate_plan(
+                                        aggregate,
+                                        combined_skip,
+                                        fetch,
+                                        all_post,
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
+                    let mut all_post = post_nodes;
+                    all_post.extend(between_projections);
+                    break (cur_limit.input.as_ref(), all_post);
                 }
                 LogicalPlan::TableScan(scan) => {
                     // Fold scan.skip/scan.fetch into the enclosing Limit so scan+LIMIT

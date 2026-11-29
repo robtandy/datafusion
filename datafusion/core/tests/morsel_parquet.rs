@@ -5391,3 +5391,298 @@ async fn topn_dynamic_threshold_single_file_overlapping_rgs_keeps_row_filter_con
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parquet_exact_metadata_statistics_folding() -> Result<()> {
+    use arrow::array::{Date32Array, Float64Array, UInt16Array};
+    use datafusion::execution::SessionStateBuilder;
+    use datafusion::morsel::MorselQueryPlanner;
+    use parquet::file::properties::EnabledStatistics;
+    use std::num::NonZeroUsize;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("nullable_i", DataType::Int32, true),
+        Field::new("all_null", DataType::Int32, true),
+        Field::new("event_date_u16", DataType::UInt16, false),
+        Field::new("d32", DataType::Date32, true),
+        Field::new("short_str", DataType::Utf8, true),
+        Field::new("long_str", DataType::Utf8, true),
+        Field::new("f_nan", DataType::Float64, true),
+    ]));
+
+    let make_batches = || -> Result<Vec<RecordBatch>> {
+        let b1 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![10, 20, 30, 40])),
+                Arc::new(Int32Array::from(vec![Some(5), None, Some(-3), Some(12)])),
+                Arc::new(Int32Array::from(vec![None, None, None, None])),
+                Arc::new(UInt16Array::from(vec![15888, 15890, 15900, 15895])),
+                Arc::new(Date32Array::from(vec![
+                    Some(15888),
+                    None,
+                    Some(15900),
+                    Some(15895),
+                ])),
+                Arc::new(StringArray::from(vec![
+                    Some("beta"),
+                    None,
+                    Some("alpha"),
+                    Some("gamma"),
+                ])),
+                Arc::new(StringArray::from(vec![
+                    Some("prefix_aaaa_0001"),
+                    Some("prefix_bbbb_0002"),
+                    Some("prefix_cccc_0003"),
+                    Some("prefix_dddd_0004"),
+                ])),
+                Arc::new(Float64Array::from(vec![
+                    Some(1.0),
+                    Some(f64::NAN),
+                    None,
+                    Some(2.5),
+                ])),
+            ],
+        )?;
+        let b2 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![50, 60, 70])),
+                Arc::new(Int32Array::from(vec![Some(99), Some(0), None])),
+                Arc::new(Int32Array::from(vec![None, None, None])),
+                Arc::new(UInt16Array::from(vec![15917, 15905, 15889])),
+                Arc::new(Date32Array::from(vec![Some(15917), Some(15905), None])),
+                Arc::new(StringArray::from(vec![Some("omega"), Some("delta"), None])),
+                Arc::new(StringArray::from(vec![
+                    Some("prefix_xxxx_9997"),
+                    Some("prefix_yyyy_9998"),
+                    Some("prefix_zzzz_9999"),
+                ])),
+                Arc::new(Float64Array::from(vec![Some(-4.0), Some(3.0), Some(0.5)])),
+            ],
+        )?;
+        Ok(vec![b1, b2])
+    };
+    let batches = make_batches()?;
+
+    // 1. Exact statistics directory (2 files, 2 RGs).
+    let exact_dir = TempDir::new()?;
+    for (idx, b) in batches.iter().enumerate() {
+        let f = File::create(exact_dir.path().join(format!("part_{idx}.parquet")))?;
+        let mut w = ArrowWriter::try_new(f, Arc::clone(&schema), None)?;
+        w.write(b)?;
+        w.close()?;
+    }
+
+    // 2. Empty Parquet file (0 rows).
+    let empty_file_dir = TempDir::new()?;
+    {
+        let f = File::create(empty_file_dir.path().join("empty.parquet"))?;
+        let mut w = ArrowWriter::try_new(f, Arc::clone(&schema), None)?;
+        w.write(&RecordBatch::new_empty(Arc::clone(&schema)))?;
+        w.close()?;
+    }
+
+    // 3. Disabled column statistics (EnabledStatistics::None): footer num_rows is
+    //    still exact for COUNT(*), while column min/max/null_count are absent.
+    let no_stats_dir = TempDir::new()?;
+    for (idx, b) in batches.iter().enumerate() {
+        let f = File::create(no_stats_dir.path().join(format!("part_{idx}.parquet")))?;
+        let props = WriterProperties::builder()
+            .set_statistics_enabled(EnabledStatistics::None)
+            .build();
+        let mut w = ArrowWriter::try_new(f, Arc::clone(&schema), Some(props))?;
+        w.write(b)?;
+        w.close()?;
+    }
+
+    // 4. Truncated string statistics (min_is_exact = false, max_is_exact = false).
+    let trunc_dir = TempDir::new()?;
+    for (idx, b) in batches.iter().enumerate() {
+        let f = File::create(trunc_dir.path().join(format!("part_{idx}.parquet")))?;
+        let props = WriterProperties::builder()
+            .set_statistics_truncate_length(Some(4))
+            .build();
+        let mut w = ArrowWriter::try_new(f, Arc::clone(&schema), Some(props))?;
+        w.write(b)?;
+        w.close()?;
+    }
+
+    let exact_path = exact_dir.path().to_str().unwrap().to_owned();
+    let empty_path = empty_file_dir.path().to_str().unwrap().to_owned();
+    let no_stats_path = no_stats_dir.path().to_str().unwrap().to_owned();
+    let trunc_path = trunc_dir.path().to_str().unwrap().to_owned();
+    let make_ctx = |mode: &'static str, collect_stats: bool| {
+        let exact_path = exact_path.clone();
+        let empty_path = empty_path.clone();
+        let no_stats_path = no_stats_path.clone();
+        let trunc_path = trunc_path.clone();
+        async move {
+            let mut cfg = SessionConfig::new().with_target_partitions(4);
+            cfg.options_mut().execution.collect_statistics = collect_stats;
+            cfg.options_mut().execution.parquet.pushdown_filters = true;
+            let ctx = if mode == "off" {
+                SessionContext::new_with_config(cfg)
+            } else {
+                let state = SessionStateBuilder::new_with_default_features()
+                    .with_config(cfg)
+                    .with_query_planner(Arc::new(MorselQueryPlanner::new(
+                        NonZeroUsize::new(4).unwrap(),
+                    )))
+                    .build();
+                let c = SessionContext::new_with_state(state);
+                c.sql(&format!("SET datafusion.execution.morsel_mode = '{mode}'"))
+                    .await?;
+                c
+            };
+            ctx.register_parquet("exact_t", &exact_path, ParquetReadOptions::default())
+                .await?;
+            ctx.register_parquet("empty_t", &empty_path, ParquetReadOptions::default())
+                .await?;
+            ctx.register_parquet(
+                "no_stats_t",
+                &no_stats_path,
+                ParquetReadOptions::default(),
+            )
+            .await?;
+            ctx.register_parquet("trunc_t", &trunc_path, ParquetReadOptions::default())
+                .await?;
+            // View matching ClickBench's `hits` EventDate CAST(CAST(u16 AS Int32) AS Date32).
+            ctx.sql(
+                "CREATE VIEW hits_view AS \
+                 SELECT id, nullable_i, CAST(CAST(event_date_u16 AS INT) AS DATE) AS event_date \
+                 FROM exact_t",
+            )
+            .await?;
+            Ok::<_, datafusion::error::DataFusionError>(ctx)
+        }
+    };
+
+    let stock = make_ctx("off", true).await?;
+    let stock_no_collect = make_ctx("off", false).await?;
+    let native = make_ctx("required", true).await?;
+    let native_no_collect = make_ctx("required", false).await?;
+
+    // A. Queries that MUST fold to `MetadataValues` with 0 RGs claimed and exact parity.
+    for sql in [
+        "SELECT COUNT(*) FROM exact_t",
+        "SELECT COUNT(id), COUNT(nullable_i), COUNT(all_null), COUNT(f_nan) FROM exact_t",
+        "SELECT MIN(id), MAX(id), MIN(nullable_i), MAX(nullable_i), MIN(d32), MAX(d32), MIN(short_str), MAX(short_str) FROM exact_t",
+        "SELECT MIN(event_date), MAX(event_date) FROM hits_view",
+        "SELECT COUNT(*), COUNT(nullable_i), MIN(id), MAX(id) FROM exact_t",
+        "SELECT COUNT(*) + 10 AS n10 FROM exact_t",
+        "SELECT COUNT(*) FROM exact_t HAVING COUNT(*) > 5",
+        "SELECT COUNT(*) FROM exact_t HAVING COUNT(*) > 1000",
+        "SELECT COUNT(*) FROM no_stats_t",
+        "SELECT COUNT(*), COUNT(id), COUNT(nullable_i), MIN(id), MAX(id), MIN(d32), MAX(short_str) FROM empty_t",
+    ] {
+        let expected = stock.sql(sql).await?.collect().await?;
+        let plan = native.sql(sql).await?.create_physical_plan().await?;
+        let display = displayable(plan.as_ref()).indent(false).to_string();
+        assert!(
+            display.contains("MorselExec:") && display.contains("MetadataValues["),
+            "expected MetadataValues folding for `{sql}`, got:\n{display}"
+        );
+        let (actual, concurrent) = tokio::try_join!(
+            collect(Arc::clone(&plan), native.task_ctx()),
+            collect(Arc::clone(&plan), native.task_ctx()),
+        )?;
+        assert_eq!(
+            batches_to_sort_string(&actual),
+            batches_to_sort_string(&expected),
+            "parity mismatch for `{sql}`"
+        );
+        if let (Some(a), Some(e)) = (actual.first(), expected.first()) {
+            let a_types: Vec<_> = a
+                .schema()
+                .fields()
+                .iter()
+                .map(|f| (f.name().clone(), f.data_type().clone()))
+                .collect();
+            let e_types: Vec<_> = e
+                .schema()
+                .fields()
+                .iter()
+                .map(|f| (f.name().clone(), f.data_type().clone()))
+                .collect();
+            assert_eq!(a_types, e_types, "schema name/type mismatch for `{sql}`");
+        }
+        assert_eq!(actual, concurrent, "concurrent mismatch for `{sql}`");
+        assert_eq!(
+            metric(plan.as_ref(), "parquet_morsels_claimed"),
+            0,
+            "metadata-folded query must claim 0 RGs: `{sql}`"
+        );
+        assert_eq!(
+            metric(plan.as_ref(), "bytes_scanned"),
+            0,
+            "metadata-folded query must scan 0 bytes: `{sql}`"
+        );
+    }
+
+    // B. Queries with inexact/absent stats, all-NULL MIN/MAX, NaN float MIN/MAX,
+    //    or WHERE filters MUST fall back cleanly to full native Parquet scan (still
+    //    strictly `MorselExec:` in `morsel_mode = required`!) with exact parity.
+    for sql in [
+        "SELECT COUNT(nullable_i) FROM no_stats_t",
+        "SELECT MIN(id), MAX(id) FROM no_stats_t",
+        "SELECT MIN(long_str), MAX(long_str) FROM trunc_t",
+        "SELECT MIN(all_null), MAX(all_null) FROM exact_t",
+        "SELECT COUNT(*), MIN(id), MAX(id) FROM exact_t WHERE id > 20",
+    ] {
+        let expected = stock.sql(sql).await?.collect().await?;
+        let plan = native.sql(sql).await?.create_physical_plan().await?;
+        let display = displayable(plan.as_ref()).indent(false).to_string();
+        assert!(
+            display.contains("MorselExec:") && display.contains("NativeParquet["),
+            "expected NativeParquet fallback for `{sql}`, got:\n{display}"
+        );
+        let actual = collect(Arc::clone(&plan), native.task_ctx()).await?;
+        assert_eq!(actual, expected, "parity mismatch for fallback `{sql}`");
+        assert!(
+            metric(plan.as_ref(), "parquet_morsels_claimed") > 0,
+            "expected > 0 RGs claimed on native scan fallback `{sql}`"
+        );
+    }
+
+    // Floating-point MIN/MAX with NaN must fall back to full native scan
+    // (Parquet min/max stats exclude NaN) and match the true scan answer.
+    {
+        let sql = "SELECT MIN(f_nan), MAX(f_nan) FROM exact_t";
+        let expected = stock_no_collect.sql(sql).await?.collect().await?;
+        let plan = native.sql(sql).await?.create_physical_plan().await?;
+        let display = displayable(plan.as_ref()).indent(false).to_string();
+        assert!(
+            display.contains("MorselExec:") && display.contains("NativeParquet["),
+            "expected NativeParquet fallback for float MIN/MAX, got:\n{display}"
+        );
+        let actual = collect(Arc::clone(&plan), native.task_ctx()).await?;
+        assert_eq!(actual, expected, "NaN float MIN/MAX scan mismatch");
+        assert!(metric(plan.as_ref(), "parquet_morsels_claimed") > 0);
+    }
+
+    // C. When `collect_statistics = false`, unfiltered COUNT(*) and MIN/MAX fall
+    //    back to full native scan without folding.
+    for sql in [
+        "SELECT COUNT(*) FROM exact_t",
+        "SELECT MIN(id), MAX(id) FROM exact_t",
+    ] {
+        let expected = stock_no_collect.sql(sql).await?.collect().await?;
+        let plan = native_no_collect
+            .sql(sql)
+            .await?
+            .create_physical_plan()
+            .await?;
+        let display = displayable(plan.as_ref()).indent(false).to_string();
+        assert!(
+            display.contains("MorselExec:") && display.contains("NativeParquet["),
+            "expected NativeParquet when collect_statistics=false for `{sql}`, got:\n{display}"
+        );
+        let actual = collect(Arc::clone(&plan), native_no_collect.task_ctx()).await?;
+        assert_eq!(actual, expected);
+        assert!(metric(plan.as_ref(), "parquet_morsels_claimed") > 0);
+    }
+
+    Ok(())
+}

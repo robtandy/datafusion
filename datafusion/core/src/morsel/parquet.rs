@@ -14,8 +14,8 @@ use datafusion_catalog::{ScanArgs, TableProvider};
 use datafusion_common::stats::Precision;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{
-    DFSchema, NullEquality, Result, ScalarValue, Statistics, internal_datafusion_err,
-    internal_err,
+    ColumnStatistics, DFSchema, NullEquality, Result, ScalarValue, Statistics,
+    internal_datafusion_err, internal_err,
 };
 use datafusion_common_runtime::JoinSet;
 use datafusion_datasource::PartitionedFile;
@@ -35,7 +35,9 @@ use datafusion_execution::TaskContext;
 use datafusion_expr::expr_rewriter::unnormalize_cols;
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion_expr::{Expr, Operator as ExprOperator, TableScan};
-use datafusion_physical_expr::expressions::{BinaryExpr, Column, Literal};
+use datafusion_physical_expr::expressions::{
+    BinaryExpr, Column, DynamicFilterPhysicalExpr, Literal,
+};
 use datafusion_physical_expr::projection::ProjectionExprs;
 use datafusion_physical_expr::scalar_subquery::ScalarSubqueryExpr;
 use datafusion_physical_expr::utils::{
@@ -56,6 +58,7 @@ use futures::StreamExt;
 use crate::datasource::listing::ListingTable;
 
 use super::adaptive_filter::{self, CompiledFilter};
+use super::aggregate::SharedLimitedDistinct;
 use super::dag::{ScalarSubqueryState, StageSpec, count_dag_stage_refs};
 use super::hash_join::{JoinOutputCol, KeyKind, ProbeJoinKind};
 use super::join_filter::{
@@ -101,6 +104,13 @@ pub(in crate::morsel) struct BulkFilterPlan {
     pub(in crate::morsel) output_schema: SchemaRef,
 }
 
+#[derive(Debug, Clone)]
+pub(in crate::morsel) struct FrozenGroupFilterBinding {
+    pub(in crate::morsel) group_key_idx: usize,
+    pub(in crate::morsel) scan_column: Column,
+    pub(in crate::morsel) scan_schema: SchemaRef,
+}
+
 #[derive(Debug)]
 pub(super) struct ParquetScan {
     pub(super) table: String,
@@ -112,6 +122,7 @@ pub(super) struct ParquetScan {
     bulk_scan_plan: Option<BulkScanPlan>,
     dynamic_join_filters: Vec<JoinFilterBinding>,
     dynamic_topn_filter: Option<Box<TopNFilterBinding>>,
+    dynamic_frozen_group_filter: Option<Box<FrozenGroupFilterBinding>>,
     pub(super) metrics: ExecutionPlanMetricsSet,
 }
 
@@ -167,6 +178,7 @@ impl ParquetScan {
             bulk_scan_plan: None,
             dynamic_join_filters: Vec::new(),
             dynamic_topn_filter: None,
+            dynamic_frozen_group_filter: None,
             metrics: ExecutionPlanMetricsSet::new(),
         };
         if source.schema.as_ref() != scan.projected_schema.as_arrow() {
@@ -563,6 +575,52 @@ impl ParquetScan {
         self.config
             .as_ref()
             .map_or(&self.schema, |c| c.file_schema())
+    }
+
+    /// Return projected scan statistics only when this scan is completely
+    /// unfiltered and `collect_statistics` is enabled.
+    pub(super) fn exact_statistics(
+        &self,
+        collect_statistics: bool,
+    ) -> Result<Option<Statistics>> {
+        if !collect_statistics
+            || self.pushed_predicate().is_some()
+            || !self.dynamic_join_filters.is_empty()
+            || self.dynamic_topn_filter.is_some()
+            || self.dynamic_frozen_group_filter.is_some()
+        {
+            return Ok(None);
+        }
+        let Some(config) = &self.config else {
+            let column_statistics = self
+                .schema
+                .fields()
+                .iter()
+                .map(|_| ColumnStatistics {
+                    null_count: Precision::Exact(0),
+                    max_value: Precision::Absent,
+                    min_value: Precision::Absent,
+                    sum_value: Precision::Absent,
+                    distinct_count: Precision::Exact(0),
+                    byte_size: Precision::Exact(0),
+                })
+                .collect();
+            return Ok(Some(Statistics {
+                num_rows: Precision::Exact(0),
+                total_byte_size: Precision::Exact(0),
+                column_statistics,
+            }));
+        };
+        if config.file_source().filter().is_some() {
+            return Ok(None);
+        }
+        let mut stats = (*config.partition_statistics(None)?).clone();
+        if stats.num_rows == Precision::Exact(0) {
+            for col in &mut stats.column_statistics {
+                col.null_count = Precision::Exact(0);
+            }
+        }
+        Ok(Some(stats))
     }
 
     /// Return Parquet statistics for this scan, fetching cached footer
@@ -1257,6 +1315,21 @@ impl ParquetScan {
         self.dynamic_topn_filter.as_deref()
     }
 
+    pub(super) fn set_dynamic_frozen_group_filter(
+        &mut self,
+        binding: FrozenGroupFilterBinding,
+    ) {
+        if self.config.is_some() && !self.files.is_empty() {
+            self.dynamic_frozen_group_filter = Some(Box::new(binding));
+        }
+    }
+
+    pub(super) fn dynamic_frozen_group_filter(
+        &self,
+    ) -> Option<&FrozenGroupFilterBinding> {
+        self.dynamic_frozen_group_filter.as_deref()
+    }
+
     #[expect(clippy::too_many_arguments)]
     pub(super) fn start(
         &self,
@@ -1267,6 +1340,8 @@ impl ParquetScan {
         published_filters: &HashMap<usize, Arc<DynamicJoinFilterData>>,
         keep_dynamic_preds_in_bulk: bool,
         dynamic_topn_threshold: Option<Arc<SharedTopNThreshold>>,
+        dynamic_frozen_group_filter: Option<Arc<DynamicFilterPhysicalExpr>>,
+        limited_distinct_seed: Option<Arc<SharedLimitedDistinct>>,
     ) -> Result<ReadyReaders> {
         let read_ahead = workers.get().min(MAX_READ_AHEAD);
         let claimed_counter =
@@ -1378,6 +1453,59 @@ impl ParquetScan {
                 runtime_config_owned = Some(updated_cfg);
             }
         }
+        let mut has_dynamic_frozen_group_filter = false;
+        let mut frozen_filter_rf_enabled = false;
+        if let Some(frozen_expr) = dynamic_frozen_group_filter {
+            // Only pay RowFilter overhead for the frozen IN hint when there is
+            // a variable-length or wide non-predicate payload column to skip
+            // (e.g. `SearchPhrase` in q17). For single-column or narrow
+            // fixed-width scans (e.g. `RegionID` + `ResolutionWidth`), keep
+            // `pushdown_filters = false` so RowGroupPruner still prunes while
+            // decoding stays on the fast plain BulkDecode path.
+            let frozen_filter_benefits_rf =
+                self.dynamic_frozen_group_filter.as_ref().is_some_and(|b| {
+                    let pred_name = b.scan_column.name();
+                    let mut non_pred_cols = 0usize;
+                    let mut has_varlen = false;
+                    let mut fixed_bytes = 0usize;
+                    for field in self.schema.fields() {
+                        if field.name() == pred_name {
+                            continue;
+                        }
+                        non_pred_cols += 1;
+                        match fixed_type_byte_width(field.data_type()) {
+                            Some(w) => fixed_bytes += w,
+                            None => has_varlen = true,
+                        }
+                    }
+                    has_varlen || non_pred_cols >= 4 || fixed_bytes > 16
+                });
+            let enable_rf = self.pushdown_filters
+                && (self.bulk_scan_plan.is_some() || frozen_filter_benefits_rf);
+            let mut runtime_opts = context.session_config().options().as_ref().clone();
+            runtime_opts.execution.parquet.pushdown_filters = enable_rf;
+            let current_cfg = runtime_config_owned.as_ref().unwrap_or(base_config);
+            let update = current_cfg.try_pushdown_filters(
+                vec![frozen_expr as Arc<dyn PhysicalExpr>],
+                &runtime_opts,
+            )?;
+            if let Some(updated) = update.updated_node {
+                let updated_cfg = updated
+                    .downcast_ref::<FileScanConfig>()
+                    .ok_or_else(|| {
+                        internal_datafusion_err!(
+                            "Expected FileScanConfig from dynamic frozen-group filter pushdown"
+                        )
+                    })?
+                    .clone();
+                has_dynamic_frozen_group_filter = true;
+                frozen_filter_rf_enabled = enable_rf;
+                MetricBuilder::new(&self.metrics)
+                    .counter("frozen_group_dynamic_filters_pushed", 0)
+                    .add(1);
+                runtime_config_owned = Some(updated_cfg);
+            }
+        }
         let config = runtime_config_owned.as_ref().unwrap_or(base_config);
         let parquet = config
             .file_source()
@@ -1388,7 +1516,9 @@ impl ParquetScan {
         let has_pushed_filter = parquet.exact_filter().is_some();
         let can_adapt = has_pushed_filter
             && self.pushdown_filters
-            && (self.bulk_scan_plan.is_some() || pushed_dynamic_filter);
+            && (self.bulk_scan_plan.is_some()
+                || pushed_dynamic_filter
+                || frozen_filter_rf_enabled);
 
         let row_filter_skip = if self.pushdown_filters && !pushed_dynamic_preds.is_empty()
         {
@@ -1473,6 +1603,7 @@ impl ParquetScan {
                     ));
             let force_bulk_static = !pushed_dynamic_filter
                 && !has_dynamic_topn_filter
+                && !has_dynamic_frozen_group_filter
                 && !prefer_rf_wave1
                 && !wide_non_pred_payload
                 && self.should_force_bulk_narrow_static_payload(parquet);
@@ -1506,6 +1637,7 @@ impl ParquetScan {
             && !is_force_bulk
             && (wide_non_pred_payload
                 || topn_has_non_pred_payload
+                || frozen_filter_rf_enabled
                 || (pushed_dynamic_filter
                     && self.has_selective_dynamic_bloom(parquet, published_filters)));
 
@@ -1580,6 +1712,15 @@ impl ParquetScan {
         }
         let topn_seed_threshold =
             use_seed_gate.then_some(dynamic_topn_threshold).flatten();
+        let use_ld_seed = !split_enabled
+            && limited_distinct_seed
+                .as_ref()
+                .is_some_and(|ld| !ld.is_seed_released());
+        if !use_ld_seed && let Some(ld) = &limited_distinct_seed {
+            ld.release_seed();
+        }
+        let limited_distinct_seed =
+            use_ld_seed.then_some(limited_distinct_seed).flatten();
         let work = Arc::new(FileWork {
             morselizer: parquet.create_adaptive_buffered_morselizer(
                 config,
@@ -1591,6 +1732,7 @@ impl ParquetScan {
             publish,
             measurement: measurement.cloned(),
             topn_threshold: topn_seed_threshold,
+            limited_distinct_seed,
             seed_lanes,
             has_custom_reader_factory,
         });
@@ -1759,6 +1901,7 @@ fn build_redundant_dynamic_range_skip(
 fn source_schema(source: &Source) -> SchemaRef {
     match source {
         Source::Memory(m) => Arc::clone(&m.schema),
+        Source::MetadataValues(m) => Arc::clone(&m.schema),
         Source::Parquet(p) => Arc::clone(&p.schema),
         Source::Stage(s) => Arc::clone(&s.schema),
     }
@@ -1941,6 +2084,122 @@ fn bind_pipeline_dynamic_topn_filter(pipeline: &mut Pipeline) -> Result<()> {
     Ok(())
 }
 
+/// Maximum number of frozen groups for which a dynamic `IN (...)` predicate is
+/// pushed back into `NativeParquet`.
+const FROZEN_DYNAMIC_FILTER_MAX_GROUPS: usize = 64;
+
+/// Bind dynamic frozen-group `IN (...)` filter pushdown across the DAG whenever
+/// a `LimitedAggregateSink` sits directly over a native `ParquetScan` (optionally
+/// through pass-through `Filter` / `Projection` operators).
+pub(super) fn bind_dag_dynamic_frozen_group_filters(
+    stages: &mut [StageSpec],
+    root_pipeline: &mut Pipeline,
+) -> Result<()> {
+    bind_pipeline_dynamic_frozen_group_filter(root_pipeline)?;
+    for stage in stages {
+        if let Some(pipeline) = Arc::get_mut(&mut stage.pipeline) {
+            bind_pipeline_dynamic_frozen_group_filter(pipeline)?;
+        }
+    }
+    Ok(())
+}
+
+fn bind_pipeline_dynamic_frozen_group_filter(pipeline: &mut Pipeline) -> Result<()> {
+    let Sink::LimitedAggregate { sink, .. } = &pipeline.sink else {
+        return Ok(());
+    };
+    let target = sink.target();
+    if target == 0 || target > FROZEN_DYNAMIC_FILTER_MAX_GROUPS {
+        return Ok(());
+    }
+    let Source::Parquet(pq) = &pipeline.source else {
+        return Ok(());
+    };
+    let Some(config) = &pq.config else {
+        return Ok(());
+    };
+    if pq.files.is_empty() {
+        return Ok(());
+    }
+    // Only push through pass-through Filter / Projection operators (never joins).
+    if pipeline
+        .operators
+        .iter()
+        .any(|op| !matches!(op, Operator::Filter { .. } | Operator::Projection(_)))
+    {
+        return Ok(());
+    }
+
+    let schemas = compute_pipeline_schemas(&pipeline.source, &pipeline.operators)?;
+    let scan_schema = &pq.schema;
+    let file_schema = config.file_schema();
+
+    // Pick the best mapped key column, preferring wider fixed-width non-float
+    // columns (e.g. Int64 UserID over Utf8 SearchPhrase) so Phase-1 RowFilter
+    // decodes a narrow cheap column and skips variable-length payload columns.
+    let mut best: Option<(u8, FrozenGroupFilterBinding)> = None;
+    for (group_key_idx, key_expr) in sink.group_exprs().iter().enumerate() {
+        let Some(col) = remap_column_through_pass_through_ops(
+            key_expr,
+            &pipeline.operators,
+            &schemas,
+        ) else {
+            continue;
+        };
+        let scan_field = scan_schema.field(col.index());
+        let dt = scan_field.data_type();
+        let is_float = matches!(
+            dt,
+            arrow::datatypes::DataType::Float16
+                | arrow::datatypes::DataType::Float32
+                | arrow::datatypes::DataType::Float64
+        );
+        if dt.is_nested() || is_float {
+            continue;
+        }
+        let Ok(file_field) = file_schema.field_with_name(scan_field.name()) else {
+            continue;
+        };
+        if file_field.data_type() != dt {
+            continue;
+        }
+        let score: u8 = match dt {
+            arrow::datatypes::DataType::Int64
+            | arrow::datatypes::DataType::UInt64
+            | arrow::datatypes::DataType::Timestamp(_, _)
+            | arrow::datatypes::DataType::Date64
+            | arrow::datatypes::DataType::Time64(_) => 5,
+            arrow::datatypes::DataType::Int32
+            | arrow::datatypes::DataType::UInt32
+            | arrow::datatypes::DataType::Date32
+            | arrow::datatypes::DataType::Time32(_)
+            | arrow::datatypes::DataType::Decimal128(_, _) => 4,
+            arrow::datatypes::DataType::Int16 | arrow::datatypes::DataType::UInt16 => 3,
+            arrow::datatypes::DataType::Int8 | arrow::datatypes::DataType::UInt8 => 2,
+            arrow::datatypes::DataType::Boolean => 1,
+            _ => 2,
+        };
+        let candidate = FrozenGroupFilterBinding {
+            group_key_idx,
+            scan_column: Column::new(scan_field.name(), col.index()),
+            scan_schema: Arc::clone(scan_schema),
+        };
+        if best
+            .as_ref()
+            .is_none_or(|(best_score, _)| score > *best_score)
+        {
+            best = Some((score, candidate));
+        }
+    }
+
+    if let Some((_, binding)) = best
+        && let Source::Parquet(pq) = &mut pipeline.source
+    {
+        pq.set_dynamic_frozen_group_filter(binding);
+    }
+    Ok(())
+}
+
 fn remap_column_through_pass_through_ops(
     expr: &Arc<dyn PhysicalExpr>,
     operators: &[Operator],
@@ -1990,7 +2249,7 @@ pub(super) fn collect_pipeline_bound_filter_ids(
                 collect_pipeline_bound_filter_ids(&spec.pipeline, stages, out);
             }
         }
-        Source::Memory(_) => {}
+        Source::Memory(_) | Source::MetadataValues(_) => {}
     }
     for op in &pipeline.operators {
         if let Operator::HashProbe(probe) = op {
@@ -2623,6 +2882,8 @@ fn remap_keys_through_stage_sink(
         Sink::Count { .. }
         | Sink::TopN { .. }
         | Sink::Limit { .. }
+        | Sink::LimitedDistinct { .. }
+        | Sink::LimitedAggregate { .. }
         | Sink::HashJoinBuild(_) => Ok(None),
     }
 }
@@ -2791,6 +3052,7 @@ async fn run_phase2_lane(
     phase2: Phase2Queue,
     measurement: Option<Arc<RunMetrics>>,
 ) -> Result<()> {
+    let mut cancel_rx = phase2.cancel_rx();
     while let Some(Phase2Task {
         mut io,
         permit,
@@ -2798,9 +3060,19 @@ async fn run_phase2_lane(
     }) = phase2.claim().await
     {
         loop {
-            let next = match &measurement {
-                Some(run) => Arc::clone(run).io(io).await?,
-                None => io.await?,
+            if phase2.is_cancelled() {
+                return Ok(());
+            }
+            let io_fut = async {
+                match &measurement {
+                    Some(run) => Arc::clone(run).io(io).await,
+                    None => io.await,
+                }
+            };
+            let next = tokio::select! {
+                biased;
+                _ = cancel_rx.wait_for(|&c| c) => return Ok(()),
+                res = io_fut => res?,
             };
             let Some(mut step) = next.plan()? else {
                 break;
@@ -2849,6 +3121,16 @@ impl Drop for SeedReleaseGuard {
     }
 }
 
+struct LimitedDistinctSeedGuard(Option<Arc<SharedLimitedDistinct>>);
+
+impl Drop for LimitedDistinctSeedGuard {
+    fn drop(&mut self) {
+        if let Some(ld) = self.0.take() {
+            ld.release_seed();
+        }
+    }
+}
+
 struct FileWork {
     morselizer: Box<dyn Morselizer>,
     files: Arc<[PartitionedFile]>,
@@ -2856,6 +3138,7 @@ struct FileWork {
     publish: Publisher,
     measurement: Option<Arc<RunMetrics>>,
     topn_threshold: Option<Arc<SharedTopNThreshold>>,
+    limited_distinct_seed: Option<Arc<SharedLimitedDistinct>>,
     seed_lanes: usize,
     has_custom_reader_factory: bool,
 }
@@ -2864,20 +3147,45 @@ impl FileWork {
     async fn produce(&self, lane_id: usize) -> Result<()> {
         let is_seed_lane = lane_id < self.seed_lanes;
         if !is_seed_lane && let Some(t) = &self.topn_threshold {
-            t.wait_seed_gate().await;
+            let mut cancel_rx = self.publish.cancel_rx();
+            tokio::select! {
+                biased;
+                _ = cancel_rx.wait_for(|&c| c) => return Ok(()),
+                () = t.wait_seed_gate() => {}
+            }
+        }
+        let is_ld_seed_lane = lane_id == 0 && self.limited_distinct_seed.is_some();
+        if lane_id > 0
+            && let Some(ld) = &self.limited_distinct_seed
+        {
+            let mut cancel_rx = self.publish.cancel_rx();
+            tokio::select! {
+                biased;
+                _ = cancel_rx.wait_for(|&c| c) => return Ok(()),
+                () = ld.wait_seed() => {}
+            }
         }
         let _seed_guard =
             is_seed_lane.then(|| SeedReleaseGuard(self.topn_threshold.clone()));
-        while let Some(file) = self.files.get(self.next.fetch_add(1, Ordering::Relaxed)) {
-            let published =
-                self.produce_file(file, is_seed_lane)
-                    .await
-                    .map_err(|error| {
-                        error.context(format!(
-                            "Planning Parquet morsels for {}",
-                            file.object_meta.location
-                        ))
-                    })?;
+        let _ld_seed_guard = is_ld_seed_lane
+            .then(|| LimitedDistinctSeedGuard(self.limited_distinct_seed.clone()));
+        while !self.publish.is_cancelled() {
+            let Some(file) = self.files.get(self.next.fetch_add(1, Ordering::Relaxed))
+            else {
+                break;
+            };
+            let published = self
+                .produce_file(file, is_seed_lane, is_ld_seed_lane)
+                .await
+                .map_err(|error| {
+                    error.context(format!(
+                        "Planning Parquet morsels for {}",
+                        file.object_meta.location
+                    ))
+                })?;
+            if self.publish.is_cancelled() {
+                break;
+            }
             if is_seed_lane
                 && !published
                 && let Some(t) = &self.topn_threshold
@@ -2895,24 +3203,45 @@ impl FileWork {
         &self,
         file: &PartitionedFile,
         is_seed_lane: bool,
+        is_ld_seed_lane: bool,
     ) -> Result<bool> {
+        let mut cancel_rx = self.publish.cancel_rx();
         let mut planner = self.morselizer.plan_file(file.clone())?;
         let mut published_any = false;
-        while let Some(mut step) = planner.plan()? {
+        while !self.publish.is_cancelled() {
+            let Some(mut step) = planner.plan()? else {
+                break;
+            };
             let mut morsels = step.take_morsels();
             let mut ready = step.take_ready_planners();
             let pending = step.take_pending_planner();
             if ready.len() == 2 && morsels.is_empty() && pending.is_none() {
                 let rg_filter = ready.pop().unwrap();
                 let file_continuation = ready.pop().unwrap();
-                self.publish.send_filter(rg_filter).await;
+                if !self.publish.send_filter(rg_filter).await {
+                    return Ok(published_any);
+                }
                 published_any = true;
+                if is_ld_seed_lane
+                    && !self.has_custom_reader_factory
+                    && let Some(ld) = &self.limited_distinct_seed
+                {
+                    tokio::select! {
+                        biased;
+                        _ = cancel_rx.wait_for(|&c| c) => return Ok(published_any),
+                        () = ld.wait_seed() => {}
+                    }
+                }
                 if is_seed_lane
                     && !self.has_custom_reader_factory
                     && let Some(t) = &self.topn_threshold
                     && !t.is_seed_released()
                 {
-                    t.wait_seed_gate().await;
+                    tokio::select! {
+                        biased;
+                        _ = cancel_rx.wait_for(|&c| c) => return Ok(published_any),
+                        () = t.wait_seed_gate() => {}
+                    }
                 }
                 planner = file_continuation;
                 continue;
@@ -2923,20 +3252,43 @@ impl FileWork {
                 );
             }
             if let Some(morsel) = morsels.pop() {
-                self.publish.send(morsel).await;
+                if !self.publish.send(morsel).await {
+                    return Ok(published_any);
+                }
                 published_any = true;
+                if is_ld_seed_lane
+                    && !self.has_custom_reader_factory
+                    && let Some(ld) = &self.limited_distinct_seed
+                {
+                    tokio::select! {
+                        biased;
+                        _ = cancel_rx.wait_for(|&c| c) => return Ok(published_any),
+                        () = ld.wait_seed() => {}
+                    }
+                }
                 if is_seed_lane
                     && !self.has_custom_reader_factory
                     && let Some(t) = &self.topn_threshold
                     && !t.is_seed_released()
                 {
-                    t.wait_seed_gate().await;
+                    tokio::select! {
+                        biased;
+                        _ = cancel_rx.wait_for(|&c| c) => return Ok(published_any),
+                        () = t.wait_seed_gate() => {}
+                    }
                 }
             }
             planner = if let Some(io) = pending {
-                match &self.measurement {
-                    Some(run) => Arc::clone(run).io(io).await?,
-                    None => io.await?,
+                let io_fut = async {
+                    match &self.measurement {
+                        Some(run) => Arc::clone(run).io(io).await,
+                        None => io.await,
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    _ = cancel_rx.wait_for(|&c| c) => return Ok(published_any),
+                    res = io_fut => res?,
                 }
             } else if let Some(next) = ready.pop() {
                 next
