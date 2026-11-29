@@ -71,6 +71,7 @@ pub(super) use ready::{ClaimedWork, ReadyReaders};
 use ready::{Phase2Queue, Phase2Task, Publisher};
 
 const MAX_READ_AHEAD: usize = 16;
+const WIDE_NON_PRED_COL_THRESHOLD: usize = 8;
 
 #[derive(Debug, Clone)]
 struct BulkScanPlan {
@@ -1198,6 +1199,27 @@ impl ParquetScan {
         remaining.is_empty() && interval_sel.is_some_and(|sel| sel <= 0.02)
     }
 
+    fn has_wide_non_pred_payload(&self, parquet: &ParquetSource) -> bool {
+        let Some(pred) = parquet.exact_filter() else {
+            return false;
+        };
+        let pred_cols: HashSet<String> = collect_columns(&pred)
+            .into_iter()
+            .map(|c| c.name().to_owned())
+            .collect();
+        if pred_cols.is_empty() {
+            return false;
+        }
+        let non_pred_cols = self
+            .schema
+            .fields()
+            .iter()
+            .filter(|f| !pred_cols.contains(f.name()))
+            .count();
+        non_pred_cols >= WIDE_NON_PRED_COL_THRESHOLD
+            && non_pred_cols >= pred_cols.len().saturating_mul(2)
+    }
+
     pub(super) fn apply_expressions(
         &self,
         f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
@@ -1372,6 +1394,7 @@ impl ParquetScan {
 
         let prefer_rf_wave1 =
             can_adapt && !pushed_dynamic_filter && self.should_prefer_rf_wave1(parquet);
+        let wide_non_pred_payload = can_adapt && self.has_wide_non_pred_payload(parquet);
 
         let mut adaptive_cfg_opt = can_adapt.then(|| {
             context
@@ -1393,6 +1416,7 @@ impl ParquetScan {
                     ));
             let force_bulk_static = !pushed_dynamic_filter
                 && !prefer_rf_wave1
+                && !wide_non_pred_payload
                 && self.should_force_bulk_narrow_static_payload(parquet);
             if force_bulk_dynamic || force_bulk_static {
                 cfg.mode = AdaptiveRowFilterMode::ForceBulk;
@@ -1403,8 +1427,9 @@ impl ParquetScan {
             .is_some_and(|c| c.mode == AdaptiveRowFilterMode::ForceBulk);
         let skip_bulk_probe = can_adapt
             && !is_force_bulk
-            && pushed_dynamic_filter
-            && self.has_selective_dynamic_bloom(parquet, published_filters);
+            && (wide_non_pred_payload
+                || (pushed_dynamic_filter
+                    && self.has_selective_dynamic_bloom(parquet, published_filters)));
 
         let ready_capacity = if has_pushed_filter
             && !is_force_bulk
