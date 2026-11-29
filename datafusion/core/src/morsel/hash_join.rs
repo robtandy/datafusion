@@ -721,7 +721,6 @@ impl HashJoinBuildSink {
         &self.payload_columns
     }
 
-    #[cfg(feature = "parquet")]
     pub(super) fn key_exprs(&self) -> &[Arc<dyn PhysicalExpr>] {
         &self.key_exprs
     }

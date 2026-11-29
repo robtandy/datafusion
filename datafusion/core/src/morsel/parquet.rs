@@ -7,22 +7,28 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use arrow::array::{Array, Int32Array, Int64Array};
 use arrow::datatypes::SchemaRef;
+use arrow::row::{OwnedRow, RowConverter, SortField};
 use datafusion_catalog::{ScanArgs, TableProvider};
+use datafusion_common::stats::Precision;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{
-    DFSchema, NullEquality, Result, ScalarValue, internal_datafusion_err, internal_err,
+    DFSchema, NullEquality, Result, ScalarValue, Statistics, internal_datafusion_err,
+    internal_err,
 };
 use datafusion_common_runtime::JoinSet;
 use datafusion_datasource::PartitionedFile;
 use datafusion_datasource::file::FileSource;
 use datafusion_datasource::file_compression_type::FileCompressionType;
-use datafusion_datasource::file_scan_config::FileScanConfig;
+use datafusion_datasource::file_groups::FileGroup;
+use datafusion_datasource::file_scan_config::{FileScanConfig, FileScanConfigBuilder};
 use datafusion_datasource::morsel::Morselizer;
 use datafusion_datasource::source::{DataSource, DataSourceExec};
 use datafusion_datasource_parquet::{
     AdaptiveRowFilterConfig, AdaptiveRowFilterContext, AdaptiveRowFilterMode,
-    RowFilterSkipPredicate, file_format::ParquetFormat, source::ParquetSource,
+    RowFilterSkipPredicate, file_format::ParquetFormat, metadata::DFParquetMetadata,
+    source::ParquetSource,
 };
 use datafusion_execution::TaskContext;
 use datafusion_expr::expr_rewriter::unnormalize_cols;
@@ -36,10 +42,12 @@ use datafusion_physical_expr::utils::{
 };
 use datafusion_physical_expr::{PhysicalExpr, conjunction, create_physical_expr};
 use datafusion_physical_expr_common::physical_expr::is_volatile;
+use datafusion_physical_plan::ExecutionPlan;
 use datafusion_physical_plan::empty::EmptyExec;
 use datafusion_physical_plan::filter_pushdown::PushedDown;
 use datafusion_physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder};
 use datafusion_session::Session;
+use futures::StreamExt;
 
 use crate::datasource::listing::ListingTable;
 
@@ -549,6 +557,194 @@ impl ParquetScan {
             .map_or(&self.schema, |c| c.file_schema())
     }
 
+    /// Return Parquet statistics for this scan, fetching cached footer
+    /// metadata when `collect_statistics` was disabled during table registration
+    /// (bounded to scans with at most 16 files).
+    pub(super) async fn effective_statistics(
+        &self,
+        session: &dyn Session,
+    ) -> Option<Statistics> {
+        let config = self.config.as_ref()?;
+        let stats = config.statistics();
+        if stats.num_rows.get_value().is_some() {
+            return Some(stats.clone());
+        }
+        if self.files.is_empty() || self.files.len() > 16 {
+            return None;
+        }
+        let store = session
+            .runtime_env()
+            .object_store(&config.object_store_url)
+            .ok()?;
+        let cache = session
+            .runtime_env()
+            .cache_manager
+            .get_file_metadata_cache();
+        let file_schema = config.file_schema();
+        let mut per_file = Vec::with_capacity(self.files.len());
+        for file in self.files.iter() {
+            let file_stats = DFParquetMetadata::new(&store, &file.object_meta)
+                .with_file_metadata_cache(Some(Arc::clone(&cache)))
+                .fetch_statistics(file_schema)
+                .await
+                .ok()?;
+            per_file.push(file_stats);
+        }
+        Statistics::try_merge_iter(per_file.iter(), file_schema).ok()
+    }
+
+    /// Compute a reliable exact upper bound on the maximum per-key multiplicity
+    /// (join fan-out) for `key_col_names` in this Parquet build scan:
+    /// 1. If Parquet statistics report `Precision::Exact(distinct_count == num_rows)`
+    ///    on any key column, keys are provably unique (`Some(1)`).
+    /// 2. Otherwise, for small dimension builds (`<= 131,072` rows, `<= 16 MiB`,
+    ///    `<= 4` files), read ONLY the key column(s) via `DataSourceExec` and
+    ///    count exact per-key multiplicities, stopping early if any key exceeds
+    ///    `max_allowed`.
+    /// 3. Returns `None` if fan-out exceeds `max_allowed` or cannot be reliably
+    ///    bounded (never approximates distinct count from integer min/max span).
+    pub(super) async fn bound_key_max_multiplicity(
+        &self,
+        session: &dyn Session,
+        stats: &Statistics,
+        key_col_names: &[&str],
+        max_allowed: usize,
+    ) -> Option<usize> {
+        const MAX_INSPECT_ROWS: usize = 131_072;
+        const MAX_INSPECT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+        const MAX_INSPECT_FILES: usize = 4;
+
+        let raw_rows = *stats.num_rows.get_value()?;
+        if raw_rows == 0 {
+            return Some(0);
+        }
+        if key_col_names.is_empty() {
+            return None;
+        }
+        let config = self.config.as_ref()?;
+        let file_schema = config.file_schema();
+
+        let mut key_col_indices = Vec::with_capacity(key_col_names.len());
+        for &name in key_col_names {
+            let idx = file_schema.index_of(name).ok()?;
+            key_col_indices.push(idx);
+        }
+
+        // Fast path: exact Parquet distinct_count == num_rows proves uniqueness.
+        if stats.column_statistics.len() == file_schema.fields().len() {
+            for &idx in &key_col_indices {
+                if stats.column_statistics[idx].distinct_count
+                    == Precision::Exact(raw_rows)
+                {
+                    return Some(1);
+                }
+            }
+        }
+
+        // Exact key-column inspection for small dimension builds (e.g. TPC-H
+        // supplier/nation, TPC-DS household_demographics/date_dim).
+        if raw_rows > MAX_INSPECT_ROWS
+            || self.total_file_bytes() > MAX_INSPECT_FILE_BYTES
+            || self.files.is_empty()
+            || self.files.len() > MAX_INSPECT_FILES
+        {
+            return None;
+        }
+
+        let parquet_source = ParquetSource::new(Arc::clone(config.file_schema()));
+        let key_scan_cfg = FileScanConfigBuilder::new(
+            config.object_store_url.clone(),
+            Arc::new(parquet_source),
+        )
+        .with_file_groups(vec![FileGroup::new(self.files.to_vec())])
+        .with_projection_indices(Some(key_col_indices.clone()))
+        .ok()?
+        .build();
+        let exec = DataSourceExec::from_data_source(key_scan_cfg);
+
+        let mut max_mult = 0usize;
+        let single_i64 = key_col_indices.len() == 1
+            && *file_schema.field(key_col_indices[0]).data_type()
+                == arrow::datatypes::DataType::Int64;
+        let single_i32 = key_col_indices.len() == 1
+            && *file_schema.field(key_col_indices[0]).data_type()
+                == arrow::datatypes::DataType::Int32;
+
+        let mut i64_counts: HashMap<i64, usize> = if single_i64 {
+            HashMap::with_capacity(raw_rows.min(65_536))
+        } else {
+            HashMap::new()
+        };
+        let mut i32_counts: HashMap<i32, usize> = if single_i32 {
+            HashMap::with_capacity(raw_rows.min(65_536))
+        } else {
+            HashMap::new()
+        };
+        let mut row_counts: HashMap<OwnedRow, usize> = HashMap::new();
+        let converter = if !single_i64 && !single_i32 {
+            let sort_fields: Vec<SortField> = key_col_indices
+                .iter()
+                .map(|&idx| SortField::new(file_schema.field(idx).data_type().clone()))
+                .collect();
+            Some(RowConverter::new(sort_fields).ok()?)
+        } else {
+            None
+        };
+
+        let mut stream = exec.execute(0, session.task_ctx()).ok()?;
+        while let Some(batch) = stream.next().await {
+            let batch = batch.ok()?;
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            if single_i64 {
+                let arr = batch.column(0).as_any().downcast_ref::<Int64Array>()?;
+                for i in 0..arr.len() {
+                    if arr.is_null(i) {
+                        continue;
+                    }
+                    let c = i64_counts.entry(arr.value(i)).or_insert(0);
+                    *c += 1;
+                    if *c > max_mult {
+                        max_mult = *c;
+                        if max_mult > max_allowed {
+                            return None;
+                        }
+                    }
+                }
+            } else if single_i32 {
+                let arr = batch.column(0).as_any().downcast_ref::<Int32Array>()?;
+                for i in 0..arr.len() {
+                    if arr.is_null(i) {
+                        continue;
+                    }
+                    let c = i32_counts.entry(arr.value(i)).or_insert(0);
+                    *c += 1;
+                    if *c > max_mult {
+                        max_mult = *c;
+                        if max_mult > max_allowed {
+                            return None;
+                        }
+                    }
+                }
+            } else {
+                let conv = converter.as_ref()?;
+                let rows = conv.convert_columns(batch.columns()).ok()?;
+                for row in rows.iter() {
+                    let c = row_counts.entry(row.owned()).or_insert(0);
+                    *c += 1;
+                    if *c > max_mult {
+                        max_mult = *c;
+                        if max_mult > max_allowed {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+        Some(max_mult.max(1))
+    }
+
     /// Estimate selectivity of interval-analyzable conjuncts over this scan's
     /// Parquet footer column statistics (`min`/`max`), returning
     /// `(interval_selectivity, remaining_non_interval_conjuncts)`.
@@ -560,6 +756,27 @@ impl ParquetScan {
     pub(super) fn analyze_interval_selectivity(
         &self,
         extra_predicates: &[Arc<dyn PhysicalExpr>],
+    ) -> (Option<f64>, Vec<Arc<dyn PhysicalExpr>>) {
+        self.analyze_interval_selectivity_inner(None, extra_predicates, false)
+    }
+
+    /// Variant of [`Self::analyze_interval_selectivity`] that accepts explicit
+    /// `stats_override` (e.g. fetched footer metadata) and returns `Some(1.0)`
+    /// when statistics prove a predicate passes all rows (e.g. `ss_amt > 0` on
+    /// strictly positive data).
+    pub(super) fn analyze_interval_selectivity_inclusive(
+        &self,
+        stats_override: Option<&Statistics>,
+        extra_predicates: &[Arc<dyn PhysicalExpr>],
+    ) -> (Option<f64>, Vec<Arc<dyn PhysicalExpr>>) {
+        self.analyze_interval_selectivity_inner(stats_override, extra_predicates, true)
+    }
+
+    fn analyze_interval_selectivity_inner(
+        &self,
+        stats_override: Option<&Statistics>,
+        extra_predicates: &[Arc<dyn PhysicalExpr>],
+        allow_one: bool,
     ) -> (Option<f64>, Vec<Arc<dyn PhysicalExpr>>) {
         let mut all_conjuncts: Vec<Arc<dyn PhysicalExpr>> = Vec::new();
         if let Some(pred) = self.pushed_predicate() {
@@ -585,7 +802,14 @@ impl ParquetScan {
         if all_conjuncts.is_empty() {
             return (None, all_conjuncts);
         }
-        let stats = config.statistics();
+        let owned_stats;
+        let stats = match stats_override {
+            Some(s) => s,
+            None => {
+                owned_stats = config.statistics();
+                &owned_stats
+            }
+        };
         if stats.column_statistics.len() != file_schema.fields().len() {
             return (None, all_conjuncts);
         }
@@ -600,7 +824,22 @@ impl ParquetScan {
                             && cs.max_value.get_value().is_some()
                     })
                 });
-            if cols_have_bounds
+            let is_non_int_equality = allow_one
+                && c.downcast_ref::<BinaryExpr>().is_some_and(|bin| {
+                    *bin.op() == ExprOperator::Eq
+                        && cols.iter().any(|col| {
+                            file_schema.fields().get(col.index()).is_some_and(|f| {
+                                !f.data_type().is_integer()
+                                    && !matches!(
+                                        f.data_type(),
+                                        arrow::datatypes::DataType::Date32
+                                            | arrow::datatypes::DataType::Date64
+                                    )
+                            })
+                        })
+                });
+            if !is_non_int_equality
+                && cols_have_bounds
                 && datafusion_physical_expr::intervals::utils::check_support(
                     c,
                     file_schema,
@@ -628,9 +867,16 @@ impl ParquetScan {
             .ok()
         })
         .and_then(|res| res.selectivity)
-        .filter(|sel| sel.is_finite() && (0.0..1.0).contains(sel));
+        .filter(|sel| {
+            sel.is_finite()
+                && if allow_one {
+                    (0.0..=1.0).contains(sel)
+                } else {
+                    (0.0..1.0).contains(sel)
+                }
+        });
         match selectivity {
-            Some(sel) => (Some(sel.max(1e-6)), other_conjuncts),
+            Some(sel) => (Some(sel.clamp(1e-6, 1.0)), other_conjuncts),
             None => (None, all_conjuncts),
         }
     }
