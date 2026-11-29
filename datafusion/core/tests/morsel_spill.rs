@@ -1775,15 +1775,16 @@ async fn limited_aggregate_spill_before_freeze_and_unfrozen_parity() -> Result<(
     };
 
     // Case 1a (frozen AFTER Phase-1 spill, distinct 3000 > K=1000):
-    // GreedyMemoryPool 4.5 MiB, 1 worker -> worker spills early batches to
-    // SpillContext partition writers, then freezes at 1000 groups, and
+    // FairSpillPool 16 MiB, 4 workers -> per-worker fair share forces Phase-1
+    // spills into SpillContext partition writers, then SharedFrozenGroups
+    // freezes at 1000 groups (charging FrozenKeySet ~6 MiB), and
     // finalize_and_emit must replay finish_partition_writers()!
     {
-        let label = "limited_agg_frozen_after_spill_greedy_4.5mib_1w";
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4608 * 1024));
+        let label = "limited_agg_frozen_after_spill_fair_16mib_4w";
+        let pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(16 * 1024 * 1024));
         let runtime = runtime_with_pool(pool, None)?;
-        let ctx = morsel_context(1, 256, Arc::clone(&runtime))?;
-        ctx.register_table("t", mem_1.clone())?;
+        let ctx = morsel_context(4, 256, Arc::clone(&runtime))?;
+        ctx.register_table("t", mem_4.clone())?;
         let sql = "SELECT k, COUNT(*) AS c, SUM(v) AS s FROM t GROUP BY k LIMIT 1000";
         let plan = ctx.sql(sql).await?.create_physical_plan().await?;
         let plan_str = datafusion_physical_plan::displayable(plan.as_ref())
@@ -1919,6 +1920,130 @@ async fn limited_aggregate_spill_before_freeze_and_unfrozen_parity() -> Result<(
         assert_eq!(frozen_finalizations(plan.as_ref()), 0, "{label}");
         drop(plan);
         wait_zero_leaks(&runtime, label).await;
+    }
+
+    Ok(())
+}
+
+/// Regression test verifying memory-pool enforcement for `LimitedAggregateSink`
+/// (and `COUNT(DISTINCT)` fallback) when disk spilling is disabled:
+/// - `COUNT(DISTINCT ...)` with `GROUP BY ... LIMIT K` falls back to
+///   `AggregateSink` + `Limit` and fails with `ResourcesExhausted` under a tight
+///   pool (instead of growing unbounded with 0 bytes reserved).
+/// - Frozen non-distinct `LimitedAggregateSink` charges `FrozenKeySet`,
+///   `FrozenWorkerState`, and `LimitedAggregateCombiner` reservations and fails
+///   with `ResourcesExhausted` under a tight pool with zero leaks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn limited_aggregate_enforces_memory_limit_without_disk_manager() -> Result<()> {
+    // Case 1: COUNT(DISTINCT ...) under tight GreedyMemoryPool with disk disabled.
+    {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let batch_rows = 4096usize;
+        let num_batches = 64usize; // 262,144 rows, 4 groups -> ~20+ MiB distinct sets
+        let mut batches = Vec::with_capacity(num_batches);
+        for b in 0..num_batches {
+            let base = (b * batch_rows) as i64;
+            let ks: Vec<i64> = (0..batch_rows).map(|i| (i % 4) as i64).collect();
+            let vs: Vec<i64> = (0..batch_rows).map(|i| base + i as i64).collect();
+            batches.push(RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(ks)),
+                    Arc::new(Int64Array::from(vs)),
+                ],
+            )?);
+        }
+        let mem = Arc::new(MemTable::try_new(Arc::clone(&schema), vec![batches])?);
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(2 * 1024 * 1024));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(pool)
+            .with_disk_manager_builder(
+                DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
+            )
+            .build_arc()?;
+        let ctx = morsel_context(2, 4096, Arc::clone(&runtime))?;
+        ctx.register_table("t", mem)?;
+        let sql = "SELECT k, COUNT(DISTINCT v), COUNT(DISTINCT v + 1) FROM t GROUP BY k LIMIT 2";
+        let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+        let plan_str = datafusion_physical_plan::displayable(plan.as_ref())
+            .indent(false)
+            .to_string();
+        assert!(
+            plan_str.contains("MorselExec:")
+                && !plan_str.contains("LimitedAggregateSink"),
+            "COUNT(DISTINCT) should fall back to spillable AggregateSink + Limit, got:\n{plan_str}"
+        );
+        let err = collect(Arc::clone(&plan), ctx.task_ctx()).await.expect_err(
+            "expected ResourcesExhausted for COUNT(DISTINCT) under 2 MiB pool",
+        );
+        assert!(
+            matches!(err, DataFusionError::ResourcesExhausted(_)),
+            "expected ResourcesExhausted, got: {err:?}"
+        );
+        drop(plan);
+        wait_zero_leaks(&runtime, "limited_agg_distinct_oom").await;
+    }
+
+    // Case 2: Frozen non-distinct LimitedAggregateSink under tight GreedyMemoryPool
+    // with disk disabled must charge FrozenKeySet + FrozenWorkerState + combiner
+    // and enforce ResourcesExhausted with zero leaks.
+    {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Utf8, false),
+            Field::new("payload", DataType::Utf8, false),
+        ]));
+        let num_groups = 1000usize;
+        let big_str = "x".repeat(4096);
+        let ks: Vec<String> = (0..num_groups)
+            .map(|i| format!("k_{i:05}_{}", "a".repeat(2048)))
+            .collect();
+        let payloads: Vec<String> = (0..num_groups)
+            .map(|i| format!("p_{i:05}_{big_str}"))
+            .collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(ks)),
+                Arc::new(StringArray::from(payloads)),
+            ],
+        )?;
+        let mem = Arc::new(MemTable::try_new(
+            Arc::clone(&schema),
+            vec![vec![batch.clone()], vec![batch]],
+        )?);
+
+        // 1000 keys * 2 KB + 1000 payloads * 4 KB ~= 6+ MiB -> must OOM under 1 MiB.
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(pool)
+            .with_disk_manager_builder(
+                DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
+            )
+            .build_arc()?;
+        let ctx = morsel_context(2, 256, Arc::clone(&runtime))?;
+        ctx.register_table("t", mem)?;
+        let sql = "SELECT k, MIN(payload), MAX(payload) FROM t GROUP BY k LIMIT 500";
+        let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+        let plan_str = datafusion_physical_plan::displayable(plan.as_ref())
+            .indent(false)
+            .to_string();
+        assert!(
+            plan_str.contains("LimitedAggregateSink"),
+            "expected LimitedAggregateSink, got:\n{plan_str}"
+        );
+        let err = collect(Arc::clone(&plan), ctx.task_ctx()).await.expect_err(
+            "expected ResourcesExhausted for frozen LimitedAggregate under 1 MiB pool",
+        );
+        assert!(
+            matches!(err, DataFusionError::ResourcesExhausted(_)),
+            "expected ResourcesExhausted, got: {err:?}"
+        );
+        drop(plan);
+        wait_zero_leaks(&runtime, "limited_agg_frozen_oom").await;
     }
 
     Ok(())

@@ -2679,7 +2679,90 @@ async fn limited_aggregate_frozen_group_sql_parity_and_dynamic_filter() -> Resul
                     0,
                     "LIMIT 0 must claim 0 RGs"
                 );
+            } else {
+                assert!(
+                    metric(plan.as_ref(), "frozen_group_dynamic_filters_pushed") >= 2,
+                    "expected dynamic IN filter pushed on both runs for `{sql}` (pushdown={pushdown})"
+                );
             }
+        }
+
+        // Disjoint-key-range 20-file x 3-RG = 60-RG Parquet table: dynamic IN
+        // filter must push AND prune row groups (`parquet_morsels_claimed < 60`).
+        {
+            let disjoint_dir = TempDir::new()?;
+            let disjoint_schema = Arc::new(Schema::new(vec![
+                Field::new("uid", DataType::Int64, false),
+                Field::new("phrase", DataType::Utf8, false),
+            ]));
+            let d_files = 20usize;
+            let d_rgs_per_file = 3usize;
+            let d_rows_per_rg = 128usize;
+            let d_total_rgs = d_files * d_rgs_per_file;
+            for f in 0..d_files {
+                let path = disjoint_dir.path().join(format!("d_{f:02}.parquet"));
+                let file = File::create(&path)?;
+                let props = WriterProperties::builder()
+                    .set_max_row_group_row_count(Some(d_rows_per_rg))
+                    .build();
+                let mut writer = ArrowWriter::try_new(
+                    file,
+                    Arc::clone(&disjoint_schema),
+                    Some(props),
+                )?;
+                for rg in 0..d_rgs_per_file {
+                    let base = ((f * d_rgs_per_file + rg) * 1000) as i64;
+                    let uids: Vec<i64> =
+                        (0..d_rows_per_rg).map(|i| base + (i / 2) as i64).collect();
+                    let phrases: Vec<String> = (0..d_rows_per_rg)
+                        .map(|i| format!("p_{}", base + (i / 2) as i64))
+                        .collect();
+                    let batch = RecordBatch::try_new(
+                        Arc::clone(&disjoint_schema),
+                        vec![
+                            Arc::new(Int64Array::from(uids)),
+                            Arc::new(StringArray::from(phrases)),
+                        ],
+                    )?;
+                    writer.write(&batch)?;
+                    writer.flush()?;
+                }
+                writer.close()?;
+            }
+            for ctx in [&stock, &native] {
+                ctx.register_parquet(
+                    "disjoint_t",
+                    disjoint_dir.path().to_str().unwrap(),
+                    ParquetReadOptions::default(),
+                )
+                .await?;
+            }
+            let d_oracle = build_oracle(
+                &stock
+                    .sql("SELECT uid, phrase, COUNT(*) FROM disjoint_t GROUP BY uid, phrase")
+                    .await?
+                    .collect()
+                    .await?,
+                2,
+            )?;
+            let d_sql = "SELECT uid, phrase, COUNT(*) FROM disjoint_t GROUP BY uid, phrase LIMIT 10";
+            let d_plan = physical(&native, d_sql).await?;
+            let d_batches = collect(Arc::clone(&d_plan), native.task_ctx()).await?;
+            let d_actual = build_oracle(&d_batches, 2)?;
+            assert_eq!(d_actual.len(), 10);
+            for (k, v) in &d_actual {
+                assert_eq!(d_oracle.get(k), Some(v));
+            }
+            let pushed = metric(d_plan.as_ref(), "frozen_group_dynamic_filters_pushed");
+            let claimed = metric(d_plan.as_ref(), "parquet_morsels_claimed");
+            assert_eq!(
+                pushed, 1,
+                "expected frozen_group_dynamic_filters_pushed == 1 (pushdown={pushdown})"
+            );
+            assert!(
+                claimed < d_total_rgs,
+                "expected dynamic IN filter to prune disjoint RGs (< {d_total_rgs}), claimed {claimed} (pushdown={pushdown})"
+            );
         }
 
         // Fewer than K distinct groups (unfrozen path) + OFFSET edge cases.

@@ -8001,10 +8001,11 @@ impl LimitedAggregateSink {
             Err(reason) => return Ok(Err(reason)),
         };
         if fetch > 0
-            && !inner
-                .group_schema
-                .as_ref()
-                .is_some_and(can_freeze_group_schema)
+            && (inner.aggr_exprs.iter().any(|a| a.is_distinct())
+                || !inner
+                    .group_schema
+                    .as_ref()
+                    .is_some_and(can_freeze_group_schema))
         {
             return Ok(Ok(None));
         }
@@ -8072,11 +8073,13 @@ impl LimitedAggregateSink {
                 expr,
             }
         });
+        let frozen_reservation = reservation.new_empty();
         Ok(Arc::new(SharedFrozenGroups {
             target: self.target(),
             group_schema,
             can_spill,
             frozen: OnceLock::new(),
+            frozen_reservation: Mutex::new(frozen_reservation),
             candidates: Mutex::new(Some(SharedCandidateKeys {
                 group_values: candidate_gv,
                 scratch_ids: Vec::new(),
@@ -8125,6 +8128,7 @@ impl LimitedAggregateSink {
         spill: Option<SpillContext>,
     ) -> Result<LimitedAggregateCombiner> {
         let sink_spill = spill.clone();
+        let frozen_reservation = reservation.new_empty();
         let unfrozen = self
             .inner
             .new_grouped_state_with_spill(reservation, spill)?;
@@ -8151,6 +8155,7 @@ impl LimitedAggregateSink {
             sink_spill,
             unfrozen,
             frozen_accs: None,
+            frozen_reservation,
             frozen_has_updates: false,
         })
     }
@@ -8399,6 +8404,16 @@ impl FrozenKeySet {
         })
     }
 
+    fn memory_size(&self) -> usize {
+        let key_bytes = arrays_memory_size(&self.key_arrays);
+        let map_bytes = self
+            .key_to_slot
+            .iter()
+            .map(|(k, _)| k.capacity().saturating_add(size_of::<(Vec<u8>, usize)>()))
+            .fold(0usize, usize::saturating_add);
+        key_bytes.saturating_add(map_bytes)
+    }
+
     fn match_key_columns(
         &self,
         key_cols: &[ArrayRef],
@@ -8501,6 +8516,7 @@ pub(super) struct SharedFrozenGroups {
     group_schema: SchemaRef,
     can_spill: bool,
     frozen: OnceLock<Arc<FrozenKeySet>>,
+    frozen_reservation: Mutex<MemoryReservation>,
     candidates: Mutex<Option<SharedCandidateKeys>>,
     #[cfg(feature = "parquet")]
     dynamic_filter: Option<FrozenDynamicFilterState>,
@@ -8516,27 +8532,43 @@ impl SharedFrozenGroups {
         self.frozen.get()
     }
 
-    fn install_frozen(&self, key_arrays: Vec<ArrayRef>) -> Result<Arc<FrozenKeySet>> {
+    fn try_install_frozen(
+        &self,
+        key_arrays: Vec<ArrayRef>,
+    ) -> Result<Option<Arc<FrozenKeySet>>> {
         if let Some(existing) = self.frozen.get() {
-            return Ok(Arc::clone(existing));
+            return Ok(Some(Arc::clone(existing)));
         }
         let frozen = Arc::new(FrozenKeySet::try_new(&self.group_schema, key_arrays)?);
-        if self.frozen.set(Arc::clone(&frozen)).is_ok() {
-            // Drop candidate collector immediately now that the key set is frozen.
-            *self.candidates.lock() = None;
-            #[cfg(feature = "parquet")]
-            if let Some(df) = &self.dynamic_filter {
-                if let Ok(pred) = build_frozen_dynamic_predicate(
-                    &frozen.key_arrays[df.group_key_idx],
-                    &df.scan_column,
-                    &df.scan_schema,
-                ) {
-                    let _ = df.expr.update(pred);
-                }
-                df.expr.mark_complete();
-            }
+        let bytes = frozen.memory_size();
+        let res = self.frozen_reservation.lock();
+        if let Some(existing) = self.frozen.get() {
+            return Ok(Some(Arc::clone(existing)));
         }
-        Ok(Arc::clone(self.frozen.get().expect("frozen set")))
+        // Release candidate keys before reserving the frozen key set so we
+        // do not double-charge during the handoff.
+        *self.candidates.lock() = None;
+        if let Err(err) = res.try_resize(bytes) {
+            if self.can_spill && matches!(err, DataFusionError::ResourcesExhausted(_)) {
+                res.free();
+                return Ok(None);
+            }
+            return Err(err);
+        }
+        let _ = self.frozen.set(Arc::clone(&frozen));
+        drop(res);
+        #[cfg(feature = "parquet")]
+        if let Some(df) = &self.dynamic_filter {
+            if let Ok(pred) = build_frozen_dynamic_predicate(
+                &frozen.key_arrays[df.group_key_idx],
+                &df.scan_column,
+                &df.scan_schema,
+            ) {
+                let _ = df.expr.update(pred);
+            }
+            df.expr.mark_complete();
+        }
+        Ok(Some(frozen))
     }
 
     fn report_candidate_keys(
@@ -8570,7 +8602,7 @@ impl SharedFrozenGroups {
             let emitted = cands.group_values.emit(EmitTo::First(self.target))?;
             *guard = None;
             drop(guard);
-            return Ok(Some(self.install_frozen(emitted)?));
+            return self.try_install_frozen(emitted);
         }
         Ok(None)
     }
@@ -8656,6 +8688,29 @@ struct FrozenWorkerState {
     /// if Phase 1 had already flushed before freezing.
     deferred_radix:
         Option<(RadixPartitionStore, Option<SpillContext>, MemoryReservation)>,
+    reservation: MemoryReservation,
+}
+
+impl FrozenWorkerState {
+    fn update_reservation(&mut self) -> Result<()> {
+        let bytes = self
+            .accumulators
+            .iter()
+            .map(FastGroupsAccumulator::size)
+            .fold(0usize, usize::saturating_add)
+            .saturating_add(self.cand_rows.capacity().saturating_mul(size_of::<u32>()))
+            .saturating_add(
+                self.matched_rows
+                    .capacity()
+                    .saturating_mul(size_of::<u32>()),
+            )
+            .saturating_add(
+                self.matched_groups
+                    .capacity()
+                    .saturating_mul(size_of::<usize>()),
+            );
+        self.reservation.try_resize(bytes)
+    }
 }
 
 enum LimitedAggPhase {
@@ -8821,6 +8876,7 @@ fn build_frozen_worker(
     group_exprs: &[Arc<dyn PhysicalExpr>],
     rebound_group_exprs: &[Arc<dyn PhysicalExpr>],
     frozen: Arc<FrozenKeySet>,
+    reservation: MemoryReservation,
 ) -> Result<FrozenWorkerState> {
     let mut accumulators = plan
         .phys_aggrs
@@ -8852,7 +8908,7 @@ fn build_frozen_worker(
                 .collect()
         })
         .collect();
-    Ok(FrozenWorkerState {
+    let mut fw = FrozenWorkerState {
         frozen,
         accumulators,
         count_star_idx: plan.count_star_idx,
@@ -8865,19 +8921,24 @@ fn build_frozen_worker(
         matched_groups: Vec::new(),
         has_any_update: false,
         deferred_radix: None,
-    })
+        reservation,
+    };
+    fw.update_reservation()?;
+    Ok(fw)
 }
 
 impl LimitedAggregateWorkerState {
     fn build_frozen_worker(
         &self,
         frozen: Arc<FrozenKeySet>,
+        reservation: MemoryReservation,
     ) -> Result<FrozenWorkerState> {
         build_frozen_worker(
             &self.plan,
             &self.group_exprs,
             &self.rebound_group_exprs,
             frozen,
+            reservation,
         )
     }
 
@@ -8886,7 +8947,8 @@ impl LimitedAggregateWorkerState {
         frozen: &Arc<FrozenKeySet>,
         mut state: Box<GroupedState>,
     ) -> Result<()> {
-        let mut fw = self.build_frozen_worker(Arc::clone(frozen))?;
+        let fw_res = state.reservation.new_empty();
+        let mut fw = self.build_frozen_worker(Arc::clone(frozen), fw_res)?;
         if !state.group_values.is_empty() {
             let group_arrays = state.group_values.emit(EmitTo::All)?;
             let state_arrays =
@@ -8910,6 +8972,7 @@ impl LimitedAggregateWorkerState {
             fw.deferred_radix = Some((radix, state.spill.take(), radix_res));
         }
         drop(state);
+        fw.update_reservation()?;
         self.phase = LimitedAggPhase::Frozen(Box::new(fw));
         Ok(())
     }
@@ -8923,11 +8986,12 @@ impl LimitedAggregateWorkerState {
             return Ok(());
         }
         // Transition Collecting -> Frozen as soon as another worker freezes the key set.
-        if matches!(self.phase, LimitedAggPhase::Collecting { .. })
+        if let LimitedAggPhase::Collecting { state, .. } = &self.phase
             && let Some(frozen) = self.shared.get_frozen().cloned()
         {
+            let placeholder_res = state.reservation.new_empty();
             let placeholder = LimitedAggPhase::Frozen(Box::new(
-                self.build_frozen_worker(Arc::clone(&frozen))?,
+                self.build_frozen_worker(Arc::clone(&frozen), placeholder_res)?,
             ));
             let old = std::mem::replace(&mut self.phase, placeholder);
             if let LimitedAggPhase::Collecting { state, .. } = old {
@@ -8970,6 +9034,7 @@ impl LimitedAggregateWorkerState {
                             }
                         }
                     }
+                    fw.update_reservation()?;
                     return Ok(());
                 }
                 let take_idx = UInt32Array::from(fw.matched_rows.clone());
@@ -8983,6 +9048,7 @@ impl LimitedAggregateWorkerState {
                 for (acc, args) in fw.accumulators.iter_mut().zip(args_iter.iter_mut()) {
                     acc.update_dense(&taken, rebound, args, &fw.matched_groups, n, n)?;
                 }
+                fw.update_reservation()?;
                 Ok(())
             }
             LimitedAggPhase::Collecting {
@@ -9020,37 +9086,77 @@ impl LimitedAggregateWorkerState {
                             &mut state.accumulators,
                             state.count_star_idx,
                         )?;
+                        // Reset Phase-1 table and release its reservation before
+                        // charging `FrozenKeySet` so we don't double-charge.
+                        state.group_values =
+                            FastGroupValues::new(Arc::clone(&state.group_schema))?;
+                        let radix_bytes =
+                            state.radix.as_ref().map_or(0, |r| r.total_mem_bytes);
+                        state.table_tracked_bytes = 0;
+                        state.reservation.resize(radix_bytes);
                         let target_keys: Vec<ArrayRef> = emitted_keys
                             .iter()
                             .map(|c| c.slice(0, self.shared.target))
                             .collect();
-                        let frozen = self.shared.install_frozen(target_keys)?;
-                        let mut fw = build_frozen_worker(
-                            &self.plan,
-                            &self.group_exprs,
-                            &self.rebound_group_exprs,
-                            Arc::clone(&frozen),
-                        )?;
-                        merge_key_and_state_arrays_into_frozen(
-                            &frozen,
-                            &emitted_keys,
-                            &emitted_states,
-                            state.count_star_idx,
-                            &mut fw.accumulators,
-                            &mut fw.has_any_update,
-                            &mut fw.matched_rows,
-                            &mut fw.matched_groups,
-                        )?;
-                        if let Some(radix) = state.radix.take() {
-                            let radix_bytes = radix.total_mem_bytes;
-                            let mut radix_res = state.reservation.new_empty();
-                            state.reservation.resize(radix_bytes);
-                            std::mem::swap(&mut radix_res, &mut state.reservation);
-                            fw.deferred_radix =
-                                Some((radix, state.spill.take(), radix_res));
+                        if let Some(frozen) =
+                            self.shared.try_install_frozen(target_keys)?
+                        {
+                            let fw_res = state.reservation.new_empty();
+                            let mut fw = build_frozen_worker(
+                                &self.plan,
+                                &self.group_exprs,
+                                &self.rebound_group_exprs,
+                                Arc::clone(&frozen),
+                                fw_res,
+                            )?;
+                            merge_key_and_state_arrays_into_frozen(
+                                &frozen,
+                                &emitted_keys,
+                                &emitted_states,
+                                state.count_star_idx,
+                                &mut fw.accumulators,
+                                &mut fw.has_any_update,
+                                &mut fw.matched_rows,
+                                &mut fw.matched_groups,
+                            )?;
+                            if let Some(radix) = state.radix.take() {
+                                let mut radix_res = state.reservation.new_empty();
+                                state.reservation.resize(radix.total_mem_bytes);
+                                std::mem::swap(&mut radix_res, &mut state.reservation);
+                                fw.deferred_radix =
+                                    Some((radix, state.spill.take(), radix_res));
+                            }
+                            fw.update_reservation()?;
+                            self.phase = LimitedAggPhase::Frozen(Box::new(fw));
+                            return Ok(());
                         }
-                        self.phase = LimitedAggPhase::Frozen(Box::new(fw));
-                        return Ok(());
+                        // Tight spillable pool could not hold the frozen key set:
+                        // flush the drained partial batch into `state.radix` and
+                        // continue in spillable Collecting mode.
+                        hash_group_columns(
+                            &emitted_keys,
+                            state.has_float_keys,
+                            &mut state.hash_buf,
+                        )?;
+                        let mut cols = emitted_keys;
+                        for states in emitted_states {
+                            cols.extend(states);
+                        }
+                        let partial_batch = RecordBatch::try_new(
+                            Arc::clone(&state.partial_schema),
+                            cols,
+                        )?;
+                        let radix = state
+                            .radix
+                            .get_or_insert_with(RadixPartitionStore::new_default);
+                        return radix.push_partial_batch(
+                            partial_batch,
+                            &state.hash_buf,
+                            0,
+                            &state.reservation,
+                            state.spill.as_ref(),
+                            tx,
+                        );
                     } else if new_len > prev_len {
                         // Report newly discovered keys to cross-worker candidates.
                         collect_new_group_row_indices(
@@ -9076,9 +9182,15 @@ impl LimitedAggregateWorkerState {
                 }
 
                 if let Some(frozen) = newly_frozen {
-                    let placeholder = LimitedAggPhase::Frozen(Box::new(
-                        self.build_frozen_worker(Arc::clone(&frozen))?,
-                    ));
+                    let placeholder_res = state.reservation.new_empty();
+                    let placeholder =
+                        LimitedAggPhase::Frozen(Box::new(build_frozen_worker(
+                            &self.plan,
+                            &self.group_exprs,
+                            &self.rebound_group_exprs,
+                            Arc::clone(&frozen),
+                            placeholder_res,
+                        )?));
                     let old = std::mem::replace(&mut self.phase, placeholder);
                     if let LimitedAggPhase::Collecting { state, .. } = old {
                         self.transition_to_frozen(&frozen, state)?;
@@ -9113,10 +9225,24 @@ pub(super) struct LimitedAggregateCombiner {
     sink_spill: Option<SpillContext>,
     unfrozen: GroupedState,
     frozen_accs: Option<Vec<FastGroupsAccumulator>>,
+    frozen_reservation: MemoryReservation,
     frozen_has_updates: bool,
 }
 
 impl LimitedAggregateCombiner {
+    fn update_frozen_reservation(&mut self) -> Result<()> {
+        let bytes = self
+            .frozen_accs
+            .as_ref()
+            .map(|accs| {
+                accs.iter()
+                    .map(FastGroupsAccumulator::size)
+                    .fold(0usize, usize::saturating_add)
+            })
+            .unwrap_or(0);
+        self.frozen_reservation.try_resize(bytes)
+    }
+
     fn ensure_frozen_accs(
         &mut self,
         num_groups: usize,
@@ -9171,10 +9297,12 @@ impl LimitedAggregateCombiner {
                     .await?;
                     drop(radix_res);
                     self.frozen_has_updates = has_upd;
+                    self.update_frozen_reservation()?;
                 }
                 if fw.has_any_update {
                     let state_arrays =
                         drain_fast_groups_state(&mut fw.accumulators, fw.count_star_idx)?;
+                    fw.reservation.free();
                     let n = frozen.num_groups;
                     let all_gids: Vec<usize> = (0..n).collect();
                     let cs_arr =
@@ -9194,6 +9322,7 @@ impl LimitedAggregateCombiner {
                         acc.merge_state(states, &all_gids, n, n, cs_vals, same_as_cs)?;
                     }
                     self.frozen_has_updates = true;
+                    self.update_frozen_reservation()?;
                 }
                 Ok(!tx.is_closed())
             }
@@ -9241,6 +9370,7 @@ impl LimitedAggregateCombiner {
             .await?;
         }
         self.frozen_has_updates = has_upd;
+        self.update_frozen_reservation()?;
         Ok(())
     }
 
@@ -9323,6 +9453,7 @@ impl LimitedAggregateCombiner {
                     }
                 }
                 self.frozen_has_updates = has_upd;
+                self.update_frozen_reservation()?;
             }
             if !self.frozen_has_updates {
                 return Ok(true);
