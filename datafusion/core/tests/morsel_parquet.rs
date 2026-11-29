@@ -5073,3 +5073,161 @@ async fn topn_dynamic_threshold_with_intra_rg_splitting_does_not_deadlock() -> R
 
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn topn_dynamic_threshold_lexicographic_multikey_pruning_and_partial_prefix()
+-> Result<()> {
+    // 16 row groups where every row ties on leading key `flag = 0` while
+    // secondary key `ts` spans disjoint ranges per RG, plus nullable/float/tie
+    // columns for partial-prefix and mixed-NULL lexicographic verification.
+    let dir = TempDir::new()?;
+    let rows_per_rg = 256usize;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("flag", DataType::Int16, true),
+        Field::new("ts", DataType::Int64, true),
+        Field::new("id", DataType::Int32, false),
+        Field::new("f", DataType::Float64, true),
+        Field::new("payload", DataType::Utf8, false),
+    ]));
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(rows_per_rg))
+        .build();
+    let mut writer = ArrowWriter::try_new(
+        File::create(dir.path().join("lex_prefix.parquet"))?,
+        Arc::clone(&schema),
+        Some(props),
+    )?;
+    let rg_order = [10usize, 4, 15, 0, 8, 2, 13, 6, 1, 11, 7, 14, 3, 9, 5, 12];
+    for rg in rg_order {
+        let base_ts = (rg as i64) * 10_000;
+        let flags: Vec<Option<i16>> = (0..rows_per_rg).map(|_| Some(0)).collect();
+        // Keep a boundary tie cluster across RG 0 and RG 1 (`ts = 0`) for
+        // partial-prefix tie-breaking, and disjoint `ts` on RGs 2..15.
+        let ts: Vec<Option<i64>> = (0..rows_per_rg)
+            .map(|r| {
+                if rg <= 1 && r < 4 {
+                    Some(0)
+                } else {
+                    Some(base_ts + (r as i64) * 10)
+                }
+            })
+            .collect();
+        let ids: Vec<i32> = (0..rows_per_rg)
+            .map(|r| (rg * rows_per_rg + r) as i32)
+            .collect();
+        // Mix +NaN / -NaN into low-finite RG 2 and high finite values on RG 15.
+        let fs: Vec<Option<f64>> = (0..rows_per_rg)
+            .map(|r| {
+                if rg == 2 && r == 0 {
+                    Some(f64::NAN)
+                } else if rg == 2 && r == 1 {
+                    Some(-f64::NAN)
+                } else {
+                    Some((rg as f64) * 100.0 + r as f64)
+                }
+            })
+            .collect();
+        let payloads: Vec<String> = (0..rows_per_rg)
+            .map(|r| format!("rg{rg:02}_r{r:04}_{}", "p".repeat(128)))
+            .collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(arrow::array::Int16Array::from(flags)),
+                Arc::new(Int64Array::from(ts)),
+                Arc::new(Int32Array::from(ids)),
+                Arc::new(Float64Array::from(fs)),
+                Arc::new(StringArray::from(payloads)),
+            ],
+        )?;
+        writer.write(&batch)?;
+        writer.flush()?;
+    }
+    writer.close()?;
+
+    let run = |mode: &str, enable_topk_dyn: bool, pushdown: bool, sql: &str| {
+        let dir_path = dir.path().to_str().unwrap().to_owned();
+        let mode = mode.to_owned();
+        let sql = sql.to_owned();
+        async move {
+            let mut config = SessionConfig::new()
+                .with_target_partitions(2)
+                .with_batch_size(256)
+                .with_repartition_file_scans(false);
+            config.options_mut().execution.parquet.pushdown_filters = pushdown;
+            config.options_mut().execution.parquet.reorder_filters = pushdown;
+            config
+                .options_mut()
+                .optimizer
+                .enable_topk_dynamic_filter_pushdown = enable_topk_dyn;
+            let ctx = SessionContext::new_with_config(config);
+            ctx.register_parquet("lex", &dir_path, ParquetReadOptions::default())
+                .await?;
+            ctx.sql(&format!("SET datafusion.execution.morsel_mode = '{mode}'"))
+                .await?;
+            let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
+            let batches = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+            let bytes = sum_metric_tree(plan.as_ref(), "bytes_scanned");
+            let dyn_pruned =
+                sum_metric_tree(plan.as_ref(), "row_groups_pruned_dynamic_filter");
+            Ok::<_, datafusion::error::DataFusionError>((batches, bytes, dyn_pruned))
+        }
+    };
+
+    // 1. All rows tie on leading key `flag = 0`, secondary key `ts` (ASC & DESC)
+    //    must prune >= 10/16 row groups and cut bytes_scanned > 2x.
+    for sql in [
+        "SELECT flag, ts, id, payload FROM lex ORDER BY flag ASC, ts ASC, id ASC LIMIT 5",
+        "SELECT flag, ts, id, payload FROM lex ORDER BY flag ASC, ts DESC, id DESC LIMIT 5",
+    ] {
+        let (expected, _, _) = run("off", false, true, sql).await?;
+        let (off_batches, bytes_off, pruned_off) =
+            run("required", false, true, sql).await?;
+        let (on_batches, bytes_on, pruned_on) = run("required", true, true, sql).await?;
+        assert_eq!(
+            batches_to_sort_string(&off_batches),
+            batches_to_sort_string(&expected)
+        );
+        assert_eq!(
+            batches_to_sort_string(&on_batches),
+            batches_to_sort_string(&expected)
+        );
+        assert_eq!(pruned_off, 0);
+        assert!(
+            pruned_on >= 10,
+            "expected lexicographic multi-key prefix to prune >= 10/16 RGs on `{sql}`, got {pruned_on}"
+        );
+        assert!(
+            bytes_on * 2 < bytes_off,
+            "expected lexicographic multi-key prefix to cut bytes_scanned >2x on `{sql}`: on={bytes_on}, off={bytes_off}"
+        );
+    }
+
+    // 2. Partial prefix with unmapped trailing expression (`id + 1 DESC`) and
+    //    float secondary key (`f DESC` / `f ASC` with mixed +NaN/-NaN) must
+    //    preserve exact parity with no-dynamic-filter oracle.
+    let parity_queries = [
+        "SELECT flag, ts, id FROM lex ORDER BY flag ASC, ts ASC, id + 1 DESC LIMIT 6",
+        "SELECT flag, f, id FROM lex ORDER BY flag ASC, f DESC, id ASC LIMIT 6",
+        "SELECT flag, f, id FROM lex ORDER BY flag ASC, f ASC, id ASC LIMIT 6",
+    ];
+    for pushdown in [true, false] {
+        for sql in parity_queries {
+            let (expected, _, _) = run("off", false, pushdown, sql).await?;
+            let (no_dyn, _, _) = run("required", false, pushdown, sql).await?;
+            let (actual, _, _) = run("required", true, pushdown, sql).await?;
+            assert_eq!(
+                batches_to_sort_string(&actual),
+                batches_to_sort_string(&expected),
+                "stock parity mismatch (pushdown={pushdown}) on `{sql}`"
+            );
+            assert_eq!(
+                batches_to_sort_string(&actual),
+                batches_to_sort_string(&no_dyn),
+                "morsel no-dyn parity mismatch (pushdown={pushdown}) on `{sql}`"
+            );
+        }
+    }
+
+    Ok(())
+}

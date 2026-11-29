@@ -31,7 +31,7 @@ use arrow::datatypes::{
     TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType, UInt8Type,
     UInt16Type, UInt32Type, UInt64Type,
 };
-use arrow::row::{RowConverter, SortField};
+use arrow::row::{RowConverter, Rows, SortField};
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::utils::memory::{
     RecordBatchMemoryCounter, RecordBatchMemoryTracker,
@@ -1388,6 +1388,17 @@ const GLOBAL_TOPN_TRACKER_MAX_LIMIT: usize = 4096;
 /// threshold is established.
 const TOPN_SEED_MAX_LANES: usize = 2;
 
+/// Single sort-key column descriptor inside [`TopNFilterBinding`].
+#[derive(Debug, Clone)]
+pub(super) struct TopNKeyBinding {
+    /// Column in `ParquetScan.schema` coordinates.
+    pub(super) scan_column: Column,
+    /// Whether `scan_column` is nullable in `ParquetScan.schema`.
+    pub(super) scan_column_nullable: bool,
+    /// Sort options (`descending`, `nulls_first`) for this key.
+    pub(super) options: SortOptions,
+}
+
 /// Immutable plan-time binding connecting a [`TopNSink`] to an underlying
 /// native `ParquetScan` for dynamic threshold pushdown and file/row-group
 /// reordering. Carries zero per-run mutable state so `MorselExec` remains
@@ -1395,65 +1406,66 @@ const TOPN_SEED_MAX_LANES: usize = 2;
 #[derive(Debug, Clone)]
 #[cfg_attr(not(feature = "parquet"), expect(dead_code))]
 pub(super) struct TopNFilterBinding {
-    /// Leading sort column in `ParquetScan.schema` coordinates.
-    pub(super) scan_column: Column,
-    /// Whether `scan_column` is nullable in `ParquetScan.schema`.
-    pub(super) scan_column_nullable: bool,
-    /// Sort options (`descending`, `nulls_first`) for the leading sort key.
-    pub(super) options: SortOptions,
-    /// `true` when `TopNSink` has a single sort key (`<` / `>` allowed),
-    /// `false` for multi-key (`<=` / `>=` on the leading key so ties reach
-    /// secondary sort comparison before final merge).
-    pub(super) is_single_key: bool,
-    /// Mappable prefix of the sort ordering in `ParquetScan` file-schema
+    /// Longest contiguous prefix of `TopNSink` sort keys that map directly to
+    /// non-nested, non-floating-point physical Parquet columns (`!keys.is_empty()`).
+    pub(super) keys: Vec<TopNKeyBinding>,
+    /// `true` when `keys` covers every sort key in `TopNSink` (so the final
+    /// mapped key uses strict `<` / `>`), `false` when trailing unmapped sort
+    /// keys exist (so the final mapped key uses non-strict `<=` / `>=`).
+    pub(super) covers_full_ordering: bool,
+    /// Mappable prefix of the sort ordering in `ParquetScan` schema
     /// coordinates for `sort_order_for_reorder` and `reorder_files`.
     pub(super) reorder_ordering: LexOrdering,
 }
 
 #[derive(Clone, Debug)]
-struct OrderedLeadingKey {
+struct OrderedPrefixKey {
     encoded: Box<[u8]>,
-    scalar: ScalarValue,
+    scalars: Vec<ScalarValue>,
 }
 
-impl PartialEq for OrderedLeadingKey {
+impl PartialEq for OrderedPrefixKey {
     fn eq(&self, other: &Self) -> bool {
         self.encoded == other.encoded
     }
 }
 
-impl Eq for OrderedLeadingKey {}
+impl Eq for OrderedPrefixKey {}
 
-impl Ord for OrderedLeadingKey {
+impl Ord for OrderedPrefixKey {
     fn cmp(&self, other: &Self) -> CmpOrdering {
         self.encoded.cmp(&other.encoded)
     }
 }
 
-impl PartialOrd for OrderedLeadingKey {
+impl PartialOrd for OrderedPrefixKey {
     fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
         Some(self.cmp(other))
     }
 }
 
+enum KeyPred {
+    AlwaysTrue,
+    AlwaysFalse,
+    Expr(Arc<dyn PhysicalExpr>),
+}
+
 struct SharedThresholdState {
-    global_heap: Option<BinaryHeap<OrderedLeadingKey>>,
-    current_threshold: Option<OrderedLeadingKey>,
+    global_heap: Option<BinaryHeap<OrderedPrefixKey>>,
+    current_threshold: Option<OrderedPrefixKey>,
 }
 
 /// Strictly per-run shared dynamic TopN threshold state.
 ///
-/// Tracks the monotonically tightening global `(K + O)`-th leading sort-key
-/// bound across all worker-local [`TopNState`] heaps and publishes it into an
-/// [`Arc<DynamicFilterPhysicalExpr>`] consumed by `NativeParquet`'s file
-/// pruner, row-group pruner, and `RowFilter`.
+/// Tracks the monotonically tightening global `(K + O)`-th mapped sort-key
+/// prefix bound across all worker-local [`TopNState`] heaps and publishes it
+/// into an [`Arc<DynamicFilterPhysicalExpr>`] consumed by `NativeParquet`'s
+/// file pruner, row-group pruner, and `RowFilter`.
 #[cfg_attr(not(feature = "parquet"), expect(dead_code))]
 pub(super) struct SharedTopNThreshold {
     limit: usize,
-    options: SortOptions,
-    is_single_key: bool,
-    scan_column: Column,
-    scan_column_nullable: bool,
+    keys: Vec<TopNKeyBinding>,
+    covers_full_ordering: bool,
     dynamic_filter: Arc<DynamicFilterPhysicalExpr>,
     generation: AtomicU64,
     is_full: AtomicBool,
@@ -1468,18 +1480,22 @@ pub(super) struct SharedTopNThreshold {
 #[cfg_attr(not(feature = "parquet"), expect(dead_code))]
 impl SharedTopNThreshold {
     pub(super) fn new(limit: usize, binding: TopNFilterBinding) -> Self {
-        let dynamic_filter = Arc::new(DynamicFilterPhysicalExpr::new(
-            vec![Arc::new(binding.scan_column.clone())],
-            lit(true),
-        ));
+        let mut children: Vec<Arc<dyn PhysicalExpr>> =
+            Vec::with_capacity(binding.keys.len());
+        for key in &binding.keys {
+            let col: Arc<dyn PhysicalExpr> = Arc::new(key.scan_column.clone());
+            if !children.iter().any(|c| c.as_ref() == col.as_ref()) {
+                children.push(col);
+            }
+        }
+        let dynamic_filter =
+            Arc::new(DynamicFilterPhysicalExpr::new(children, lit(true)));
         let global_heap = (limit > 0 && limit <= GLOBAL_TOPN_TRACKER_MAX_LIMIT)
             .then(|| BinaryHeap::with_capacity(limit));
         Self {
             limit,
-            options: binding.options,
-            is_single_key: binding.is_single_key,
-            scan_column: binding.scan_column,
-            scan_column_nullable: binding.scan_column_nullable,
+            keys: binding.keys,
+            covers_full_ordering: binding.covers_full_ordering,
             dynamic_filter,
             generation: AtomicU64::new(0),
             is_full: AtomicBool::new(false),
@@ -1497,6 +1513,16 @@ impl SharedTopNThreshold {
 
     pub(super) fn dynamic_filter(&self) -> Arc<DynamicFilterPhysicalExpr> {
         Arc::clone(&self.dynamic_filter)
+    }
+
+    #[inline]
+    fn prefix_len(&self) -> usize {
+        self.keys.len()
+    }
+
+    #[inline]
+    fn covers_full_ordering(&self) -> bool {
+        self.covers_full_ordering
     }
 
     pub(super) fn configure_seed_lanes(&self, num_lanes: usize) -> usize {
@@ -1559,10 +1585,10 @@ impl SharedTopNThreshold {
         let guard = self.state.lock();
         let cur = guard.current_threshold.as_ref()?;
         let generation = self.generation.load(AtomicOrdering::Acquire);
-        Some((generation, cur.encoded.clone(), cur.scalar.clone()))
+        Some((generation, cur.encoded.clone(), cur.scalars[0].clone()))
     }
 
-    fn record_accepted_keys(&self, keys: &[OrderedLeadingKey]) -> Result<()> {
+    fn record_accepted_keys(&self, keys: &[OrderedPrefixKey]) -> Result<()> {
         if self.limit == 0 || keys.is_empty() {
             return Ok(());
         }
@@ -1592,23 +1618,23 @@ impl SharedTopNThreshold {
                     .is_none_or(|cur| new_top.encoded < cur.encoded)
             {
                 let top_owned = new_top.clone();
-                let scalar = top_owned.scalar.clone();
+                let scalars = top_owned.scalars.clone();
                 *current_threshold = Some(top_owned);
                 self.is_full.store(true, AtomicOrdering::Release);
                 let new_gen = self.generation.fetch_add(1, AtomicOrdering::AcqRel) + 1;
-                Some((new_gen, scalar))
+                Some((new_gen, scalars))
             } else {
                 None
             }
         };
 
-        if let Some((new_gen, scalar)) = tightened {
-            self.publish_predicate(new_gen, &scalar)?;
+        if let Some((new_gen, scalars)) = tightened {
+            self.publish_predicate(new_gen, &scalars)?;
         }
         Ok(())
     }
 
-    fn update_full_heap_boundary(&self, boundary: OrderedLeadingKey) -> Result<()> {
+    fn update_full_heap_boundary(&self, boundary: OrderedPrefixKey) -> Result<()> {
         if self.limit == 0 {
             return Ok(());
         }
@@ -1619,24 +1645,24 @@ impl SharedTopNThreshold {
                 .as_ref()
                 .is_none_or(|cur| boundary.encoded < cur.encoded)
             {
-                let scalar = boundary.scalar.clone();
+                let scalars = boundary.scalars.clone();
                 guard.current_threshold = Some(boundary);
                 self.is_full.store(true, AtomicOrdering::Release);
                 let new_gen = self.generation.fetch_add(1, AtomicOrdering::AcqRel) + 1;
-                Some((new_gen, scalar))
+                Some((new_gen, scalars))
             } else {
                 None
             }
         };
 
-        if let Some((new_gen, scalar)) = tightened {
-            self.publish_predicate(new_gen, &scalar)?;
+        if let Some((new_gen, scalars)) = tightened {
+            self.publish_predicate(new_gen, &scalars)?;
         }
         Ok(())
     }
 
-    fn publish_predicate(&self, new_gen: u64, threshold: &ScalarValue) -> Result<()> {
-        let predicate = self.build_predicate(threshold)?;
+    fn publish_predicate(&self, new_gen: u64, thresholds: &[ScalarValue]) -> Result<()> {
+        let predicate = self.build_predicate(thresholds)?;
         let mut pub_gen = self.published_gen.lock();
         if new_gen > *pub_gen {
             if let Some(pred) = predicate {
@@ -1647,28 +1673,31 @@ impl SharedTopNThreshold {
         Ok(())
     }
 
-    fn build_predicate(
-        &self,
+    fn build_key_cmp(
+        key: &TopNKeyBinding,
         threshold: &ScalarValue,
-    ) -> Result<Option<Arc<dyn PhysicalExpr>>> {
-        let is_nan = matches!(threshold, ScalarValue::Float32(Some(f)) if f.is_nan())
-            || matches!(threshold, ScalarValue::Float64(Some(f)) if f.is_nan());
-        if is_nan {
-            return Ok(None);
-        }
-
-        let col: Arc<dyn PhysicalExpr> = Arc::new(self.scan_column.clone());
-        match (
-            self.options.nulls_first,
-            threshold.is_null(),
-            self.is_single_key,
-        ) {
-            (true, true, true) => Ok(Some(lit(false))),
-            (true, true, false) => Ok(Some(is_null(col)?)),
-            (false, true, true) => Ok(Some(is_not_null(col)?)),
-            (false, true, false) => Ok(None),
-            (nulls_first, false, is_single_key) => {
-                let op = match (self.options.descending, is_single_key) {
+        strict: bool,
+    ) -> Result<KeyPred> {
+        let col: Arc<dyn PhysicalExpr> = Arc::new(key.scan_column.clone());
+        match (key.options.nulls_first, threshold.is_null(), strict) {
+            (true, true, true) => Ok(KeyPred::AlwaysFalse),
+            (true, true, false) => {
+                if key.scan_column_nullable {
+                    Ok(KeyPred::Expr(is_null(col)?))
+                } else {
+                    Ok(KeyPred::AlwaysFalse)
+                }
+            }
+            (false, true, true) => {
+                if key.scan_column_nullable {
+                    Ok(KeyPred::Expr(is_not_null(col)?))
+                } else {
+                    Ok(KeyPred::AlwaysTrue)
+                }
+            }
+            (false, true, false) => Ok(KeyPred::AlwaysTrue),
+            (nulls_first, false, strict) => {
+                let op = match (key.options.descending, strict) {
                     (false, true) => ExprOperator::Lt,
                     (false, false) => ExprOperator::LtEq,
                     (true, true) => ExprOperator::Gt,
@@ -1679,17 +1708,100 @@ impl SharedTopNThreshold {
                     op,
                     lit(threshold.clone()),
                 ));
-                if nulls_first && self.scan_column_nullable {
-                    Ok(Some(Arc::new(BinaryExpr::new(
+                if nulls_first && key.scan_column_nullable {
+                    Ok(KeyPred::Expr(Arc::new(BinaryExpr::new(
                         is_null(col)?,
                         ExprOperator::Or,
                         cmp,
                     ))))
                 } else {
-                    Ok(Some(cmp))
+                    Ok(KeyPred::Expr(cmp))
                 }
             }
         }
+    }
+
+    fn build_key_eq(key: &TopNKeyBinding, threshold: &ScalarValue) -> Result<KeyPred> {
+        let col: Arc<dyn PhysicalExpr> = Arc::new(key.scan_column.clone());
+        if threshold.is_null() {
+            if key.scan_column_nullable {
+                Ok(KeyPred::Expr(is_null(col)?))
+            } else {
+                Ok(KeyPred::AlwaysFalse)
+            }
+        } else {
+            Ok(KeyPred::Expr(Arc::new(BinaryExpr::new(
+                col,
+                ExprOperator::Eq,
+                lit(threshold.clone()),
+            ))))
+        }
+    }
+
+    fn build_predicate(
+        &self,
+        thresholds: &[ScalarValue],
+    ) -> Result<Option<Arc<dyn PhysicalExpr>>> {
+        debug_assert_eq!(self.keys.len(), thresholds.len());
+        let mut or_terms: Vec<Arc<dyn PhysicalExpr>> =
+            Vec::with_capacity(self.keys.len());
+        let mut prefix_eq: Option<Arc<dyn PhysicalExpr>> = None;
+
+        for (idx, (key, val)) in self.keys.iter().zip(thresholds.iter()).enumerate() {
+            let is_nan = matches!(val, ScalarValue::Float32(Some(f)) if f.is_nan())
+                || matches!(val, ScalarValue::Float64(Some(f)) if f.is_nan());
+            if is_nan {
+                // Keep any prefix-equal rows conservatively unfiltered at this key.
+                if let Some(p) = prefix_eq.take() {
+                    or_terms.push(p);
+                } else {
+                    return Ok(None);
+                }
+                break;
+            }
+
+            let is_last = idx + 1 == self.keys.len();
+            let strict = if is_last {
+                self.covers_full_ordering
+            } else {
+                true
+            };
+            match (&prefix_eq, Self::build_key_cmp(key, val, strict)?) {
+                (None, KeyPred::AlwaysTrue) => return Ok(None),
+                (_, KeyPred::AlwaysFalse) => {}
+                (None, KeyPred::Expr(cmp)) => or_terms.push(cmp),
+                (Some(p), KeyPred::AlwaysTrue) => or_terms.push(Arc::clone(p)),
+                (Some(p), KeyPred::Expr(cmp)) => {
+                    or_terms.push(Arc::new(BinaryExpr::new(
+                        Arc::clone(p),
+                        ExprOperator::And,
+                        cmp,
+                    )));
+                }
+            }
+
+            if !is_last {
+                match Self::build_key_eq(key, val)? {
+                    KeyPred::AlwaysFalse => break,
+                    KeyPred::AlwaysTrue => {}
+                    KeyPred::Expr(eq) => {
+                        prefix_eq = Some(match prefix_eq.take() {
+                            None => eq,
+                            Some(p) => {
+                                Arc::new(BinaryExpr::new(p, ExprOperator::And, eq))
+                            }
+                        });
+                    }
+                }
+            }
+        }
+
+        Ok(Some(
+            or_terms
+                .into_iter()
+                .reduce(|a, b| Arc::new(BinaryExpr::new(a, ExprOperator::Or, b)))
+                .unwrap_or_else(|| lit(false)),
+        ))
     }
 }
 
@@ -1806,16 +1918,20 @@ impl TopNSink {
         shared_threshold: Option<Arc<SharedTopNThreshold>>,
     ) -> Result<TopNState> {
         let row_converter = RowConverter::new(self.sort_fields.clone())?;
-        let leading_row_converter = shared_threshold
+        let prefix_row_converter = shared_threshold
             .as_ref()
-            .map(|_| RowConverter::new(vec![self.sort_fields[0].clone()]).map(Box::new))
+            .filter(|t| !t.covers_full_ordering())
+            .map(|t| {
+                RowConverter::new(self.sort_fields[..t.prefix_len()].to_vec())
+                    .map(Box::new)
+            })
             .transpose()?;
         let first_col_fast = FirstColFastPath::try_new(&self.ordering, &self.schema);
         Ok(TopNState {
             schema: Arc::clone(&self.schema),
             ordering: self.ordering.clone(),
             row_converter,
-            leading_row_converter,
+            prefix_row_converter,
             limit: self.heap_limit,
             heap: BinaryHeap::new(),
             batches: Vec::new(),
@@ -2617,7 +2733,7 @@ pub(super) struct TopNState {
     schema: SchemaRef,
     ordering: LexOrdering,
     row_converter: RowConverter,
-    leading_row_converter: Option<Box<RowConverter>>,
+    prefix_row_converter: Option<Box<RowConverter>>,
     limit: usize,
     heap: BinaryHeap<TopNHeapEntry>,
     batches: Vec<RetainedBatch>,
@@ -2666,57 +2782,106 @@ impl TopNState {
         }
     }
 
-    fn extract_single_leading_key(
+    fn extract_single_prefix_key(
         &self,
         batch: &RecordBatch,
         row_idx: usize,
-    ) -> Result<Option<OrderedLeadingKey>> {
-        let Some(leading_conv) = &self.leading_row_converter else {
+        full_key_bytes: Option<&[u8]>,
+    ) -> Result<Option<OrderedPrefixKey>> {
+        let Some(shared) = &self.shared_threshold else {
             return Ok(None);
         };
+        let prefix_len = shared.prefix_len();
         let single_row = batch.slice(row_idx, 1);
-        let arr = match self.ordering[0].expr.evaluate(&single_row)? {
-            ColumnarValue::Array(arr) => arr,
-            ColumnarValue::Scalar(scalar) => scalar.to_array_of_size(1)?,
+        let mut arrays = Vec::with_capacity(prefix_len);
+        let mut scalars = Vec::with_capacity(prefix_len);
+        for sort_expr in self.ordering.iter().take(prefix_len) {
+            let arr = match sort_expr.expr.evaluate(&single_row)? {
+                ColumnarValue::Array(arr) => arr,
+                ColumnarValue::Scalar(scalar) => scalar.to_array_of_size(1)?,
+            };
+            scalars.push(ScalarValue::try_from_array(&arr, 0)?);
+            arrays.push(arr);
+        }
+        let encoded: Box<[u8]> = if let Some(bytes) = full_key_bytes
+            && shared.covers_full_ordering()
+        {
+            bytes.into()
+        } else {
+            let conv = self
+                .prefix_row_converter
+                .as_deref()
+                .unwrap_or(&self.row_converter);
+            let rows = conv.convert_columns(&arrays)?;
+            rows.row(0).as_ref().into()
         };
-        let rows = leading_conv.convert_columns(&[Arc::clone(&arr)])?;
-        let encoded: Box<[u8]> = rows.row(0).as_ref().into();
-        let scalar = ScalarValue::try_from_array(&arr, 0)?;
-        Ok(Some(OrderedLeadingKey { encoded, scalar }))
+        Ok(Some(OrderedPrefixKey { encoded, scalars }))
     }
 
-    fn build_accepted_leading_keys(
+    fn build_accepted_prefix_keys(
         &self,
-        leading_array: &ArrayRef,
+        sort_arrays: &[ArrayRef],
+        full_rows: &Rows,
         take_indices: &[u32],
-    ) -> Result<Vec<OrderedLeadingKey>> {
+    ) -> Result<Vec<OrderedPrefixKey>> {
         let Some(shared) = &self.shared_threshold else {
             return Ok(Vec::new());
         };
         if !shared.tracks_global_heap() || take_indices.is_empty() {
             return Ok(Vec::new());
         }
-        let Some(leading_conv) = &self.leading_row_converter else {
-            return Ok(Vec::new());
-        };
-        let accepted_col = if take_indices.len() == leading_array.len() {
-            Arc::clone(leading_array)
-        } else {
-            let idx = UInt32Array::from(take_indices.to_vec());
-            take(leading_array.as_ref(), &idx, None)?
-        };
-        let rows = leading_conv.convert_columns(&[Arc::clone(&accepted_col)])?;
+        let prefix_len = shared.prefix_len();
         let need_fill = !shared.is_full();
         let synced = self.synced_global_encoded.as_deref();
         let mut keys = Vec::new();
-        for i in 0..accepted_col.len() {
+
+        if shared.covers_full_ordering() {
+            for &row_idx in take_indices {
+                let r = row_idx as usize;
+                let row = full_rows.row(r);
+                let bytes = row.as_ref();
+                if need_fill || synced.is_none_or(|g| bytes < g) {
+                    let mut scalars = Vec::with_capacity(prefix_len);
+                    for arr in sort_arrays.iter().take(prefix_len) {
+                        scalars.push(ScalarValue::try_from_array(arr, r)?);
+                    }
+                    keys.push(OrderedPrefixKey {
+                        encoded: bytes.into(),
+                        scalars,
+                    });
+                }
+            }
+            return Ok(keys);
+        }
+
+        let Some(prefix_conv) = &self.prefix_row_converter else {
+            return Ok(Vec::new());
+        };
+        let is_all = take_indices.len() == sort_arrays[0].len();
+        let idx_arr = (!is_all).then(|| UInt32Array::from(take_indices.to_vec()));
+        let accepted_cols: Vec<ArrayRef> = sort_arrays
+            .iter()
+            .take(prefix_len)
+            .map(|arr| {
+                if let Some(idx) = &idx_arr {
+                    Ok(take(arr.as_ref(), idx, None)?)
+                } else {
+                    Ok(Arc::clone(arr))
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let rows = prefix_conv.convert_columns(&accepted_cols)?;
+        for i in 0..accepted_cols[0].len() {
             let row = rows.row(i);
             let bytes = row.as_ref();
             if need_fill || synced.is_none_or(|g| bytes < g) {
-                let scalar = ScalarValue::try_from_array(&accepted_col, i)?;
-                keys.push(OrderedLeadingKey {
+                let mut scalars = Vec::with_capacity(prefix_len);
+                for arr in &accepted_cols {
+                    scalars.push(ScalarValue::try_from_array(arr, i)?);
+                }
+                keys.push(OrderedPrefixKey {
                     encoded: bytes.into(),
-                    scalar,
+                    scalars,
                 });
             }
         }
@@ -2736,11 +2901,23 @@ impl TopNState {
         let Some(top) = self.heap.peek() else {
             return Ok(());
         };
+        if shared.covers_full_ordering()
+            && self
+                .synced_global_encoded
+                .as_deref()
+                .is_some_and(|g| top.key.as_ref() >= g)
+        {
+            return Ok(());
+        }
         let Some(retained) = self.batches.get(top.batch_idx as usize) else {
             return Ok(());
         };
         let dense_row = retained.resolve_row(top.row_idx);
-        let Some(key) = self.extract_single_leading_key(&retained.batch, dense_row)?
+        let Some(key) = self.extract_single_prefix_key(
+            &retained.batch,
+            dense_row,
+            Some(top.key.as_ref()),
+        )?
         else {
             return Ok(());
         };
@@ -2979,7 +3156,7 @@ impl TopNState {
                     }
                     if let Some(shared) = self.shared_threshold.as_ref().map(Arc::clone)
                         && let Some(key) =
-                            self.extract_single_leading_key(&threshold_row, 0)?
+                            self.extract_single_prefix_key(&threshold_row, 0, None)?
                     {
                         shared.update_full_heap_boundary(key)?;
                         self.sync_from_shared_threshold();
@@ -3106,8 +3283,8 @@ impl TopNState {
             surviving
         };
 
-        let pending_leading_keys =
-            self.build_accepted_leading_keys(&sort_arrays[0], &take_indices)?;
+        let pending_prefix_keys =
+            self.build_accepted_prefix_keys(&sort_arrays, &rows, &take_indices)?;
 
         let (compacted, row_map) = if take_indices.len() == batch.num_rows() {
             // Every row of `batch` survived (typical while heap is filling): keep
@@ -3145,8 +3322,8 @@ impl TopNState {
         }
         self.refresh_threshold();
         if let Some(shared) = self.shared_threshold.as_ref().map(Arc::clone) {
-            if !pending_leading_keys.is_empty() {
-                shared.record_accepted_keys(&pending_leading_keys)?;
+            if !pending_prefix_keys.is_empty() {
+                shared.record_accepted_keys(&pending_prefix_keys)?;
                 self.sync_from_shared_threshold();
             } else {
                 self.publish_full_heap_boundary()?;

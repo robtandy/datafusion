@@ -65,7 +65,7 @@ use super::join_filter::{
 };
 use super::metrics::RunMetrics;
 use super::radix_join::RADIX_JOIN_THRESHOLD_ROWS;
-use super::sort::{SharedTopNThreshold, TopNFilterBinding};
+use super::sort::{SharedTopNThreshold, TopNFilterBinding, TopNKeyBinding};
 use super::{Operator, Pipeline, PostSort, Sink, Source, WorkerState, supported_expr};
 
 mod ready;
@@ -1483,10 +1483,29 @@ impl ParquetScan {
         let is_force_bulk = adaptive_cfg_opt
             .as_ref()
             .is_some_and(|c| c.mode == AdaptiveRowFilterMode::ForceBulk);
+        let topn_has_non_pred_payload = has_dynamic_topn_filter
+            && self.dynamic_topn_filter.as_ref().is_some_and(|binding| {
+                let mut filter_cols: HashSet<String> = parquet
+                    .exact_filter()
+                    .map(|pred| {
+                        collect_columns(&pred)
+                            .into_iter()
+                            .map(|c| c.name().to_owned())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for key in &binding.keys {
+                    filter_cols.insert(key.scan_column.name().to_owned());
+                }
+                self.schema
+                    .fields()
+                    .iter()
+                    .any(|f| !filter_cols.contains(f.name()))
+            });
         let skip_bulk_probe = can_adapt
             && !is_force_bulk
             && (wide_non_pred_payload
-                || (has_dynamic_topn_filter && self.schema.fields().len() > 1)
+                || topn_has_non_pred_payload
                 || (pushed_dynamic_filter
                     && self.has_selective_dynamic_bloom(parquet, published_filters)));
 
@@ -1540,17 +1559,23 @@ impl ParquetScan {
             });
         // Intra-RG splitting holds `FrontierGuard` and split buffer leases
         // inside the file continuation planner across slices; never block a
-        // seed lane on `seed_gate` while split execution is enabled.
+        // seed lane on `seed_gate` while split execution is enabled. Also skip
+        // seed gating when there are no non-predicate payload columns to save
+        // in Phase 2 (or `pushdown_filters` is disabled), avoiding ready-wait
+        // stalls on narrow scans where all lanes should run immediately.
         let split_enabled = context
             .session_config()
             .get_extension::<ParquetSplitConfig>()
             .map_or_else(|| ParquetSplitConfig::default().enabled, |c| c.enabled);
-        if split_enabled && let Some(t) = &dynamic_topn_threshold {
+        let use_seed_gate = has_dynamic_topn_filter
+            && self.pushdown_filters
+            && topn_has_non_pred_payload
+            && !split_enabled;
+        if !use_seed_gate && let Some(t) = &dynamic_topn_threshold {
             t.release_seed_gate();
         }
-        let topn_seed_threshold = (has_dynamic_topn_filter && !split_enabled)
-            .then_some(dynamic_topn_threshold)
-            .flatten();
+        let topn_seed_threshold =
+            use_seed_gate.then_some(dynamic_topn_threshold).flatten();
         let num_lanes = if has_dynamic_topn_filter && wide_non_pred_payload {
             read_ahead.min(4).min(self.files.len())
         } else {
@@ -1859,71 +1884,59 @@ fn bind_pipeline_dynamic_topn_filter(pipeline: &mut Pipeline) -> Result<()> {
     let scan_schema = &pq.schema;
     let file_schema = config.file_schema();
     let ordering = sink.ordering();
+    let mut keys: Vec<TopNKeyBinding> = Vec::with_capacity(ordering.len());
     let mut reorder_exprs: Vec<PhysicalSortExpr> = Vec::with_capacity(ordering.len());
-    let mut leading_binding: Option<(Column, bool)> = None;
 
-    for (idx, sort_expr) in ordering.iter().enumerate() {
+    for sort_expr in ordering.iter() {
         let Some(col) = remap_column_through_pass_through_ops(
             &sort_expr.expr,
             &pipeline.operators,
             &schemas,
         ) else {
-            if idx == 0 {
-                return Ok(());
-            }
             break;
         };
         let scan_field = scan_schema.field(col.index());
         let dt = scan_field.data_type();
         // Parquet min/max statistics exclude NaN, while Arrow `total_cmp`
         // orders `+NaN` above `+Inf` (DESC) and `-NaN` below `-Inf` (ASC).
-        // Skip dynamic TopN pushdown on floating-point leading keys so row
-        // groups mixing NaN with finite values are never wrongfully pruned.
-        let unsupported_float_leading = idx == 0
-            && matches!(
-                dt,
-                arrow::datatypes::DataType::Float16
-                    | arrow::datatypes::DataType::Float32
-                    | arrow::datatypes::DataType::Float64
-            );
-        if dt.is_nested() || unsupported_float_leading {
-            if idx == 0 {
-                return Ok(());
-            }
+        // Stop the mapped prefix before any floating-point key so row groups
+        // mixing NaN with finite values are never wrongfully pruned.
+        let is_float = matches!(
+            dt,
+            arrow::datatypes::DataType::Float16
+                | arrow::datatypes::DataType::Float32
+                | arrow::datatypes::DataType::Float64
+        );
+        if dt.is_nested() || is_float {
             break;
         }
         // Verify the column exists in the physical file schema with the exact
         // same DataType so Parquet min/max statistics and RowFilter agree.
         let Ok(file_field) = file_schema.field_with_name(scan_field.name()) else {
-            if idx == 0 {
-                return Ok(());
-            }
             break;
         };
         if file_field.data_type() != dt {
-            if idx == 0 {
-                return Ok(());
-            }
             break;
         }
         let scan_col = Column::new(scan_field.name(), col.index());
-        if idx == 0 {
-            leading_binding = Some((scan_col.clone(), scan_field.is_nullable()));
-        }
+        keys.push(TopNKeyBinding {
+            scan_column: scan_col.clone(),
+            scan_column_nullable: scan_field.is_nullable(),
+            options: sort_expr.options,
+        });
         reorder_exprs.push(PhysicalSortExpr::new(Arc::new(scan_col), sort_expr.options));
     }
 
-    let Some((scan_column, scan_column_nullable)) = leading_binding else {
+    if keys.is_empty() {
         return Ok(());
-    };
+    }
     let Some(reorder_ordering) = LexOrdering::new(reorder_exprs) else {
         return Ok(());
     };
+    let covers_full_ordering = keys.len() == ordering.len();
     let binding = TopNFilterBinding {
-        scan_column,
-        scan_column_nullable,
-        options: ordering.first().options,
-        is_single_key: ordering.len() == 1,
+        keys,
+        covers_full_ordering,
         reorder_ordering,
     };
     if let Source::Parquet(pq) = &mut pipeline.source {
