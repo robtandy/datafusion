@@ -19,7 +19,7 @@ use arrow::array::{
     Array, ArrayRef, ArrowPrimitiveType, BinaryArray, BinaryViewArray, Decimal128Array,
     Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, LargeBinaryArray,
     LargeStringArray, NullBufferBuilder, PrimitiveArray, RecordBatch, StringArray,
-    StringViewArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+    StringViewArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array, new_null_array,
 };
 use arrow::compute::{take, take_record_batch};
 use arrow::datatypes::{
@@ -38,7 +38,7 @@ use datafusion_expr::expr::{AggregateFunctionParams, physical_name};
 use datafusion_expr::logical_plan::Aggregate;
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion_expr::{
-    Accumulator, EmitTo, Expr, GroupsAccumulator, Operator as ExprOperator,
+    Accumulator, EmitTo, Expr, GroupingSet, GroupsAccumulator, Operator as ExprOperator,
 };
 use datafusion_functions_aggregate::average::Avg;
 use datafusion_functions_aggregate::count::Count;
@@ -63,6 +63,7 @@ use datafusion_physical_plan::aggregates::order::GroupClustering;
 use datafusion_physical_plan::execution_plan::apply_expression_roots;
 use datafusion_session::Session;
 use futures::StreamExt;
+use itertools::Itertools;
 use parking_lot::Mutex;
 use tokio::sync::{Notify, mpsc};
 
@@ -87,6 +88,160 @@ use super::{Operator, apply_operators, supported_expr};
 const MERGE_CHUNK_SIZE: usize = 4096;
 const MAX_KEPT_LITERAL_ARRAY_BYTES: usize = 1024 * 1024;
 
+#[derive(Clone, Debug)]
+struct GroupingSetSpec {
+    groups: Vec<Vec<bool>>,
+    grouping_ids: Vec<u64>,
+    grouping_id_type: DataType,
+    empty_group_indices: Vec<usize>,
+    col_has_null_mask: Vec<bool>,
+}
+
+impl GroupingSetSpec {
+    fn try_from_grouping_set<'a>(
+        gs: &'a GroupingSet,
+    ) -> std::result::Result<(Vec<&'a Expr>, Self), String> {
+        let (distinct_exprs, groups): (Vec<&'a Expr>, Vec<Vec<bool>>) = match gs {
+            GroupingSet::GroupingSets(sets) => {
+                let mut all_exprs: Vec<&'a Expr> = Vec::new();
+                for expr in sets.iter().flatten() {
+                    if !all_exprs.contains(&expr) {
+                        all_exprs.push(expr);
+                    }
+                }
+                let merged_sets = sets
+                    .iter()
+                    .map(|set| all_exprs.iter().map(|e| !set.contains(e)).collect())
+                    .collect();
+                (all_exprs, merged_sets)
+            }
+            GroupingSet::Cube(exprs) => {
+                let n = exprs.len();
+                if n > 64 {
+                    return Err(
+                        "Grouping sets with more than 64 columns are not supported"
+                            .into(),
+                    );
+                }
+                let mut groups =
+                    Vec::with_capacity(1usize.checked_shl(n as u32).unwrap_or(0));
+                groups.push(vec![false; n]);
+                for null_count in 1..=n {
+                    for null_idx in (0..n).combinations(null_count) {
+                        let mut next_group = vec![false; n];
+                        for i in null_idx {
+                            next_group[i] = true;
+                        }
+                        groups.push(next_group);
+                    }
+                }
+                (exprs.iter().collect(), groups)
+            }
+            GroupingSet::Rollup(exprs) => {
+                let n = exprs.len();
+                let mut groups = Vec::with_capacity(n + 1);
+                for total in 0..=n {
+                    let group = (0..n).map(|idx| idx >= total).collect();
+                    groups.push(group);
+                }
+                (exprs.iter().collect(), groups)
+            }
+        };
+
+        let n = distinct_exprs.len();
+        if n > 64 {
+            return Err(
+                "Grouping sets with more than 64 columns are not supported".into()
+            );
+        }
+
+        let mut counts: HashMap<&[bool], usize> = HashMap::with_capacity(groups.len());
+        for group in &groups {
+            *counts.entry(group.as_slice()).or_insert(0) += 1;
+        }
+        let max_ordinal = counts.into_values().max().unwrap_or(0).saturating_sub(1);
+        let ordinal_bits = usize::BITS as usize - max_ordinal.leading_zeros() as usize;
+        let total_bits = n + ordinal_bits;
+        if total_bits > 64 {
+            return Err(format!(
+                "Grouping sets with {n} columns and maximum duplicate ordinal {max_ordinal} require {total_bits} bits, which exceeds 64"
+            ));
+        }
+
+        let grouping_id_type = Aggregate::grouping_id_type(n, max_ordinal);
+        let mut ordinals: HashMap<&[bool], usize> = HashMap::with_capacity(groups.len());
+        let mut grouping_ids = Vec::with_capacity(groups.len());
+        let mut empty_group_indices = Vec::new();
+        let mut col_has_null_mask = vec![false; n];
+
+        for (idx, group) in groups.iter().enumerate() {
+            let entry = ordinals.entry(group.as_slice()).or_insert(0);
+            let ordinal = *entry;
+            *entry += 1;
+
+            let semantic_id = group
+                .iter()
+                .fold(0u64, |acc, &is_null| (acc << 1) | u64::from(is_null));
+            let full_id = if ordinal == 0 {
+                semantic_id
+            } else {
+                semantic_id | ((ordinal as u64) << n)
+            };
+            grouping_ids.push(full_id);
+
+            if group.iter().all(|&is_null| is_null) {
+                empty_group_indices.push(idx);
+            }
+            for (j, &is_null) in group.iter().enumerate() {
+                if is_null {
+                    col_has_null_mask[j] = true;
+                }
+            }
+        }
+        drop(ordinals);
+
+        Ok((
+            distinct_exprs,
+            Self {
+                groups,
+                grouping_ids,
+                grouping_id_type,
+                empty_group_indices,
+                col_has_null_mask,
+            },
+        ))
+    }
+
+    fn grouping_id_array(&self, g_idx: usize, num_rows: usize) -> ArrayRef {
+        let id = self.grouping_ids[g_idx];
+        match self.grouping_id_type {
+            DataType::UInt8 => Arc::new(UInt8Array::from(vec![id as u8; num_rows])),
+            DataType::UInt16 => Arc::new(UInt16Array::from(vec![id as u16; num_rows])),
+            DataType::UInt32 => Arc::new(UInt32Array::from(vec![id as u32; num_rows])),
+            DataType::UInt64 => Arc::new(UInt64Array::from(vec![id; num_rows])),
+            _ => unreachable!("unexpected __grouping_id type"),
+        }
+    }
+
+    fn grouping_id_array_for_values(&self, ids: &[u64]) -> ArrayRef {
+        match self.grouping_id_type {
+            DataType::UInt8 => {
+                Arc::new(UInt8Array::from_iter_values(ids.iter().map(|&v| v as u8)))
+            }
+            DataType::UInt16 => {
+                Arc::new(UInt16Array::from_iter_values(ids.iter().map(|&v| v as u16)))
+            }
+            DataType::UInt32 => {
+                Arc::new(UInt32Array::from_iter_values(ids.iter().map(|&v| v as u32)))
+            }
+            DataType::UInt64 => {
+                Arc::new(UInt64Array::from_iter_values(ids.iter().copied()))
+            }
+            _ => unreachable!("unexpected __grouping_id type"),
+        }
+    }
+}
+
 pub(super) fn validate_aggregate(
     aggregate: &Aggregate,
 ) -> Result<std::result::Result<(), String>> {
@@ -95,15 +250,27 @@ pub(super) fn validate_aggregate(
             "empty aggregate is not supported in native morsel aggregates".into(),
         ));
     }
-    for expr in &aggregate.group_expr {
-        if matches!(expr, Expr::GroupingSet(_)) {
-            return Ok(Err(
-                "GROUPING SETS, ROLLUP, and CUBE are not supported in native morsel aggregates"
-                    .into(),
-            ));
+    if let [Expr::GroupingSet(gs)] = aggregate.group_expr.as_slice() {
+        let (distinct_exprs, _) = match GroupingSetSpec::try_from_grouping_set(gs) {
+            Ok(v) => v,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        for expr in distinct_exprs {
+            if !supported_expr(expr)? {
+                return Ok(Err(format!("unsupported GROUP BY expression: {expr}")));
+            }
         }
-        if !supported_expr(expr)? {
-            return Ok(Err(format!("unsupported GROUP BY expression: {expr}")));
+    } else {
+        for expr in &aggregate.group_expr {
+            if matches!(expr, Expr::GroupingSet(_)) {
+                return Ok(Err(
+                    "GroupingSet must be the only group expression in native morsel aggregates"
+                        .into(),
+                ));
+            }
+            if !supported_expr(expr)? {
+                return Ok(Err(format!("unsupported GROUP BY expression: {expr}")));
+            }
         }
     }
     for expr in &aggregate.aggr_expr {
@@ -818,7 +985,10 @@ enum PhysAggKind {
         direct_col: Option<usize>,
         rebound_direct_col: Option<usize>,
     },
-    Generic(Arc<AggregateFunctionExpr>),
+    Generic {
+        aggr: Arc<AggregateFunctionExpr>,
+        arg_types: Vec<DataType>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -1162,7 +1332,7 @@ fn build_aggregate_plan(
         // Generic exact CSE across all other aggregate functions (MIN, MAX,
         // COUNT(DISTINCT), multi-arg COUNT, Decimal256 SUM/AVG, UInt64, etc.).
         if let Some(idx) = phys_aggrs.iter().position(|p| match &p.kind {
-            PhysAggKind::Generic(existing) => same_aggr_expr(existing, aggr),
+            PhysAggKind::Generic { aggr: existing, .. } => same_aggr_expr(existing, aggr),
             _ => false,
         }) {
             output_plan[out_idx] = Some(OutputAggPlan::Direct { phys_idx: idx });
@@ -1172,10 +1342,18 @@ fn build_aggregate_plan(
                 .into_iter()
                 .map(|f| f.data_type().clone())
                 .collect();
+            let args = aggr.expressions();
+            let arg_types = args
+                .iter()
+                .map(|e| e.data_type(input_schema))
+                .collect::<Result<Vec<_>>>()?;
             let idx = phys_aggrs.len();
             phys_aggrs.push(PhysAggSpec {
-                kind: PhysAggKind::Generic(Arc::clone(aggr)),
-                args: aggr.expressions(),
+                kind: PhysAggKind::Generic {
+                    aggr: Arc::clone(aggr),
+                    arg_types,
+                },
+                args,
                 rebound_args: Vec::new(),
                 state_types,
             });
@@ -1294,10 +1472,18 @@ fn build_aggregate_plan(
                 .into_iter()
                 .map(|f| f.data_type().clone())
                 .collect();
+            let args = aggr.expressions();
+            let arg_types = args
+                .iter()
+                .map(|e| e.data_type(input_schema))
+                .collect::<Result<Vec<_>>>()?;
             let idx = phys_aggrs.len();
             phys_aggrs.push(PhysAggSpec {
-                kind: PhysAggKind::Generic(Arc::clone(aggr)),
-                args: aggr.expressions(),
+                kind: PhysAggKind::Generic {
+                    aggr: Arc::clone(aggr),
+                    arg_types,
+                },
+                args,
                 rebound_args: Vec::new(),
                 state_types,
             });
@@ -1498,7 +1684,7 @@ fn try_build_direct_grouped_spec(
                 data_type: data_type.clone(),
                 input: *input,
             },
-            PhysAggKind::Generic(aggr) => {
+            PhysAggKind::Generic { aggr, .. } => {
                 if aggr.is_distinct() {
                     return None;
                 }
@@ -1591,6 +1777,7 @@ fn direct_grouped_partial_schema(spec: &DirectGroupedSpec) -> SchemaRef {
 pub(super) struct AggregateSink {
     schema: SchemaRef,
     group_schema: Option<SchemaRef>,
+    grouping_sets: Option<Arc<GroupingSetSpec>>,
     partial_schema: Option<SchemaRef>,
     state_col_counts: Vec<usize>,
     has_float_keys: bool,
@@ -1629,9 +1816,40 @@ impl AggregateSink {
         let logical_input_schema = aggregate.input.schema();
         let props = session.execution_props();
 
-        let (group_schema, group_exprs, group_names, mut output_fields) =
+        let (group_schema, grouping_sets, group_exprs, group_names, mut output_fields) =
             if aggregate.group_expr.is_empty() {
-                (None, Vec::new(), Vec::new(), Vec::new())
+                (None, None, Vec::new(), Vec::new(), Vec::new())
+            } else if let [Expr::GroupingSet(gs)] = aggregate.group_expr.as_slice() {
+                let (distinct_exprs, spec) =
+                    match GroupingSetSpec::try_from_grouping_set(gs) {
+                        Ok(v) => v,
+                        Err(reason) => return Ok(Err(reason)),
+                    };
+                let mut pairs = Vec::with_capacity(distinct_exprs.len());
+                let mut exprs = Vec::with_capacity(distinct_exprs.len());
+                let mut names = Vec::with_capacity(distinct_exprs.len());
+                for expr in distinct_exprs {
+                    let phys = create_physical_expr(
+                        expr,
+                        logical_input_schema,
+                        props,
+                        planning_ctx,
+                    )?;
+                    let name = physical_name(expr)?;
+                    exprs.push(Arc::clone(&phys));
+                    names.push(name.clone());
+                    pairs.push((phys, name));
+                }
+                let group_by =
+                    PhysicalGroupBy::new(pairs, Vec::new(), spec.groups.clone(), true);
+                let g_schema = group_by.group_schema(input_schema)?;
+                if let Err(err) =
+                    new_group_values(Arc::clone(&g_schema), &GroupClustering::None)
+                {
+                    return Ok(Err(format!("unsupported GROUP BY key type: {err}")));
+                }
+                let fields = g_schema.fields().iter().cloned().collect::<Vec<_>>();
+                (Some(g_schema), Some(Arc::new(spec)), exprs, names, fields)
             } else {
                 let mut pairs = Vec::with_capacity(aggregate.group_expr.len());
                 let mut exprs = Vec::with_capacity(aggregate.group_expr.len());
@@ -1656,7 +1874,7 @@ impl AggregateSink {
                     return Ok(Err(format!("unsupported GROUP BY key type: {err}")));
                 }
                 let fields = g_schema.fields().iter().cloned().collect::<Vec<_>>();
-                (Some(g_schema), exprs, names, fields)
+                (Some(g_schema), None, exprs, names, fields)
             };
 
         let mut aggr_exprs = Vec::with_capacity(aggregate.aggr_expr.len());
@@ -1752,12 +1970,14 @@ impl AggregateSink {
                     *rebound_direct_col =
                         direct_col.and_then(|c| needed_columns.binary_search(&c).ok());
                 }
-                PhysAggKind::CountStar | PhysAggKind::Generic(_) => {}
+                PhysAggKind::CountStar | PhysAggKind::Generic { .. } => {}
             }
         }
-        let direct_grouped =
-            try_build_direct_grouped_spec(&group_exprs, &plan, input_schema)
-                .map(Box::new);
+        let direct_grouped = if grouping_sets.is_some() {
+            None
+        } else {
+            try_build_direct_grouped_spec(&group_exprs, &plan, input_schema).map(Box::new)
+        };
         let has_float_keys = group_schema.as_ref().is_some_and(has_float_group_type);
         let (partial_schema, state_col_counts) = if let Some(spec) = &direct_grouped {
             (Some(direct_grouped_partial_schema(spec)), Vec::new())
@@ -1786,6 +2006,7 @@ impl AggregateSink {
         Ok(Ok(Self {
             schema,
             group_schema,
+            grouping_sets,
             partial_schema,
             state_col_counts,
             has_float_keys,
@@ -1842,6 +2063,7 @@ impl AggregateSink {
         Ok(Ok(Self {
             schema: Arc::clone(input_schema),
             group_schema: Some(Arc::clone(input_schema)),
+            grouping_sets: None,
             partial_schema,
             state_col_counts: Vec::new(),
             has_float_keys,
@@ -1861,11 +2083,31 @@ impl AggregateSink {
         self.group_schema.is_some()
     }
 
+    #[cfg(feature = "parquet")]
+    pub(super) fn has_grouping_set(&self) -> bool {
+        self.grouping_sets.is_some()
+    }
+
+    pub(super) fn num_output_group_cols(&self) -> usize {
+        self.group_schema.as_ref().map_or(0, |s| s.fields().len())
+    }
+
+    pub(super) fn has_empty_grouping_set(&self) -> bool {
+        self.grouping_sets
+            .as_ref()
+            .is_some_and(|s| !s.empty_group_indices.is_empty())
+    }
+
+    pub(super) fn grouping_set_count(&self) -> usize {
+        self.grouping_sets.as_ref().map_or(1, |s| s.groups.len())
+    }
+
     #[cfg(test)]
     pub(super) fn physical_accumulator_count(&self) -> usize {
         self.plan.phys_aggrs.len()
     }
 
+    #[cfg(feature = "parquet")]
     pub(super) fn group_exprs(&self) -> &[Arc<dyn PhysicalExpr>] {
         &self.group_exprs
     }
@@ -1973,6 +2215,7 @@ impl AggregateSink {
                 Ok(AggregateState::Grouped(GroupedState {
                     group_values,
                     group_schema: Arc::clone(group_schema),
+                    grouping_sets: self.grouping_sets.clone(),
                     group_exprs,
                     rebound_group_exprs,
                     accumulators,
@@ -2052,6 +2295,7 @@ impl AggregateSink {
         Ok(GroupedState {
             group_values,
             group_schema: Arc::clone(group_schema),
+            grouping_sets: self.grouping_sets.clone(),
             group_exprs,
             rebound_group_exprs,
             accumulators,
@@ -2074,6 +2318,7 @@ impl AggregateSink {
         FinalizedAggregate {
             schema: Arc::clone(&self.schema),
             group_schema: self.group_schema.clone(),
+            grouping_sets: self.grouping_sets.clone(),
             plan: (*self.plan).clone(),
             state_col_counts: self.state_col_counts.clone(),
             has_float_keys: self.has_float_keys,
@@ -2096,13 +2341,22 @@ impl AggregateSink {
 
     pub(super) fn display_summary(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "AggregateSink[")?;
+        let mut need_comma = false;
         if !self.group_names.is_empty() {
             write!(f, "group=[{}]", self.group_names.join(", "))?;
-            if !self.aggr_exprs.is_empty() {
+            need_comma = true;
+        }
+        if let Some(spec) = &self.grouping_sets {
+            if need_comma {
                 write!(f, ", ")?;
             }
+            write!(f, "grouping_sets={}", spec.groups.len())?;
+            need_comma = true;
         }
         if !self.aggr_exprs.is_empty() {
+            if need_comma {
+                write!(f, ", ")?;
+            }
             write!(f, "aggr=[")?;
             for (i, aggr) in self.aggr_exprs.iter().enumerate() {
                 if i > 0 {
@@ -2313,7 +2567,9 @@ impl FastUngroupedAccumulator {
                 sum: 0.0,
                 has_val: false,
             },
-            PhysAggKind::Generic(aggr) => Self::Generic(aggr.create_accumulator()?),
+            PhysAggKind::Generic { aggr, .. } => {
+                Self::Generic(aggr.create_accumulator()?)
+            }
         })
     }
 
@@ -3039,7 +3295,7 @@ impl FastGroupsAccumulator {
                 sums: Vec::new(),
                 has_val: None,
             },
-            PhysAggKind::Generic(aggr) => {
+            PhysAggKind::Generic { aggr, .. } => {
                 Self::Generic(create_groups_accumulator(aggr, false)?)
             }
         })
@@ -3274,10 +3530,161 @@ impl FastGroupsAccumulator {
         }
     }
 
+    fn pre_eval_args(
+        &self,
+        batch: &RecordBatch,
+        rebound: bool,
+        args: &mut [ArgEvaluator],
+    ) -> Result<Option<Vec<ArrayRef>>> {
+        match self {
+            Self::CountStar { .. } => Ok(None),
+            Self::CountCol {
+                direct_col,
+                rebound_direct_col,
+                ..
+            } => {
+                let col = if rebound {
+                    *rebound_direct_col
+                } else {
+                    *direct_col
+                };
+                if col.is_some() {
+                    Ok(None)
+                } else {
+                    Ok(Some(vec![args[0].evaluate(batch)?]))
+                }
+            }
+            Self::SumDecimal128 {
+                fast_input,
+                rebound_fast_input,
+                ..
+            } => {
+                let input = if rebound {
+                    *rebound_fast_input
+                } else {
+                    *fast_input
+                };
+                if input.is_some() {
+                    Ok(None)
+                } else {
+                    Ok(Some(vec![args[0].evaluate(batch)?]))
+                }
+            }
+            Self::SumInt64 {
+                direct_col,
+                rebound_direct_col,
+                ..
+            } => {
+                let col = if rebound {
+                    *rebound_direct_col
+                } else {
+                    *direct_col
+                };
+                if col.is_some() {
+                    Ok(None)
+                } else {
+                    Ok(Some(vec![args[0].evaluate(batch)?]))
+                }
+            }
+            Self::SumFloat64 {
+                direct_col,
+                rebound_direct_col,
+                ..
+            } => {
+                let col = if rebound {
+                    *rebound_direct_col
+                } else {
+                    *direct_col
+                };
+                if col.is_some() {
+                    Ok(None)
+                } else {
+                    Ok(Some(vec![args[0].evaluate(batch)?]))
+                }
+            }
+            Self::Generic(_) => Ok(Some(
+                args.iter_mut()
+                    .map(|arg| arg.evaluate(batch))
+                    .collect::<Result<Vec<_>>>()?,
+            )),
+        }
+    }
+
+    fn init_empty_groups(
+        &mut self,
+        total_num_groups: usize,
+        spec: &PhysAggSpec,
+    ) -> Result<()> {
+        match self {
+            Self::CountStar { counts } => {
+                counts.resize(total_num_groups, 0);
+            }
+            Self::CountCol {
+                count_star_idx,
+                counts,
+                null_counts,
+                ..
+            } => {
+                if count_star_idx.is_some() {
+                    if let Some(nc) = null_counts.as_mut() {
+                        nc.resize(total_num_groups, 0);
+                    }
+                } else {
+                    counts.resize(total_num_groups, 0);
+                }
+            }
+            Self::SumDecimal128 { sums, has_val, .. } => {
+                sums.resize(total_num_groups, 0);
+                *has_val = Some(vec![false; total_num_groups]);
+            }
+            Self::SumInt64 { sums, has_val, .. } => {
+                sums.resize(total_num_groups, 0);
+                *has_val = Some(vec![false; total_num_groups]);
+            }
+            Self::SumFloat64 { sums, has_val, .. } => {
+                sums.resize(total_num_groups, 0.0);
+                *has_val = Some(vec![false; total_num_groups]);
+            }
+            Self::Generic(acc) => {
+                let PhysAggKind::Generic { arg_types, .. } = &spec.kind else {
+                    return internal_err!(
+                        "Expected Generic PhysAggKind for Generic accumulator"
+                    );
+                };
+                let empty_args: Vec<ArrayRef> =
+                    arg_types.iter().map(|dt| new_null_array(dt, 0)).collect();
+                acc.update_batch(&empty_args, &[], None, total_num_groups)?;
+            }
+        }
+        Ok(())
+    }
+
     fn update_dense(
         &mut self,
         batch: &RecordBatch,
         rebound: bool,
+        args: &mut [ArgEvaluator],
+        group_indices: &[usize],
+        prev_num_groups: usize,
+        total_num_groups: usize,
+    ) -> Result<()> {
+        self.update_dense_inner(
+            batch,
+            rebound,
+            None,
+            args,
+            group_indices,
+            prev_num_groups,
+            total_num_groups,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn update_dense_inner(
+        &mut self,
+        batch: &RecordBatch,
+        rebound: bool,
+        pre_eval: Option<&[ArrayRef]>,
         args: &mut [ArgEvaluator],
         group_indices: &[usize],
         prev_num_groups: usize,
@@ -3309,6 +3716,8 @@ impl FastGroupsAccumulator {
                 let evaluated;
                 let arr = if let Some(c) = col {
                     batch.column(c)
+                } else if let Some([pe_0, ..]) = pre_eval {
+                    pe_0
                 } else {
                     evaluated = args[0].evaluate(batch)?;
                     &evaluated
@@ -3463,8 +3872,14 @@ impl FastGroupsAccumulator {
                         )?;
                     }
                     None => {
-                        let evaluated = args[0].evaluate(batch)?;
-                        let arr = evaluated
+                        let evaluated;
+                        let arr_ref = if let Some([pe_0, ..]) = pre_eval {
+                            pe_0
+                        } else {
+                            evaluated = args[0].evaluate(batch)?;
+                            &evaluated
+                        };
+                        let arr = arr_ref
                             .as_any()
                             .downcast_ref::<Decimal128Array>()
                             .ok_or_else(|| {
@@ -3555,6 +3970,8 @@ impl FastGroupsAccumulator {
                         let evaluated;
                         let arr_ref = if let Some((c, SumIntInputKind::Int64)) = other {
                             batch.column(c)
+                        } else if let Some([pe_0, ..]) = pre_eval {
+                            pe_0
                         } else {
                             evaluated = args[0].evaluate(batch)?;
                             &evaluated
@@ -3595,6 +4012,8 @@ impl FastGroupsAccumulator {
                 let evaluated;
                 let arr_ref = if let Some(c) = col {
                     batch.column(c)
+                } else if let Some([pe_0, ..]) = pre_eval {
+                    pe_0
                 } else {
                     evaluated = args[0].evaluate(batch)?;
                     &evaluated
@@ -3618,11 +4037,15 @@ impl FastGroupsAccumulator {
                 );
             }
             Self::Generic(acc) => {
-                let arrays = args
-                    .iter_mut()
-                    .map(|arg| arg.evaluate(batch))
-                    .collect::<Result<Vec<_>>>()?;
-                acc.update_batch(&arrays, group_indices, None, total_num_groups)?;
+                if let Some(pe) = pre_eval {
+                    acc.update_batch(pe, group_indices, None, total_num_groups)?;
+                } else {
+                    let arrays = args
+                        .iter_mut()
+                        .map(|arg| arg.evaluate(batch))
+                        .collect::<Result<Vec<_>>>()?;
+                    acc.update_batch(&arrays, group_indices, None, total_num_groups)?;
+                }
             }
         }
         Ok(())
@@ -4461,6 +4884,7 @@ impl FastGroupValues {
 pub(super) struct GroupedState {
     group_values: FastGroupValues,
     group_schema: SchemaRef,
+    grouping_sets: Option<Arc<GroupingSetSpec>>,
     group_exprs: Vec<ArgEvaluator>,
     rebound_group_exprs: Vec<ArgEvaluator>,
     accumulators: Vec<FastGroupsAccumulator>,
@@ -4643,12 +5067,142 @@ impl GroupedState {
         Ok(())
     }
 
+    fn ingest_dense_with_pre_eval(
+        &mut self,
+        batch: &RecordBatch,
+        rebound: bool,
+        group_arrays: &[ArrayRef],
+        pre_eval_args: &[Option<Vec<ArrayRef>>],
+    ) -> Result<()> {
+        let prev_num_groups = self.group_values.len();
+        self.group_values
+            .intern(group_arrays, &mut self.group_indices)?;
+        let total_num_groups = self.group_values.len();
+
+        let args_iter = if rebound {
+            &mut self.rebound_aggr_args
+        } else {
+            &mut self.aggr_args
+        };
+        for ((acc, args), pre_eval) in self
+            .accumulators
+            .iter_mut()
+            .zip(args_iter.iter_mut())
+            .zip(pre_eval_args.iter())
+        {
+            acc.update_dense_inner(
+                batch,
+                rebound,
+                pre_eval.as_deref(),
+                args,
+                &self.group_indices,
+                prev_num_groups,
+                total_num_groups,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn build_null_arrays(
+        &self,
+        spec: &GroupingSetSpec,
+        num_rows: usize,
+    ) -> Vec<Option<ArrayRef>> {
+        spec.col_has_null_mask
+            .iter()
+            .enumerate()
+            .map(|(j, &has_null)| {
+                has_null.then(|| {
+                    new_null_array(self.group_schema.field(j).data_type(), num_rows)
+                })
+            })
+            .collect()
+    }
+
+    fn pre_eval_batch_args(
+        &mut self,
+        batch: &RecordBatch,
+        rebound: bool,
+    ) -> Result<Vec<Option<Vec<ArrayRef>>>> {
+        let args_iter = if rebound {
+            &mut self.rebound_aggr_args
+        } else {
+            &mut self.aggr_args
+        };
+        self.accumulators
+            .iter()
+            .zip(args_iter.iter_mut())
+            .map(|(acc, args)| acc.pre_eval_args(batch, rebound, args))
+            .collect()
+    }
+
+    fn init_empty_grouping_sets(
+        &mut self,
+        spec: &GroupingSetSpec,
+        plan: &AggregatePlan,
+    ) -> Result<()> {
+        if !self.group_values.is_empty() || spec.empty_group_indices.is_empty() {
+            return Ok(());
+        }
+        let n_empty = spec.empty_group_indices.len();
+        let n_expr = self.group_exprs.len();
+        let mut cols = Vec::with_capacity(n_expr + 1);
+        for j in 0..n_expr {
+            cols.push(new_null_array(
+                self.group_schema.field(j).data_type(),
+                n_empty,
+            ));
+        }
+        let ids: Vec<u64> = spec
+            .empty_group_indices
+            .iter()
+            .map(|&idx| spec.grouping_ids[idx])
+            .collect();
+        cols.push(spec.grouping_id_array_for_values(&ids));
+        self.group_values.intern(&cols, &mut self.group_indices)?;
+        let total_num_groups = self.group_values.len();
+        for (acc, phys_spec) in self.accumulators.iter_mut().zip(&plan.phys_aggrs) {
+            acc.init_empty_groups(total_num_groups, phys_spec)?;
+        }
+        self.update_reservation()
+    }
+
     #[cfg(test)]
     fn ingest_dense_unchecked(
         &mut self,
         batch: &RecordBatch,
         rebound: bool,
     ) -> Result<()> {
+        if let Some(spec) = self.grouping_sets.clone() {
+            let num_rows = batch.num_rows();
+            if num_rows == 0 {
+                return Ok(());
+            }
+            let base_group_arrays = self.eval_group_exprs(batch, rebound)?;
+            let null_arrays = self.build_null_arrays(&spec, num_rows);
+            let pre_eval_args = self.pre_eval_batch_args(batch, rebound)?;
+            let mut key_cols = Vec::with_capacity(base_group_arrays.len() + 1);
+            for (g_idx, group_mask) in spec.groups.iter().enumerate() {
+                key_cols.clear();
+                for (j, &is_null) in group_mask.iter().enumerate() {
+                    if is_null {
+                        key_cols.push(Arc::clone(
+                            null_arrays[j].as_ref().expect("precomputed null array"),
+                        ));
+                    } else {
+                        key_cols.push(Arc::clone(&base_group_arrays[j]));
+                    }
+                }
+                key_cols.push(spec.grouping_id_array(g_idx, num_rows));
+                self.ingest_dense_with_pre_eval(
+                    batch,
+                    rebound,
+                    &key_cols,
+                    &pre_eval_args,
+                )?;
+            }
+            return Ok(());
+        }
         let group_arrays = self.eval_group_exprs(batch, rebound)?;
         self.ingest_dense_with_group_arrays(batch, rebound, &group_arrays)
     }
@@ -4679,7 +5233,53 @@ impl GroupedState {
         } else {
             (view.materialize_columns(&self.needed_columns)?, true)
         };
-        if batch.num_rows() == 0 {
+        let num_rows = batch.num_rows();
+        if num_rows == 0 {
+            return Ok(());
+        }
+
+        if let Some(spec) = self.grouping_sets.clone() {
+            let base_group_arrays = self.eval_group_exprs(&batch, rebound)?;
+            let null_arrays = self.build_null_arrays(&spec, num_rows);
+            let pre_eval_args = self.pre_eval_batch_args(&batch, rebound)?;
+            let mut key_cols = Vec::with_capacity(base_group_arrays.len() + 1);
+            for (g_idx, group_mask) in spec.groups.iter().enumerate() {
+                key_cols.clear();
+                for (j, &is_null) in group_mask.iter().enumerate() {
+                    if is_null {
+                        key_cols.push(Arc::clone(
+                            null_arrays[j].as_ref().expect("precomputed null array"),
+                        ));
+                    } else {
+                        key_cols.push(Arc::clone(&base_group_arrays[j]));
+                    }
+                }
+                key_cols.push(spec.grouping_id_array(g_idx, num_rows));
+
+                if self.spill.is_some() && !self.group_values.is_empty() {
+                    let est = self.estimate_batch_delta(num_rows, &key_cols);
+                    if !self.check_batch_headroom(est) {
+                        self.spill_on_oom(tx)?;
+                    }
+                }
+
+                self.ingest_dense_with_pre_eval(
+                    &batch,
+                    rebound,
+                    &key_cols,
+                    &pre_eval_args,
+                )?;
+                if let Err(err) = self.update_reservation() {
+                    if matches!(err, DataFusionError::ResourcesExhausted(_))
+                        && self.spill.is_some()
+                    {
+                        self.spill_on_oom(tx)?;
+                        continue;
+                    }
+                    return Err(err);
+                }
+                self.maybe_flush_preagg(tx)?;
+            }
             return Ok(());
         }
 
@@ -4689,7 +5289,7 @@ impl GroupedState {
         // this batch might exceed the pool; flush consistent state first so we
         // stay well within budget.
         if self.spill.is_some() && !self.group_values.is_empty() {
-            let est = self.estimate_batch_delta(batch.num_rows(), &group_arrays);
+            let est = self.estimate_batch_delta(num_rows, &group_arrays);
             if !self.check_batch_headroom(est) {
                 self.spill_on_oom(tx)?;
             }
@@ -7497,6 +8097,7 @@ impl RadixGroupMerger for DirectGroupedRadixMerger {
 pub(super) struct FinalizedAggregate {
     schema: SchemaRef,
     group_schema: Option<SchemaRef>,
+    grouping_sets: Option<Arc<GroupingSetSpec>>,
     plan: AggregatePlan,
     state_col_counts: Vec<usize>,
     has_float_keys: bool,
@@ -7569,6 +8170,12 @@ impl FinalizedAggregate {
                         tx,
                     )
                     .await;
+                }
+                if state.group_values.is_empty()
+                    && let Some(spec) = &self.grouping_sets
+                    && !spec.empty_group_indices.is_empty()
+                {
+                    state.init_empty_grouping_sets(spec, &self.plan)?;
                 }
                 state
                     .emit(
@@ -11834,6 +12441,7 @@ impl LimitedAggregateCombiner {
                 let dummy = GroupedState {
                     group_values: FastGroupValues::new(Arc::clone(&self.group_schema))?,
                     group_schema: Arc::clone(&self.group_schema),
+                    grouping_sets: None,
                     group_exprs: Vec::new(),
                     rebound_group_exprs: Vec::new(),
                     accumulators: Vec::new(),
