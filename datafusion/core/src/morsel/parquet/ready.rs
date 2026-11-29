@@ -4,11 +4,12 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use datafusion_datasource::morsel::{Morsel, MorselPlanner, PendingMorselPlanner};
 use datafusion_physical_plan::metrics::Count;
 use parking_lot::Mutex;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 
 use super::BulkFilterPlan;
 use super::RunMetrics;
@@ -19,16 +20,21 @@ pub(super) fn channel(
     claimed: Count,
     bulk_filter: Option<Arc<BulkFilterPlan>>,
 ) -> (Publisher, Phase2Queue, ReadyReaders) {
+    let (cancel_tx, cancel_rx) = watch::channel(false);
     let queue = Arc::new(Queue {
         inner: Mutex::new(QueueInner {
             readers: VecDeque::with_capacity(capacity),
             phase2: VecDeque::with_capacity(capacity),
             producers_open: true,
             pending_filter_rgs: 0,
+            cancelled: false,
         }),
         slots: Semaphore::new(capacity),
         available: Semaphore::new(0),
         phase2_available: Semaphore::new(0),
+        cancelled: AtomicBool::new(false),
+        cancel_tx,
+        cancel_rx,
         measurement,
         claimed,
         bulk_filter,
@@ -47,6 +53,7 @@ struct QueueInner {
     phase2: VecDeque<PendingMorselPlanner>,
     producers_open: bool,
     pending_filter_rgs: usize,
+    cancelled: bool,
 }
 
 struct Queue {
@@ -54,6 +61,9 @@ struct Queue {
     slots: Semaphore,
     available: Semaphore,
     phase2_available: Semaphore,
+    cancelled: AtomicBool,
+    cancel_tx: watch::Sender<bool>,
+    cancel_rx: watch::Receiver<bool>,
     measurement: Option<Arc<RunMetrics>>,
     claimed: Count,
     bulk_filter: Option<Arc<BulkFilterPlan>>,
@@ -61,10 +71,39 @@ struct Queue {
 
 impl Queue {
     fn maybe_close(&self, inner: &QueueInner) {
-        if !inner.producers_open && inner.pending_filter_rgs == 0 {
+        if inner.cancelled || (!inner.producers_open && inner.pending_filter_rgs == 0) {
             self.available.close();
             self.phase2_available.close();
         }
+    }
+
+    fn cancel(&self) {
+        let mut inner = self.inner.lock();
+        if inner.cancelled {
+            return;
+        }
+        inner.cancelled = true;
+        self.cancelled.store(true, Ordering::Release);
+        let _ = self.cancel_tx.send_replace(true);
+        let dropped_readers = inner.readers.len();
+        inner.readers.clear();
+        inner.phase2.clear();
+        if let Some(run) = &self.measurement {
+            for _ in 0..dropped_readers {
+                run.ready.pop_estimate();
+            }
+        }
+        self.slots.close();
+        self.available.close();
+        self.phase2_available.close();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    fn cancel_rx(&self) -> watch::Receiver<bool> {
+        self.cancel_rx.clone()
     }
 
     fn push_ready(&self, inner: &mut QueueInner, item: QueuedWork, bytes: usize) {
@@ -115,7 +154,7 @@ impl Drop for FilterRgGuard {
     fn drop(&mut self) {
         if let Some(queue) = self.0.take() {
             let mut inner = queue.inner.lock();
-            inner.pending_filter_rgs -= 1;
+            inner.pending_filter_rgs = inner.pending_filter_rgs.saturating_sub(1);
             queue.maybe_close(&inner);
         }
     }
@@ -157,10 +196,26 @@ pub(super) struct Phase2Task {
 pub(super) struct Publisher(Arc<Queue>);
 
 impl Publisher {
-    pub(super) async fn send(&self, morsel: Box<dyn Morsel>) {
-        let slot = self.0.slots.acquire().await.expect("slots never close");
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.0.is_cancelled()
+    }
+
+    pub(super) fn cancel_rx(&self) -> watch::Receiver<bool> {
+        self.0.cancel_rx()
+    }
+
+    pub(super) async fn send(&self, morsel: Box<dyn Morsel>) -> bool {
+        if self.0.is_cancelled() {
+            return false;
+        }
+        let Ok(slot) = self.0.slots.acquire().await else {
+            return false;
+        };
         let bytes = morsel.buffered_bytes_estimate();
         let mut inner = self.0.inner.lock();
+        if inner.cancelled {
+            return false;
+        }
         self.0.push_ready(
             &mut inner,
             QueuedWork::Morsel {
@@ -170,12 +225,21 @@ impl Publisher {
             bytes,
         );
         slot.forget();
+        true
     }
 
-    pub(super) async fn send_filter(&self, planner: Box<dyn MorselPlanner>) {
-        let slot = self.0.slots.acquire().await.expect("slots never close");
+    pub(super) async fn send_filter(&self, planner: Box<dyn MorselPlanner>) -> bool {
+        if self.0.is_cancelled() {
+            return false;
+        }
+        let Ok(slot) = self.0.slots.acquire().await else {
+            return false;
+        };
         let bytes = planner.buffered_bytes_estimate();
         let mut inner = self.0.inner.lock();
+        if inner.cancelled {
+            return false;
+        }
         inner.pending_filter_rgs += 1;
         self.0.push_ready(
             &mut inner,
@@ -186,6 +250,7 @@ impl Publisher {
             bytes,
         );
         slot.forget();
+        true
     }
 }
 
@@ -201,11 +266,26 @@ impl Drop for Publisher {
 pub(super) struct Phase2Queue(Arc<Queue>);
 
 impl Phase2Queue {
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.0.is_cancelled()
+    }
+
+    pub(super) fn cancel_rx(&self) -> watch::Receiver<bool> {
+        self.0.cancel_rx()
+    }
+
     pub(super) async fn claim(&self) -> Option<Phase2Task> {
+        if self.0.is_cancelled() {
+            return None;
+        }
         if let Ok(item) = self.0.phase2_available.acquire().await {
             item.forget();
         }
-        let io = self.0.inner.lock().phase2.pop_front()?;
+        let mut inner = self.0.inner.lock();
+        if inner.cancelled {
+            return None;
+        }
+        let io = inner.phase2.pop_front()?;
         Some(Phase2Task {
             io,
             permit: SlotPermit::new(Arc::clone(&self.0)),
@@ -222,6 +302,9 @@ impl Phase2Queue {
         let bytes = morsel.buffered_bytes_estimate();
         {
             let mut inner = self.0.inner.lock();
+            if inner.cancelled {
+                return;
+            }
             self.0.push_ready(
                 &mut inner,
                 QueuedWork::Morsel {
@@ -245,6 +328,9 @@ impl Phase2Queue {
     ) {
         let bytes = planner.buffered_bytes_estimate();
         let mut inner = self.0.inner.lock();
+        if inner.cancelled {
+            return;
+        }
         self.0.push_ready(
             &mut inner,
             QueuedWork::FilterStep {
@@ -262,18 +348,29 @@ impl Phase2Queue {
 pub(in crate::morsel) struct ReadyReaders(Arc<Queue>);
 
 impl ReadyReaders {
+    pub(in crate::morsel) fn cancel(&self) {
+        self.0.cancel();
+    }
+
     pub(in crate::morsel) fn bulk_filter(&self) -> Option<&Arc<BulkFilterPlan>> {
         self.0.bulk_filter.as_ref()
     }
 
     pub(in crate::morsel) async fn claim(&self) -> Option<ClaimedWork> {
+        if self.0.is_cancelled() {
+            return None;
+        }
         if let Ok(item) = self.0.available.acquire().await {
             item.forget();
         }
         // On close there can be no more publications. Drain whatever remains
-        // without permits, including racing any peers that already took one.
+        // without permits, including racing any peers that already took one,
+        // unless cancelled early.
         let work = {
             let mut inner = self.0.inner.lock();
+            if inner.cancelled {
+                return None;
+            }
             let work = inner.readers.pop_front()?;
             if let Some(run) = &self.0.measurement {
                 run.ready.pop_estimate();
@@ -318,6 +415,9 @@ impl ReadyReaders {
         filter_guard: FilterRgGuard,
     ) {
         let mut inner = self.0.inner.lock();
+        if inner.cancelled {
+            return;
+        }
         inner.phase2.push_back(io);
         permit.disarm();
         filter_guard.disarm();

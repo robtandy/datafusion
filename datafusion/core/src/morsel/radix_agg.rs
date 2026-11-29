@@ -350,7 +350,6 @@ pub(super) trait RadixGroupMerger: Send + Sync + 'static {
 #[derive(Clone)]
 pub(super) enum ResultOpsRef {
     Pipeline(Arc<super::Pipeline>),
-    #[cfg(test)]
     Empty,
 }
 
@@ -361,12 +360,14 @@ impl ResultOpsRef {
                 super::Sink::Aggregate {
                     result_operators, ..
                 }
+                | super::Sink::LimitedAggregate {
+                    result_operators, ..
+                }
                 | super::Sink::GroupCount {
                     result_operators, ..
                 } => result_operators.as_slice(),
                 _ => &[],
             },
-            #[cfg(test)]
             Self::Empty => &[],
         }
     }

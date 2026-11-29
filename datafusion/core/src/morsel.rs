@@ -78,7 +78,11 @@ mod spill;
 #[cfg(feature = "parquet")]
 use adaptive_filter::CompiledFilter;
 use adaptive_filter::WorkerFilterState;
-use aggregate::{AggregateSink, AggregateState, FinalizedAggregate};
+use aggregate::{
+    AggregateSink, AggregateState, FinalizedAggregate, LimitedAggregateCombiner,
+    LimitedAggregateSink, LimitedAggregateWorkerState, LimitedDistinctSink,
+    LimitedDistinctWorkerState, SharedFrozenGroups, SharedLimitedDistinct,
+};
 use batch::{BatchView, Selection, is_pure_column_projection};
 use count::{CountSink, CountState, FinalizedCount};
 #[cfg(test)]
@@ -103,7 +107,7 @@ pub use metrics::MorselMetrics;
 use metrics::{RunMetrics, WorkerMetrics};
 #[cfg(feature = "parquet")]
 use parquet::{ClaimedWork, ParquetScan, ReadyReaders};
-use radix_agg::ResultOpsRef;
+use radix_agg::{ResultOpsRef, emit_finalized_batch};
 use radix_join::{LocalProbeSpill, ProbeSpillEnv, unpack_build_spill_batch};
 use sort::{
     SharedSortMemory, SharedTopNThreshold, SortSink, SortState, SortedRun, TopNSink,
@@ -141,7 +145,9 @@ fn sink_result_capacity(sink: &Sink, workers: NonZeroUsize) -> usize {
         Sink::Result => result_capacity(workers),
         Sink::Count { .. } => COUNT_RESULT_CAPACITY,
         Sink::GroupCount { .. } => GROUP_COUNT_RESULT_CAPACITY,
-        Sink::Aggregate { .. } => AGGREGATE_RESULT_CAPACITY,
+        Sink::Aggregate { .. }
+        | Sink::LimitedDistinct { .. }
+        | Sink::LimitedAggregate { .. } => AGGREGATE_RESULT_CAPACITY,
         Sink::TopN { .. } => TOPN_RESULT_CAPACITY,
         Sink::Sort { .. } => SORT_RESULT_CAPACITY,
         Sink::Limit { .. } => LIMIT_RESULT_CAPACITY,
@@ -221,6 +227,11 @@ fn estimate_side_size(
                 approx_bytes: bytes,
             }
         }
+        Source::MetadataValues(_) => SideEstimate {
+            is_empty: false,
+            mem_rows: Some(1),
+            approx_bytes: 64,
+        },
         #[cfg(feature = "parquet")]
         Source::Parquet(pq) => {
             let col_width = |f: &Arc<arrow::datatypes::Field>| match f.data_type() {
@@ -709,6 +720,8 @@ enum Operator {
 #[derive(Debug)]
 enum Source {
     Memory(MemorySource),
+    #[cfg_attr(not(feature = "parquet"), expect(dead_code))]
+    MetadataValues(MetadataValuesSource),
     #[cfg(feature = "parquet")]
     Parquet(ParquetScan),
     Stage(StageSource),
@@ -718,6 +731,7 @@ impl Source {
     fn schema(&self) -> &SchemaRef {
         match self {
             Self::Memory(source) => &source.schema,
+            Self::MetadataValues(source) => &source.schema,
             #[cfg(feature = "parquet")]
             Self::Parquet(source) => &source.schema,
             Self::Stage(source) => &source.schema,
@@ -726,11 +740,18 @@ impl Source {
 
     fn has_pushed_filter(&self) -> bool {
         match self {
-            Self::Memory(_) | Self::Stage(_) => false,
+            Self::Memory(_) | Self::MetadataValues(_) | Self::Stage(_) => false,
             #[cfg(feature = "parquet")]
             Self::Parquet(source) => source.pushed_predicate().is_some(),
         }
     }
+}
+
+#[derive(Debug)]
+struct MetadataValuesSource {
+    table: String,
+    batch: RecordBatch,
+    schema: SchemaRef,
 }
 
 #[derive(Debug)]
@@ -1293,6 +1314,14 @@ enum Sink {
         result_operators: Vec<Operator>,
         post_sort: Option<PostSort>,
     },
+    LimitedDistinct {
+        sink: LimitedDistinctSink,
+        result_operators: Vec<Operator>,
+    },
+    LimitedAggregate {
+        sink: LimitedAggregateSink,
+        result_operators: Vec<Operator>,
+    },
     TopN {
         sink: TopNSink,
         result_operators: Vec<Operator>,
@@ -1310,6 +1339,15 @@ enum Sink {
 }
 
 impl Sink {
+    fn is_zero_fetch(&self) -> bool {
+        match self {
+            Self::Limit { fetch: Some(0), .. } => true,
+            Self::LimitedDistinct { sink, .. } => sink.fetch() == 0,
+            Self::LimitedAggregate { sink, .. } => sink.fetch() == 0,
+            _ => false,
+        }
+    }
+
     fn can_attach_post_sort(&self) -> bool {
         matches!(
             self,
@@ -1378,6 +1416,12 @@ impl Sink {
             }
             | Self::Limit {
                 result_operators, ..
+            }
+            | Self::LimitedDistinct {
+                result_operators, ..
+            }
+            | Self::LimitedAggregate {
+                result_operators, ..
             } => {
                 result_operators.extend(ops);
                 Ok(())
@@ -1421,6 +1465,8 @@ impl Sink {
                 post_sort: None, ..
             }
             | Self::Limit { .. }
+            | Self::LimitedDistinct { .. }
+            | Self::LimitedAggregate { .. }
             | Self::HashJoinBuild(_) => None,
         }
     }
@@ -1429,6 +1475,12 @@ impl Sink {
 enum WorkerSinkMemory {
     Reservation(MemoryReservation),
     SpillableReservation(MemoryReservation, Option<SpillContext>),
+    LimitedDistinct(Arc<SharedLimitedDistinct>, MemoryReservation),
+    LimitedAggregate(
+        Arc<SharedFrozenGroups>,
+        MemoryReservation,
+        Option<SpillContext>,
+    ),
     TopN(
         MemoryReservation,
         Option<SpillContext>,
@@ -1447,9 +1499,33 @@ impl WorkerSinkMemory {
         match self {
             Self::SpillableReservation(r, spill) => (r, spill),
             Self::Reservation(r) => (r, None),
-            Self::TopN(..) | Self::HashJoinBuild(..) | Self::SharedSort(..) => {
+            Self::LimitedDistinct(..)
+            | Self::LimitedAggregate(..)
+            | Self::TopN(..)
+            | Self::HashJoinBuild(..)
+            | Self::SharedSort(..) => {
                 panic!("expected MemoryReservation")
             }
+        }
+    }
+
+    fn into_limited_distinct(self) -> (Arc<SharedLimitedDistinct>, MemoryReservation) {
+        match self {
+            Self::LimitedDistinct(shared, r) => (shared, r),
+            _ => panic!("expected LimitedDistinct memory"),
+        }
+    }
+
+    fn into_limited_aggregate(
+        self,
+    ) -> (
+        Arc<SharedFrozenGroups>,
+        MemoryReservation,
+        Option<SpillContext>,
+    ) {
+        match self {
+            Self::LimitedAggregate(shared, r, spill) => (shared, r, spill),
+            _ => panic!("expected LimitedAggregate memory"),
         }
     }
 
@@ -1464,7 +1540,10 @@ impl WorkerSinkMemory {
             Self::TopN(r, spill, threshold) => (r, spill, threshold),
             Self::SpillableReservation(r, spill) => (r, spill, None),
             Self::Reservation(r) => (r, None, None),
-            Self::HashJoinBuild(..) | Self::SharedSort(..) => {
+            Self::LimitedDistinct(..)
+            | Self::LimitedAggregate(..)
+            | Self::HashJoinBuild(..)
+            | Self::SharedSort(..) => {
                 panic!("expected TopN reservation")
             }
         }
@@ -1480,7 +1559,11 @@ impl WorkerSinkMemory {
         match self {
             Self::HashJoinBuild(r, bs, nks) => (r, bs, nks),
             Self::Reservation(r) => (r, None, None),
-            Self::SpillableReservation(..) | Self::TopN(..) | Self::SharedSort(..) => {
+            Self::SpillableReservation(..)
+            | Self::LimitedDistinct(..)
+            | Self::LimitedAggregate(..)
+            | Self::TopN(..)
+            | Self::SharedSort(..) => {
                 panic!("expected HashJoinBuild reservation")
             }
         }
@@ -1491,6 +1574,8 @@ impl WorkerSinkMemory {
             Self::SharedSort(s, spill) => (s, spill),
             Self::Reservation(_)
             | Self::SpillableReservation(..)
+            | Self::LimitedDistinct(..)
+            | Self::LimitedAggregate(..)
             | Self::TopN(..)
             | Self::HashJoinBuild(..) => {
                 panic!("expected SharedSortMemory")
@@ -1504,9 +1589,20 @@ enum WorkerSink {
     Count(CountState),
     GroupCount(Box<GroupCountState>),
     Aggregate(Box<AggregateState>),
+    LimitedDistinct(Box<LimitedDistinctWorkerState>),
+    LimitedAggregate(Box<LimitedAggregateWorkerState>),
     TopN(Box<TopNState>),
     Sort(Box<SortState>),
     HashJoinBuild(Box<HashJoinBuildState>),
+}
+
+impl WorkerSink {
+    fn is_early_stopped(&self) -> bool {
+        match self {
+            Self::LimitedDistinct(local) => local.is_stopped(),
+            _ => false,
+        }
+    }
 }
 
 enum WorkerState {
@@ -1514,6 +1610,7 @@ enum WorkerState {
     Count(CountState),
     GroupCount(Box<GroupCountState>),
     Aggregate(Box<AggregateState>),
+    LimitedAggregate(Box<LimitedAggregateWorkerState>),
     SortedRuns(Vec<SortedRun>),
     HashJoinBuild(Box<HashJoinBuildState>),
 }
@@ -1583,6 +1680,9 @@ struct BuildEmissionTargets<'a> {
     combined_count: Option<&'a mut CountState>,
     combined_group: Option<&'a mut Option<GroupCountState>>,
     combined_agg: Option<&'a mut Option<AggregateState>>,
+    combined_limited_agg: Option<&'a mut Option<LimitedAggregateCombiner>>,
+    shared_limited_distinct: Option<&'a Arc<SharedLimitedDistinct>>,
+    shared_frozen_groups: Option<&'a Arc<SharedFrozenGroups>>,
     sorted_runs: Option<&'a mut Vec<SortedRun>>,
     combined_build: Option<&'a mut HashJoinBuildState>,
     sink_reservation: Option<&'a MemoryReservation>,
@@ -1712,6 +1812,16 @@ impl Pipeline {
                     return Ok(TreeNodeRecursion::Stop);
                 }
             }
+            Sink::LimitedDistinct { sink, .. } => {
+                if sink.apply_expressions(f)? == TreeNodeRecursion::Stop {
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+            }
+            Sink::LimitedAggregate { sink, .. } => {
+                if sink.apply_expressions(f)? == TreeNodeRecursion::Stop {
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+            }
             Sink::TopN { sink, .. } => {
                 if sink.apply_expressions(f)? == TreeNodeRecursion::Stop {
                     return Ok(TreeNodeRecursion::Stop);
@@ -1757,6 +1867,12 @@ impl Pipeline {
             }
             | Sink::Limit {
                 result_operators, ..
+            }
+            | Sink::LimitedDistinct {
+                result_operators, ..
+            }
+            | Sink::LimitedAggregate {
+                result_operators, ..
             } => (result_operators.as_slice(), None),
         };
         if apply_operator_expressions(&self.operators, f)? == TreeNodeRecursion::Stop {
@@ -1784,6 +1900,7 @@ impl Pipeline {
             |(pipeline, mut next, mut worker, mut buffer)| async move {
                 let source = match &pipeline.source {
                     Source::Memory(source) => source,
+                    Source::MetadataValues(_) => unreachable!(),
                     #[cfg(feature = "parquet")]
                     Source::Parquet(_) => unreachable!(),
                     Source::Stage(_) => unreachable!(),
@@ -1919,6 +2036,20 @@ impl Pipeline {
                     .into_spillable_reservation();
                 WorkerSink::Aggregate(Box::new(sink.new_state_with_spill(res, spill)?))
             }
+            Sink::LimitedDistinct { sink, .. } => {
+                let (shared, res) = sink_memory
+                    .expect("limited distinct memory")
+                    .into_limited_distinct();
+                WorkerSink::LimitedDistinct(Box::new(sink.new_worker_state(shared, res)?))
+            }
+            Sink::LimitedAggregate { sink, .. } => {
+                let (shared, res, spill) = sink_memory
+                    .expect("limited aggregate memory")
+                    .into_limited_aggregate();
+                WorkerSink::LimitedAggregate(Box::new(
+                    sink.new_worker_state(shared, res, spill)?,
+                ))
+            }
             Sink::TopN { sink, .. } => {
                 let (res, spill, threshold) =
                     sink_memory.expect("topn reservation").into_topn();
@@ -1944,6 +2075,55 @@ impl Pipeline {
         })
     }
 
+    async fn run_metadata_values_worker(
+        &self,
+        source: &MetadataValuesSource,
+        output: WorkerOutput,
+        sink_memory: Option<WorkerSinkMemory>,
+        join_context: Option<JoinContext>,
+        mut worker: WorkerMetrics,
+    ) -> Result<WorkerState> {
+        let mut sink = self.worker_sink(output.batch_size, sink_memory)?;
+        let mut join_state = join_context.map(|jc| {
+            JoinWorkerState::new(jc.tables, jc.probe_reservation, jc.probe_spill_env)
+        });
+        let mut filters = WorkerFilterState::default();
+        let tx = &output.tx;
+        if !tx.is_closed() && !sink.is_early_stopped() {
+            worker.claim();
+            let batch = source.batch.clone();
+            let cont = if let Some(js) = join_state.as_mut() {
+                self.consume_with_joins(
+                    batch,
+                    tx,
+                    output.batch_size,
+                    &mut sink,
+                    js,
+                    &mut worker,
+                )
+                .await?
+            } else {
+                self.consume_view(
+                    BatchView::all(batch),
+                    tx,
+                    &mut sink,
+                    &mut filters,
+                    &mut worker,
+                )
+                .await?
+            };
+            if !cont {
+                return Ok(WorkerState::None);
+            }
+            worker.complete();
+        }
+        if let Some(js) = join_state.as_mut() {
+            js.finish_probe_spills()?;
+        }
+        drop(join_state);
+        self.finish_worker(sink, &output, worker).await
+    }
+
     async fn run_memory_worker(
         &self,
         source: &MemorySource,
@@ -1959,7 +2139,7 @@ impl Pipeline {
         });
         let mut filters = WorkerFilterState::default();
         let tx = &output.tx;
-        while !tx.is_closed() {
+        while !tx.is_closed() && !sink.is_early_stopped() {
             let start = next.fetch_add(BATCHES_PER_MORSEL, Ordering::Relaxed);
             if start >= source.batches.len() {
                 break;
@@ -1967,7 +2147,7 @@ impl Pipeline {
             worker.claim();
             let end = (start + BATCHES_PER_MORSEL).min(source.batches.len());
             for (index, input) in (start..end).zip(&source.batches[start..end]) {
-                if tx.is_closed() {
+                if tx.is_closed() || sink.is_early_stopped() {
                     return Ok(WorkerState::None);
                 }
                 let batch = worker.process(|| source.read(input))?;
@@ -2029,7 +2209,7 @@ impl Pipeline {
         } else {
             BATCHES_PER_MORSEL
         };
-        while !tx.is_closed() {
+        while !tx.is_closed() && !sink.is_early_stopped() {
             let start = next.fetch_add(stride, Ordering::Relaxed);
             if start >= batches.len() {
                 break;
@@ -2037,7 +2217,7 @@ impl Pipeline {
             worker.claim();
             let end = (start + stride).min(batches.len());
             for (index, input) in (start..end).zip(&batches[start..end]) {
-                if tx.is_closed() {
+                if tx.is_closed() || sink.is_early_stopped() {
                     return Ok(WorkerState::None);
                 }
                 let batch = input.clone();
@@ -2100,20 +2280,20 @@ impl Pipeline {
         } else {
             1
         };
-        while !tx.is_closed() {
+        while !tx.is_closed() && !sink.is_early_stopped() {
             let start = next.fetch_add(stride, Ordering::Relaxed);
             if start >= spill_files.len() {
                 break;
             }
             let end = (start + stride).min(spill_files.len());
             for spill_file in &spill_files[start..end] {
-                if tx.is_closed() {
+                if tx.is_closed() || sink.is_early_stopped() {
                     return Ok(WorkerState::None);
                 }
                 let mut stream = spill_manager
                     .read_spill_as_stream_unbuffered(Arc::clone(spill_file), None)?;
                 while let Some(batch_res) = stream.next().await {
-                    if tx.is_closed() {
+                    if tx.is_closed() || sink.is_early_stopped() {
                         return Ok(WorkerState::None);
                     }
                     let batch = batch_res?;
@@ -2177,8 +2357,11 @@ impl Pipeline {
                 .map(CompiledFilter::new_worker_state)
         });
         let tx = &output.tx;
-        while let Some(claimed) = worker.ready(ready.claim()).await {
-            if tx.is_closed() {
+        while !sink.is_early_stopped()
+            && let Some(claimed) = worker.ready(ready.claim()).await
+        {
+            if tx.is_closed() || sink.is_early_stopped() {
+                ready.cancel();
                 return Ok(WorkerState::None);
             }
             let morsel = match claimed {
@@ -2206,6 +2389,8 @@ impl Pipeline {
                         drop(filter_guard);
                         worker.complete();
                         if let WorkerSink::TopN(local) = &sink {
+                            local.on_parquet_rg_completed();
+                        } else if let WorkerSink::LimitedDistinct(local) = &sink {
                             local.on_parquet_rg_completed();
                         }
                         tokio::task::yield_now().await;
@@ -2246,7 +2431,8 @@ impl Pipeline {
                 }
                 next
             } {
-                if tx.is_closed() {
+                if tx.is_closed() || sink.is_early_stopped() {
+                    ready.cancel();
                     return Ok(WorkerState::None);
                 }
                 let batch = batch?;
@@ -2302,6 +2488,7 @@ impl Pipeline {
                     rg_cpu_ns = rg_cpu_ns.saturating_add(t0.elapsed().as_nanos() as u64);
                 }
                 if !cont {
+                    ready.cancel();
                     return Ok(WorkerState::None);
                 }
                 tokio::task::yield_now().await;
@@ -2311,6 +2498,8 @@ impl Pipeline {
             }
             worker.complete();
             if let WorkerSink::TopN(local) = &sink {
+                local.on_parquet_rg_completed();
+            } else if let WorkerSink::LimitedDistinct(local) = &sink {
                 local.on_parquet_rg_completed();
             }
             tokio::task::yield_now().await;
@@ -2414,6 +2603,13 @@ impl Pipeline {
                 })
             }
             WorkerSink::Aggregate(local) => worker.process(|| {
+                local.add_view_spillable(&view, tx)?;
+                Ok(true)
+            }),
+            WorkerSink::LimitedDistinct(local) => {
+                worker.process(|| local.add_view(&view))
+            }
+            WorkerSink::LimitedAggregate(local) => worker.process(|| {
                 local.add_view_spillable(&view, tx)?;
                 Ok(true)
             }),
@@ -2640,6 +2836,22 @@ impl Pipeline {
                 }
                 Ok(true)
             }),
+            WorkerSink::LimitedDistinct(local) => worker.process(|| {
+                let view =
+                    apply_operators_view_with_filters(&self.operators, view, filters)?;
+                if view.is_empty() {
+                    return Ok(!local.is_stopped());
+                }
+                local.add_view(&view)
+            }),
+            WorkerSink::LimitedAggregate(local) => worker.process(|| {
+                let view =
+                    apply_operators_view_with_filters(&self.operators, view, filters)?;
+                if !view.is_empty() {
+                    local.add_view_spillable(&view, tx)?;
+                }
+                Ok(true)
+            }),
             WorkerSink::TopN(local) => {
                 let view = worker.process(|| {
                     apply_operators_view_with_filters(&self.operators, view, filters)
@@ -2698,6 +2910,10 @@ impl Pipeline {
             WorkerSink::Count(local) => return Ok(WorkerState::Count(local)),
             WorkerSink::GroupCount(local) => return Ok(WorkerState::GroupCount(local)),
             WorkerSink::Aggregate(local) => return Ok(WorkerState::Aggregate(local)),
+            WorkerSink::LimitedDistinct(_) => return Ok(WorkerState::None),
+            WorkerSink::LimitedAggregate(local) => {
+                return Ok(WorkerState::LimitedAggregate(local));
+            }
             WorkerSink::TopN(local) => {
                 if output.tx.is_closed() {
                     return Ok(WorkerState::None);
@@ -3189,6 +3405,14 @@ impl Pipeline {
                     Ok(!tx.is_closed())
                 }
             }
+            WorkerState::LimitedAggregate(local) => {
+                if let Some(Some(combined)) = targets.combined_limited_agg.as_deref_mut()
+                {
+                    combined.merge_worker(*local, tx).await
+                } else {
+                    Ok(!tx.is_closed())
+                }
+            }
             WorkerState::SortedRuns(runs) => {
                 if let Some(sorted_runs) = targets.sorted_runs.as_deref_mut() {
                     sorted_runs.extend(runs);
@@ -3213,6 +3437,23 @@ impl Pipeline {
             Some(WorkerSinkMemory::SharedSort(
                 Arc::clone(shared),
                 targets.sort_spill.cloned(),
+            ))
+        } else if let (Sink::LimitedDistinct { .. }, Some(shared)) =
+            (&self.sink, targets.shared_limited_distinct)
+        {
+            let res = MemoryConsumer::new("MorselLimitedDistinct")
+                .register(context.memory_pool());
+            Some(WorkerSinkMemory::LimitedDistinct(Arc::clone(shared), res))
+        } else if let (Sink::LimitedAggregate { .. }, Some(shared)) =
+            (&self.sink, targets.shared_frozen_groups)
+        {
+            let res = MemoryConsumer::new("MorselLimitedAggregate")
+                .with_can_spill(targets.sink_spill.is_some())
+                .register(context.memory_pool());
+            Some(WorkerSinkMemory::LimitedAggregate(
+                Arc::clone(shared),
+                res,
+                targets.sink_spill.cloned(),
             ))
         } else if matches!(
             self.sink,
@@ -4273,6 +4514,7 @@ impl Pipeline {
                         tasks.spawn(async move {
                             let source = match &pipeline.source {
                                 Source::Memory(source) => source,
+                                Source::MetadataValues(_) => unreachable!(),
                                 #[cfg(feature = "parquet")]
                                 Source::Parquet(_) => unreachable!(),
                                 Source::Stage(_) => unreachable!(),
@@ -4289,6 +4531,28 @@ impl Pipeline {
                                 .await
                         });
                     }
+                }
+                Source::MetadataValues(_) => {
+                    let (pipeline, output) =
+                        (Arc::clone(build_pipeline), build_output.clone());
+                    let reservation = make_build_worker_mem();
+                    let join_ctx = make_nested_join_ctx();
+                    let worker =
+                        WorkerMetrics::for_pipeline(measurement.cloned(), 0, build_label);
+                    tasks.spawn(async move {
+                        let Source::MetadataValues(source) = &pipeline.source else {
+                            unreachable!()
+                        };
+                        pipeline
+                            .run_metadata_values_worker(
+                                source,
+                                output,
+                                reservation,
+                                join_ctx,
+                                worker,
+                            )
+                            .await
+                    });
                 }
                 Source::Stage(_) => {
                     let stage_data = Arc::clone(
@@ -4379,6 +4643,8 @@ impl Pipeline {
                         published_filters,
                         true,
                         None,
+                        None,
+                        None,
                     )?;
                     for id in 0..build_workers.get() {
                         let (pipeline, ready, output) = (
@@ -4464,6 +4730,9 @@ impl Pipeline {
                 combined_count: None,
                 combined_group: None,
                 combined_agg: None,
+                combined_limited_agg: None,
+                shared_limited_distinct: None,
+                shared_frozen_groups: None,
                 sorted_runs: None,
                 combined_build: Some(&mut combined_build),
                 sink_reservation: Some(&build_reservation),
@@ -4556,6 +4825,8 @@ impl Pipeline {
             | Sink::TopN { .. }
             | Sink::Sort { .. }
             | Sink::Limit { .. }
+            | Sink::LimitedDistinct { .. }
+            | Sink::LimitedAggregate { .. }
             | Sink::HashJoinBuild(_) => None,
         }
     }
@@ -4922,7 +5193,7 @@ impl Pipeline {
                 dag.release_pipeline_refs(self);
                 return Ok(None);
             }
-            if matches!(self.sink, Sink::Limit { fetch: Some(0), .. }) {
+            if self.sink.is_zero_fetch() {
                 dag.release_pipeline_refs(self);
                 return Ok(Some(PreparedPipeline {
                     finalized_tables: None,
@@ -5210,6 +5481,9 @@ impl Pipeline {
             Sink::Aggregate { sink, .. } => sink
                 .partial_schema()
                 .and_then(|s| SpillContext::try_new(context, metrics, Arc::clone(s))),
+            Sink::LimitedAggregate { sink, .. } => sink
+                .partial_schema()
+                .and_then(|s| SpillContext::try_new(context, metrics, s)),
             Sink::TopN { sink, .. } => {
                 SpillContext::try_new(context, metrics, Arc::clone(sink.input_schema()))
             }
@@ -5235,6 +5509,8 @@ impl Pipeline {
             Sink::Result
             | Sink::Count { .. }
             | Sink::Limit { .. }
+            | Sink::LimitedDistinct { .. }
+            | Sink::LimitedAggregate { .. }
             | Sink::HashJoinBuild(_) => None,
         };
         let shared_sort_memory = matches!(&self.sink, Sink::Sort { .. }).then(|| {
@@ -5265,6 +5541,40 @@ impl Pipeline {
                     .with_can_spill(sink_spill.is_some())
                     .register(context.memory_pool());
                 Some(sink.new_state_with_spill(res, sink_spill.clone())?)
+            }
+            _ => None,
+        };
+        let shared_limited_distinct = match &self.sink {
+            Sink::LimitedDistinct { sink, .. } if sink.fetch() > 0 => {
+                let res = MemoryConsumer::new("MorselLimitedDistinct")
+                    .register(context.memory_pool());
+                Some(sink.new_shared(res)?)
+            }
+            _ => None,
+        };
+        let shared_frozen_groups = match &self.sink {
+            Sink::LimitedAggregate { sink, .. } if sink.fetch() > 0 => {
+                let res = MemoryConsumer::new("MorselLimitedAggregate")
+                    .register(context.memory_pool());
+                #[cfg(feature = "parquet")]
+                let dyn_binding = match &self.source {
+                    Source::Parquet(pq) => pq.dynamic_frozen_group_filter(),
+                    _ => None,
+                };
+                Some(sink.new_shared(
+                    res,
+                    #[cfg(feature = "parquet")]
+                    dyn_binding,
+                )?)
+            }
+            _ => None,
+        };
+        let mut combined_limited_agg = match (&self.sink, &shared_frozen_groups) {
+            (Sink::LimitedAggregate { sink, .. }, Some(shared)) => {
+                let res = MemoryConsumer::new("MorselLimitedAggregate")
+                    .with_can_spill(sink_spill.is_some())
+                    .register(context.memory_pool());
+                Some(sink.new_combiner(Arc::clone(shared), res, sink_spill.clone())?)
             }
             _ => None,
         };
@@ -5328,6 +5638,19 @@ impl Pipeline {
                         Arc::clone(shared),
                         sort_spill.clone(),
                     ))
+                } else if let Some(shared) = &shared_limited_distinct {
+                    let res = MemoryConsumer::new("MorselLimitedDistinct")
+                        .register(context.memory_pool());
+                    Some(WorkerSinkMemory::LimitedDistinct(Arc::clone(shared), res))
+                } else if let Some(shared) = &shared_frozen_groups {
+                    let res = MemoryConsumer::new("MorselLimitedAggregate")
+                        .with_can_spill(sink_spill.is_some())
+                        .register(context.memory_pool());
+                    Some(WorkerSinkMemory::LimitedAggregate(
+                        Arc::clone(shared),
+                        res,
+                        sink_spill.clone(),
+                    ))
                 } else if matches!(self.sink, Sink::TopN { .. }) {
                     let res = MemoryConsumer::new("MorselTopN")
                         .with_can_spill(sink_spill.is_some())
@@ -5371,6 +5694,7 @@ impl Pipeline {
                         tasks.spawn(async move {
                             let source = match &pipeline.source {
                                 Source::Memory(source) => source,
+                                Source::MetadataValues(_) => unreachable!(),
                                 #[cfg(feature = "parquet")]
                                 Source::Parquet(_) => unreachable!(),
                                 Source::Stage(_) => unreachable!(),
@@ -5386,6 +5710,46 @@ impl Pipeline {
                                 )
                                 .await
                         });
+                    }
+                }
+                Source::MetadataValues(source) => {
+                    for id in 1..self.workers.get() {
+                        drop(make_worker_metrics(id));
+                    }
+                    let local = self
+                        .run_metadata_values_worker(
+                            source,
+                            output.clone(),
+                            make_sink_memory(),
+                            make_join_ctx(),
+                            make_worker_metrics(0),
+                        )
+                        .await?;
+                    match local {
+                        WorkerState::None | WorkerState::HashJoinBuild(_) => {}
+                        WorkerState::Count(local) => combined_count.combine(local)?,
+                        WorkerState::GroupCount(local) => {
+                            if let Some(combined) = combined_group.as_mut()
+                                && !combined.merge_from(*local, &cancel_tx).await?
+                            {
+                                return Ok(());
+                            }
+                        }
+                        WorkerState::Aggregate(local) => {
+                            if let Some(combined) = combined_agg.as_mut()
+                                && !combined.merge_from(*local, &cancel_tx).await?
+                            {
+                                return Ok(());
+                            }
+                        }
+                        WorkerState::LimitedAggregate(local) => {
+                            if let Some(combined) = combined_limited_agg.as_mut()
+                                && !combined.merge_worker(*local, &cancel_tx).await?
+                            {
+                                return Ok(());
+                            }
+                        }
+                        WorkerState::SortedRuns(runs) => sorted_runs.extend(runs),
                     }
                 }
                 Source::Stage(stage_src) => {
@@ -5467,6 +5831,9 @@ impl Pipeline {
                 }
                 #[cfg(feature = "parquet")]
                 Source::Parquet(source) => {
+                    let frozen_dyn_filter = shared_frozen_groups
+                        .as_ref()
+                        .and_then(|s| s.dynamic_filter_expr());
                     let ready = source.start(
                         context,
                         &mut tasks,
@@ -5475,7 +5842,12 @@ impl Pipeline {
                         &published_filters,
                         !self.has_join(),
                         shared_topn_threshold.clone(),
+                        frozen_dyn_filter,
+                        shared_limited_distinct.clone(),
                     )?;
+                    if let Some(shared) = &shared_limited_distinct {
+                        shared.attach_parquet_ready(ready.clone());
+                    }
                     for id in 0..self.workers.get() {
                         let (pipeline, ready, output) =
                             (Arc::clone(&self), ready.clone(), output.clone());
@@ -5578,6 +5950,7 @@ impl Pipeline {
                                 Ok(false) => {
                                     drop(combined_group);
                                     drop(combined_agg);
+                                    drop(combined_limited_agg);
                                     drop(sorted_runs);
                                     abort_and_drain(&mut tasks).await;
                                     drop(sink_reservation);
@@ -5588,6 +5961,36 @@ impl Pipeline {
                                 Err(err) => {
                                     drop(combined_group);
                                     drop(combined_agg);
+                                    drop(combined_limited_agg);
+                                    drop(sorted_runs);
+                                    abort_and_drain(&mut tasks).await;
+                                    drop(sink_reservation);
+                                    drop(shared_sort_memory);
+                                    drop(finalized_tables);
+                                    return Err(err);
+                                }
+                            }
+                        }
+                    }
+                    WorkerState::LimitedAggregate(local) => {
+                        if let Some(combined) = combined_limited_agg.as_mut() {
+                            match combined.merge_worker(*local, &cancel_tx).await {
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    drop(combined_group);
+                                    drop(combined_agg);
+                                    drop(combined_limited_agg);
+                                    drop(sorted_runs);
+                                    abort_and_drain(&mut tasks).await;
+                                    drop(sink_reservation);
+                                    drop(shared_sort_memory);
+                                    drop(finalized_tables);
+                                    return Ok(());
+                                }
+                                Err(err) => {
+                                    drop(combined_group);
+                                    drop(combined_agg);
+                                    drop(combined_limited_agg);
                                     drop(sorted_runs);
                                     abort_and_drain(&mut tasks).await;
                                     drop(sink_reservation);
@@ -5617,11 +6020,18 @@ impl Pipeline {
         // Phase 3: run dependent build-side emission child pipelines (RIGHT/FULL
         // OUTER unmatched build rows, RIGHT/LEFT SEMI matched build rows, ANTI
         // unmatched build rows) strictly after all probe workers complete.
-        if let Some(tables) = &finalized_tables {
+        if let Some(tables) = &finalized_tables
+            && !shared_limited_distinct
+                .as_ref()
+                .is_some_and(|s| s.is_stopped())
+        {
             let mut targets = BuildEmissionTargets {
                 combined_count: Some(&mut combined_count),
                 combined_group: Some(&mut combined_group),
                 combined_agg: Some(&mut combined_agg),
+                combined_limited_agg: Some(&mut combined_limited_agg),
+                shared_limited_distinct: shared_limited_distinct.as_ref(),
+                shared_frozen_groups: shared_frozen_groups.as_ref(),
                 sorted_runs: Some(&mut sorted_runs),
                 combined_build: None,
                 sink_reservation: sink_reservation.as_ref(),
@@ -5801,6 +6211,49 @@ impl Pipeline {
                                 .await?;
                         }
                     }
+                }
+            }
+            Sink::LimitedDistinct {
+                sink,
+                result_operators,
+            } => {
+                if !tx.is_closed()
+                    && !cancel_tx.is_closed()
+                    && let Some(shared) = shared_limited_distinct.as_ref()
+                {
+                    MetricBuilder::new(metrics)
+                        .counter("limited_distinct_finalizations", 0)
+                        .add(1);
+                    if let Some(batch) = sink.finalize(shared)? {
+                        emit_finalized_batch(
+                            batch,
+                            result_operators,
+                            output.batch_size,
+                            &tx,
+                            measurement.map(Arc::as_ref),
+                        )
+                        .await?;
+                    }
+                }
+            }
+            Sink::LimitedAggregate { .. } => {
+                if !tx.is_closed()
+                    && !cancel_tx.is_closed()
+                    && let Some(combiner) = combined_limited_agg.take()
+                {
+                    MetricBuilder::new(metrics)
+                        .counter("limited_aggregate_finalizations", 0)
+                        .add(1);
+                    combiner
+                        .finalize_and_emit(
+                            ResultOpsRef::Pipeline(Arc::clone(&self)),
+                            self.workers.get(),
+                            output.batch_size,
+                            context.memory_pool(),
+                            tx,
+                            measurement.cloned(),
+                        )
+                        .await?;
                 }
             }
             Sink::TopN {
@@ -6020,6 +6473,8 @@ impl MorselExec {
                 Sink::Count { .. }
                 | Sink::GroupCount { .. }
                 | Sink::Aggregate { .. }
+                | Sink::LimitedDistinct { .. }
+                | Sink::LimitedAggregate { .. }
                 | Sink::TopN { .. }
                 | Sink::Sort { .. }
                 | Sink::HashJoinBuild(_) => EmissionType::Final,
@@ -6046,7 +6501,9 @@ impl MorselExec {
             EquivalenceProperties::new(schema)
         };
         let metrics = match &pipeline.source {
-            Source::Memory(_) | Source::Stage(_) => ExecutionPlanMetricsSet::new(),
+            Source::Memory(_) | Source::MetadataValues(_) | Source::Stage(_) => {
+                ExecutionPlanMetricsSet::new()
+            }
             #[cfg(feature = "parquet")]
             Source::Parquet(source) => source.metrics.clone(),
         };
@@ -6087,6 +6544,9 @@ fn display_source(
             "MemTable[{}, projection={:?}]",
             source.table, source.projection
         ),
+        Source::MetadataValues(source) => {
+            write!(f, "MetadataValues[{}]", source.table)
+        }
         #[cfg(feature = "parquet")]
         Source::Parquet(source) => match source.pushed_predicate() {
             Some(predicate) => {
@@ -6156,6 +6616,24 @@ fn display_pipeline_body(
             if let Some(ps) = post_sort {
                 ps.display_summary(f)?;
             }
+        }
+        Sink::LimitedDistinct {
+            sink,
+            result_operators,
+        } => {
+            write!(f, " -> ")?;
+            sink.display_summary(f)?;
+            write!(f, "; FinalizedLimitedDistinctSource")?;
+            display_operators(result_operators, f)?;
+        }
+        Sink::LimitedAggregate {
+            sink,
+            result_operators,
+        } => {
+            write!(f, " -> ")?;
+            sink.display_summary(f)?;
+            write!(f, "; FinalizedLimitedAggregateSource")?;
+            display_operators(result_operators, f)?;
         }
         Sink::TopN {
             sink,
