@@ -16,6 +16,7 @@ import unittest
 from unittest.mock import patch
 
 import pyarrow as pa
+import pyarrow.ipc as pa_ipc
 import pyarrow.parquet as pq
 
 from harness import (
@@ -24,11 +25,16 @@ from harness import (
     STANDARD_TPCH_QUERIES,
     TPCH_TABLES,
     WORKLOADS,
+    ClickHouseRunner,
+    _parse_clickhouse_stderr,
+    clickhouse_cmd_prefix,
     compare_tables,
     dataset_summary,
     evict_files,
+    find_clickhouse_bin,
     generate,
     infer_scale_factor,
+    render_clickhouse_sql,
     render_workload_sql,
     require_cold_cache,
     require_warm_cache,
@@ -39,6 +45,14 @@ from harness import (
     validate_plan,
     warm_files,
 )
+
+
+def _has_clickhouse() -> bool:
+    try:
+        find_clickhouse_bin()
+        return True
+    except FileNotFoundError:
+        return False
 
 
 def _linux_fstype(path: Path) -> str | None:
@@ -1498,7 +1512,409 @@ class TpchHarnessTest(unittest.TestCase):
             )
             q18_report = json.loads(q18_out)
             self.assertEqual(q18_report["memory_limit_bytes"], 512 * 1024)
-            self.assertEqual(q18_report["output_rows"], EXPECTED_SF001_QUERY_ROWS["q18"])
+            self.assertEqual(
+                q18_report["output_rows"], EXPECTED_SF001_QUERY_ROWS["q18"]
+            )
             self.assertGreater(q18_report["spill_count"], 0)
             self.assertGreater(q18_report["spilled_bytes"], 0)
             self.assertGreater(q18_report["spilled_rows"], 0)
+
+    def test_render_clickhouse_sql_preserves_q6_exact_decimal_semantics(self):
+        self.assertIn("clickhouse_default", ARMS)
+        self.assertEqual(ARMS["clickhouse_default"].engine, "clickhouse")
+        self.assertEqual(
+            resolve_arms(["stock_default,clickhouse_default"], ()),
+            ("stock_default", "clickhouse_default"),
+        )
+        q6_sql = render_clickhouse_sql(WORKLOADS["q6"].sql)
+        self.assertIn(
+            "CAST('0.06' AS DECIMAL(15, 2)) - CAST('0.01' AS DECIMAL(15, 2))", q6_sql
+        )
+        self.assertIn(
+            "CAST('0.06' AS DECIMAL(15, 2)) + CAST('0.01' AS DECIMAL(15, 2))", q6_sql
+        )
+        for qname in STANDARD_TPCH_QUERIES:
+            if qname == "q6":
+                continue
+            rendered = render_workload_sql(WORKLOADS[qname], 5.0)
+            self.assertEqual(render_clickhouse_sql(rendered), rendered, msg=qname)
+
+    def test_clickhouse_cmd_prefix_and_stderr_parsing(self):
+        self.assertEqual(
+            clickhouse_cmd_prefix(Path("/usr/bin/clickhouse-local")),
+            ["/usr/bin/clickhouse-local"],
+        )
+        self.assertEqual(
+            clickhouse_cmd_prefix(Path("/opt/clickhouse/clickhouse")),
+            ["/opt/clickhouse/clickhouse", "local"],
+        )
+        stderr_sample = "\n".join(
+            [
+                "0.008",
+                "0.002",
+                "2026.11.29 04:57:19 [ 0 ] UserTimeMicroseconds: 3360 (increment)",
+                "2026.11.29 04:57:19 [ 0 ] SystemTimeMicroseconds: 1136 (increment)",
+                "2026.11.29 04:57:19 [ 0 ] ParquetPrefetcherReadBytes: 8782 (increment)",
+                "2026.11.29 04:57:19 [ 0 ] ParquetReadRowGroups: 2 (increment)",
+                "0.154",
+            ]
+        )
+        seconds, events = _parse_clickhouse_stderr(stderr_sample, expected_statements=3)
+        self.assertAlmostEqual(seconds, 0.154)
+        self.assertEqual(events["UserTimeMicroseconds"], 3360)
+        self.assertEqual(events["SystemTimeMicroseconds"], 1136)
+        self.assertEqual(events["ParquetPrefetcherReadBytes"], 8782)
+        self.assertEqual(events["ParquetReadRowGroups"], 2)
+        with self.assertRaisesRegex(RuntimeError, "expected at least 4"):
+            _parse_clickhouse_stderr(stderr_sample, expected_statements=4)
+
+    def test_clickhouse_runner_uses_fresh_isolated_path_per_call(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = Path(tmp) / "clickhouse"
+            fake_bin.write_text("#!/bin/sh\n")
+            fake_bin.chmod(0o755)
+            data_dir = Path(tmp) / "tpch"
+            data_dir.mkdir()
+
+            sample_table = pa.table({"revenue": pa.array([Decimal("42.00")])})
+            sink = pa.BufferOutputStream()
+            with pa_ipc.new_stream(sink, sample_table.schema) as writer:
+                writer.write_table(sample_table)
+            arrow_bytes = sink.getvalue().to_pybytes()
+
+            seen_paths: list[Path] = []
+            fail_next = False
+
+            def fake_run(
+                cmd, stdout=None, stderr=None, text=False, timeout=None, check=False
+            ):
+                if "--version-clean" in cmd:
+                    return subprocess.CompletedProcess(
+                        cmd, 0, stdout="26.11.1.2942\n", stderr=""
+                    )
+                self.assertIn("--path", cmd)
+                path_idx = cmd.index("--path")
+                ch_path = Path(cmd[path_idx + 1])
+                self.assertTrue(ch_path.is_dir(), msg=f"--path dir missing: {ch_path}")
+                self.assertEqual(
+                    list(ch_path.iterdir()),
+                    [],
+                    msg=f"--path dir must be empty on start: {ch_path}",
+                )
+                # Simulate ClickHouse writing view metadata into --path.
+                (ch_path / "metadata").mkdir()
+                (ch_path / "metadata" / "lineitem.sql").write_text("CREATE VIEW ...")
+                seen_paths.append(ch_path)
+
+                if fail_next:
+                    return subprocess.CompletedProcess(
+                        cmd, 1, stdout=b"", stderr=b"simulated failure"
+                    )
+                if any(arg.startswith("EXPLAIN ") for arg in cmd):
+                    return subprocess.CompletedProcess(
+                        cmd, 0, stdout=b"ReadFromFile\n", stderr=b""
+                    )
+                if "--time" in cmd:
+                    ch_stderr = (
+                        b"0.008\n"
+                        b"2026.11.29 05:00:00 [ 0 ] UserTimeMicroseconds: 1200 (increment)\n"
+                        b"2026.11.29 05:00:00 [ 0 ] SystemTimeMicroseconds: 300 (increment)\n"
+                        b"2026.11.29 05:00:00 [ 0 ] ParquetPrefetcherReadBytes: 4096 (increment)\n"
+                        b"2026.11.29 05:00:00 [ 0 ] ParquetReadRowGroups: 1 (increment)\n"
+                        b"0.025\n"
+                    )
+                    return subprocess.CompletedProcess(
+                        cmd, 0, stdout=arrow_bytes, stderr=ch_stderr
+                    )
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=arrow_bytes, stderr=b""
+                )
+
+            runner = ClickHouseRunner(fake_bin, data_dir, threads=8, timeout=30)
+            workload = WORKLOADS["q6"]
+            with patch("harness.subprocess.run", side_effect=fake_run):
+                tbl = runner.query(workload)
+                self.assertEqual(tbl.num_rows, 1)
+                plan = runner.plan(workload)
+                self.assertEqual(plan, "ReadFromFile")
+                sample = runner.measure(workload)
+                self.assertAlmostEqual(sample["seconds"], 0.025)
+                self.assertEqual(sample["output_rows"], 1)
+                self.assertEqual(sample["clickhouse_version"], "26.11.1.2942")
+                # Repeat query() to confirm distinct --path on consecutive calls.
+                runner.query(workload)
+                # Confirm --path directory is still cleaned up on non-zero returncode.
+                fail_next = True
+                with self.assertRaisesRegex(RuntimeError, "simulated failure"):
+                    runner.query(workload)
+
+            self.assertEqual(len(seen_paths), 5)
+            self.assertEqual(len(set(seen_paths)), 5)
+            for ch_path in seen_paths:
+                self.assertFalse(
+                    ch_path.exists(),
+                    msg=f"temporary --path dir was not cleaned up: {ch_path}",
+                )
+
+    def test_summarize_jsonl_reports_4way_scorecard_with_clickhouse(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            jsonl = Path(tmp) / "four_way.jsonl"
+            records = [
+                {
+                    "record_type": "header",
+                    "host": "test-host",
+                    "arch": "aarch64",
+                    "kernel": "7.0",
+                    "threads": 8,
+                    "cache_regime": "warm",
+                    "warmups": 1,
+                    "repeats": 1,
+                    "build_revision": "deadbeef",
+                    "duckdb_version": "2.0.1",
+                    "clickhouse_version": "26.11.1.833",
+                    "pyarrow_version": "26.0.1",
+                    "morsel_rejections": {},
+                },
+                # q1: stock=200ms, morsel=80ms, duck=100ms, clickhouse=160ms
+                {
+                    "record_type": "trial",
+                    "case": "q1",
+                    "arm": "stock_default",
+                    "seconds": 0.2,
+                    "exec_seconds": 0.19,
+                    "output_rows": 4,
+                    "output_batches": 1,
+                    "parquet_morsels_claimed": 0,
+                },
+                {
+                    "record_type": "trial",
+                    "case": "q1",
+                    "arm": "morsel_pushdown",
+                    "seconds": 0.08,
+                    "exec_seconds": 0.07,
+                    "output_rows": 4,
+                    "output_batches": 1,
+                    "parquet_morsels_claimed": 16,
+                },
+                {
+                    "record_type": "trial",
+                    "case": "q1",
+                    "arm": "duckdb_default",
+                    "seconds": 0.1,
+                    "exec_seconds": None,
+                    "output_rows": 4,
+                    "output_batches": 1,
+                    "parquet_morsels_claimed": None,
+                },
+                {
+                    "record_type": "trial",
+                    "case": "q1",
+                    "arm": "clickhouse_default",
+                    "seconds": 0.16,
+                    "exec_seconds": None,
+                    "output_rows": 4,
+                    "output_batches": 1,
+                    "parquet_morsels_claimed": None,
+                },
+                # q6: stock=800ms, morsel=200ms, duck=200ms, clickhouse=400ms
+                {
+                    "record_type": "trial",
+                    "case": "q6",
+                    "arm": "stock_default",
+                    "seconds": 0.8,
+                    "exec_seconds": 0.78,
+                    "output_rows": 1,
+                    "output_batches": 1,
+                    "parquet_morsels_claimed": 0,
+                },
+                {
+                    "record_type": "trial",
+                    "case": "q6",
+                    "arm": "morsel_pushdown",
+                    "seconds": 0.2,
+                    "exec_seconds": 0.19,
+                    "output_rows": 1,
+                    "output_batches": 1,
+                    "parquet_morsels_claimed": 16,
+                },
+                {
+                    "record_type": "trial",
+                    "case": "q6",
+                    "arm": "duckdb_default",
+                    "seconds": 0.2,
+                    "exec_seconds": None,
+                    "output_rows": 1,
+                    "output_batches": 1,
+                    "parquet_morsels_claimed": None,
+                },
+                {
+                    "record_type": "trial",
+                    "case": "q6",
+                    "arm": "clickhouse_default",
+                    "seconds": 0.4,
+                    "exec_seconds": None,
+                    "output_rows": 1,
+                    "output_batches": 1,
+                    "parquet_morsels_claimed": None,
+                },
+            ]
+            jsonl.write_text("\n".join(json.dumps(r) for r in records) + "\n")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                summarize_jsonl(jsonl)
+            out = buf.getvalue()
+            self.assertIn("ClickHouse: 26.11.1.833", out)
+            self.assertIn("`clickhouse_default` ms", out)
+            self.assertIn("Best Morsel / ClickHouse", out)
+            self.assertIn("0.50x vs `clickhouse_default`", out)
+            self.assertIn("`clickhouse_default`: 253.0 ms", out)
+
+    @unittest.skipUnless(
+        os.getenv("MORSEL_TPCH_RUNNER")
+        and os.getenv("MORSEL_BENCH_REVISION")
+        and _has_clickhouse(),
+        "set MORSEL_TPCH_RUNNER and MORSEL_BENCH_REVISION with clickhouse available for 22/22 ClickHouse parity",
+    )
+    def test_sf001_clickhouse_parity_all_22_queries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "tpch sf001 clickhouse"
+            generate(data_dir, sf=0.01, row_group_size=131_072)
+            out = subprocess.check_output(
+                [
+                    sys.executable,
+                    "-B",
+                    str(Path(__file__).with_name("harness.py")),
+                    "verify",
+                    str(data_dir),
+                    "--runner",
+                    os.environ["MORSEL_TPCH_RUNNER"],
+                    "--threads",
+                    "2",
+                    "--timeout",
+                    "60",
+                    "--queries",
+                    "all",
+                    "--morsel-arms",
+                    "stock_default",
+                    "morsel_pushdown",
+                    "duckdb_default",
+                    "clickhouse_default",
+                ],
+                text=True,
+                timeout=240,
+            )
+            report = json.loads(out)
+            self.assertEqual(report["scale_factor"], 0.01)
+            self.assertTrue(report.get("clickhouse_version"))
+            self.assertEqual(set(report["verified"].keys()), set(STANDARD_TPCH_QUERIES))
+            for qname in STANDARD_TPCH_QUERIES:
+                self.assertEqual(
+                    report["verified"][qname]["rows"],
+                    EXPECTED_SF001_QUERY_ROWS[qname],
+                    msg=qname,
+                )
+                self.assertEqual(
+                    report["verified"][qname]["arms"],
+                    [
+                        "stock_default",
+                        "morsel_pushdown",
+                        "duckdb_default",
+                        "clickhouse_default",
+                    ],
+                    msg=qname,
+                )
+            ch_ev = {
+                e["case"]: e
+                for e in report["evidence"]
+                if e["arm"] == "clickhouse_default"
+            }
+            self.assertEqual(set(ch_ev.keys()), set(STANDARD_TPCH_QUERIES))
+            for qname, ev in ch_ev.items():
+                self.assertEqual(ev["engine"], "clickhouse", msg=qname)
+                self.assertTrue(ev["plan"], msg=qname)
+                self.assertGreater(ev["bytes_scanned"], 0, msg=qname)
+
+    @unittest.skipUnless(
+        sys.platform == "linux"
+        and os.getenv("MORSEL_TPCH_RUNNER")
+        and os.getenv("MORSEL_BENCH_REVISION")
+        and _has_clickhouse(),
+        "set MORSEL_TPCH_RUNNER and MORSEL_BENCH_REVISION on Linux with clickhouse for 4-way warm-cache bench smoke",
+    )
+    def test_sf001_bench_clickhouse_warm_cache_smoke(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "tpch sf001 ch bench"
+            generate(data_dir, sf=0.01, row_group_size=131_072)
+            out = subprocess.check_output(
+                [
+                    sys.executable,
+                    "-B",
+                    str(Path(__file__).with_name("harness.py")),
+                    "bench",
+                    str(data_dir),
+                    "--runner",
+                    os.environ["MORSEL_TPCH_RUNNER"],
+                    "--revision",
+                    os.environ["MORSEL_BENCH_REVISION"],
+                    "--threads",
+                    "2",
+                    "--timeout",
+                    "60",
+                    "--cache",
+                    "warm",
+                    "--warmups",
+                    "0",
+                    "--repeats",
+                    "2",
+                    "--queries",
+                    "q1",
+                    "q6",
+                    "q15",
+                    "--morsel-arms",
+                    "stock_default",
+                    "morsel_pushdown",
+                    "duckdb_default",
+                    "clickhouse_default",
+                ],
+                text=True,
+                timeout=180,
+            )
+            jsonl_path = Path(tmp) / "four_way_smoke.jsonl"
+            jsonl_path.write_text(out)
+            records = [json.loads(line) for line in out.splitlines()]
+            header, trials = records[0], records[1:]
+            self.assertTrue(header["clickhouse_version"])
+            # 3 queries * 4 arms * 2 repeats = 24 trials
+            self.assertEqual(len(trials), 24)
+            ch_trials = [t for t in trials if t["arm"] == "clickhouse_default"]
+            self.assertEqual(len(ch_trials), 6)
+            for trial in ch_trials:
+                self.assertEqual(trial["engine"], "clickhouse")
+                self.assertGreater(trial["seconds"], 0)
+                self.assertGreater(trial["exec_cpu_seconds"], 0)
+                self.assertGreater(trial["bytes_scanned"], 0)
+                self.assertGreater(trial["clickhouse_parquet_row_groups"], 0)
+                self.assertIsNone(trial["operator_compute_ms"])
+                self.assertIsNone(trial["morsel_pipelines"])
+                self.assertEqual(
+                    trial["cache_pages_before"]["resident"],
+                    trial["cache_pages_before"]["total"],
+                )
+                self.assertEqual(
+                    trial["cache_pages_after"]["resident"],
+                    trial["cache_pages_after"]["total"],
+                )
+            summary = subprocess.check_output(
+                [
+                    sys.executable,
+                    "-B",
+                    str(Path(__file__).with_name("harness.py")),
+                    "summarize",
+                    str(jsonl_path),
+                ],
+                text=True,
+                timeout=30,
+            )
+            self.assertIn("`clickhouse_default` ms", summary)
+            self.assertIn("Best Morsel / ClickHouse", summary)
+            self.assertIn(f"ClickHouse: {header['clickhouse_version']}", summary)

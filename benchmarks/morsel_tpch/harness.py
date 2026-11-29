@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import shutil
 import statistics
 import subprocess
 import sys
@@ -85,6 +86,28 @@ def render_workload_sql(workload: "Workload", scale_factor: float | None = None)
             Q11_FRACTION_SENTINEL, f"(0.0001 / {scale_factor:g})"
         )
     return workload.sql
+
+
+_CH_Q6_DISCOUNT_RE = re.compile(
+    r"\b0\.06\s*-\s*0\.01\s+and\s+0\.06\s*\+\s*0\.01\b",
+    re.IGNORECASE,
+)
+
+
+def render_clickhouse_sql(sql: str) -> str:
+    """Apply minimal ClickHouse SQL compatibility adjustments preserving exact semantics.
+
+    ClickHouse parses numeric literals like ``0.06`` as ``Float64``, so TPC-H Q6's
+    ``0.06 + 0.01`` evaluates to IEEE-754 ``0.06999999999999999 < Decimal('0.07')``
+    and excludes ``l_discount = 0.07``. Casting those literals to ``DECIMAL(15, 2)``
+    preserves exact SQL decimal semantics and constant-folds into the same Parquet
+    prewhere range filter (``l_discount >= '0.05' AND l_discount <= '0.07'``).
+    """
+    return _CH_Q6_DISCOUNT_RE.sub(
+        "CAST('0.06' AS DECIMAL(15, 2)) - CAST('0.01' AS DECIMAL(15, 2)) "
+        "and CAST('0.06' AS DECIMAL(15, 2)) + CAST('0.01' AS DECIMAL(15, 2))",
+        sql,
+    )
 
 
 @dataclass(frozen=True)
@@ -488,8 +511,8 @@ def resolve_arms(
 @dataclass(frozen=True)
 class Arm:
     name: str
-    engine: str  # "datafusion" or "duckdb"
-    mode: str | None  # "off", "required", or None for duckdb
+    engine: str  # "datafusion", "duckdb", or "clickhouse"
+    mode: str | None  # "off", "required", or None for duckdb/clickhouse
     profile: str  # "no_pushdown", "default", "pruning", "pushdown"
     label: str
 
@@ -550,6 +573,13 @@ ARMS: dict[str, Arm] = {
         mode=None,
         profile="default",
         label="DuckDB (default settings)",
+    ),
+    "clickhouse_default": Arm(
+        name="clickhouse_default",
+        engine="clickhouse",
+        mode=None,
+        profile="default",
+        label="ClickHouse local (default settings)",
     ),
 }
 
@@ -856,6 +886,247 @@ class DuckDbRunner:
 
     def profile(self, workload: Workload) -> dict:
         return json.loads(self._run("profile", workload))
+
+
+_CH_TIME_LINE_RE = re.compile(r"^\d+(?:\.\d+)?$")
+_CH_PROFILE_EVENT_RE = re.compile(
+    r"\]\s+([A-Za-z0-9_]+):\s+(\d+)\s+\((?:increment|gauge)\)$"
+)
+
+
+def find_clickhouse_bin(explicit: Path | None = None) -> Path:
+    """Locate the clickhouse or clickhouse-local binary."""
+    candidates: list[Path] = []
+    if explicit is not None:
+        return explicit.resolve(strict=True)
+    env_bin = os.getenv("CLICKHOUSE_BIN")
+    if env_bin:
+        return Path(env_bin).resolve(strict=True)
+    for name in ("clickhouse-local", "clickhouse"):
+        found = shutil.which(name)
+        if found:
+            candidates.append(Path(found))
+    candidates.append(Path.home() / ".cache" / "clickhouse" / "clickhouse")
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand.resolve()
+    raise FileNotFoundError(
+        "clickhouse binary not found; pass --clickhouse-bin, set CLICKHOUSE_BIN, "
+        "or install clickhouse / clickhouse-local on PATH"
+    )
+
+
+def clickhouse_cmd_prefix(binary: Path) -> list[str]:
+    if binary.name.startswith("clickhouse-local"):
+        return [str(binary)]
+    return [str(binary), "local"]
+
+
+def clickhouse_version(binary: Path) -> str:
+    res = subprocess.run(
+        [*clickhouse_cmd_prefix(binary), "--version-clean"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    return res.stdout.strip()
+
+
+def _parse_clickhouse_stderr(
+    stderr_text: str, expected_statements: int
+) -> tuple[float, dict[str, int]]:
+    """Parse --time and --print-profile-events output for the final SELECT statement."""
+    times: list[float] = []
+    blocks: list[dict[str, int]] = []
+    current_events: dict[str, int] = {}
+    for line in stderr_text.splitlines():
+        stripped = line.strip()
+        if _CH_TIME_LINE_RE.match(stripped):
+            times.append(float(stripped))
+            blocks.append(current_events)
+            current_events = {}
+            continue
+        match = _CH_PROFILE_EVENT_RE.search(stripped)
+        if match:
+            name, value = match.group(1), int(match.group(2))
+            current_events[name] = current_events.get(name, 0) + value
+    if len(times) < expected_statements:
+        raise RuntimeError(
+            f"clickhouse --time produced {len(times)} timings, expected at least "
+            f"{expected_statements}; stderr:\n{stderr_text.strip()}"
+        )
+    return times[-1], blocks[-1]
+
+
+def _escape_clickhouse_literal(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("'", "\\'")
+
+
+class ClickHouseRunner:
+    def __init__(self, binary: Path, data_dir: Path, threads: int, timeout: int):
+        self.binary = binary.resolve(strict=True)
+        self.data_dir = data_dir.resolve(strict=True)
+        self.threads = threads
+        self.timeout = timeout
+        self._version: str | None = None
+
+    @property
+    def version(self) -> str:
+        if self._version is None:
+            self._version = clickhouse_version(self.binary)
+        return self._version
+
+    def _view_args(self, workload: Workload) -> list[str]:
+        args: list[str] = []
+        for table in workload.tables:
+            glob = _escape_clickhouse_literal(
+                (self.data_dir / table / "part-*.parquet").as_posix()
+            )
+            args.extend(
+                [
+                    "--query",
+                    f"CREATE VIEW {table} AS SELECT * FROM file('{glob}', Parquet)",
+                ]
+            )
+        return args
+
+    def _base_cmd(self, data_path: Path) -> list[str]:
+        return [
+            *clickhouse_cmd_prefix(self.binary),
+            "--path",
+            str(data_path),
+            "--max_threads",
+            str(self.threads),
+        ]
+
+    def _run(
+        self, operation: str, workload: Workload, extra_args: list[str]
+    ) -> subprocess.CompletedProcess[bytes]:
+        # Give each clickhouse local invocation its own empty --path data dir so
+        # ClickHouse#116042+ builds do not persist views under ~/.local/share/clickhouse-local.
+        ch_path = Path(tempfile.mkdtemp(prefix="morsel_tpch_ch_"))
+        try:
+            cmd = [*self._base_cmd(ch_path), *extra_args]
+            result = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=self.timeout,
+            )
+        finally:
+            shutil.rmtree(ch_path, ignore_errors=True)
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"clickhouse {operation} failed on {workload.name} "
+                f"(rc={result.returncode}): "
+                f"{result.stderr.decode(errors='replace').strip()}"
+            )
+        return result
+
+    def query(self, workload: Workload) -> pa.Table:
+        sql = render_clickhouse_sql(workload.sql)
+        result = self._run(
+            "query",
+            workload,
+            [*self._view_args(workload), "--query", f"{sql} FORMAT ArrowStream"],
+        )
+        return pa_ipc.open_stream(result.stdout).read_all()
+
+    def plan(self, workload: Workload) -> str:
+        sql = render_clickhouse_sql(workload.sql)
+        result = self._run(
+            "plan",
+            workload,
+            [*self._view_args(workload), "--query", f"EXPLAIN {sql}"],
+        )
+        return result.stdout.decode(errors="replace").strip()
+
+    def measure(self, workload: Workload) -> dict:
+        sql = render_clickhouse_sql(workload.sql)
+        result = self._run(
+            "measure",
+            workload,
+            [
+                "--time",
+                "--print-profile-events",
+                "--profile-events-delay-ms",
+                "-1",
+                *self._view_args(workload),
+                "--query",
+                f"{sql} FORMAT ArrowStream",
+            ],
+        )
+        stderr_text = result.stderr.decode(errors="replace")
+        seconds, events = _parse_clickhouse_stderr(
+            stderr_text, expected_statements=len(workload.tables) + 1
+        )
+        output_rows = 0
+        output_batches = 0
+        for batch in pa_ipc.open_stream(result.stdout):
+            if batch.num_rows:
+                output_rows += batch.num_rows
+                output_batches += 1
+
+        user_us = events.get("UserTimeMicroseconds")
+        sys_us = events.get("SystemTimeMicroseconds")
+        if user_us is not None or sys_us is not None:
+            exec_cpu_seconds = ((user_us or 0) + (sys_us or 0)) / 1_000_000.0
+        elif "OSCPUVirtualTimeMicroseconds" in events:
+            exec_cpu_seconds = events["OSCPUVirtualTimeMicroseconds"] / 1_000_000.0
+        else:
+            exec_cpu_seconds = None
+
+        return {
+            "clickhouse_version": self.version,
+            "clickhouse_parquet_row_groups": events.get("ParquetReadRowGroups"),
+            "output_rows": output_rows,
+            "output_batches": output_batches,
+            "register_seconds": None,
+            "plan_seconds": None,
+            "exec_seconds": None,
+            "exec_cpu_seconds": exec_cpu_seconds,
+            "first_output_seconds": None,
+            "first_8192_seconds": None,
+            "seconds": seconds,
+            "plan": None,
+            "parquet_morsels_claimed": None,
+            "count_finalizations": None,
+            "group_count_finalizations": None,
+            "aggregate_finalizations": None,
+            "join_build_finalizations": None,
+            "join_empty_build_short_circuits": None,
+            "join_null_aware_short_circuits": None,
+            "join_dynamic_filters_pushed": None,
+            "join_dynamic_filter_short_circuits": None,
+            "adaptive_row_filter_rgs": None,
+            "adaptive_bulk_decode_rgs": None,
+            "adaptive_fast_path_bulk_rgs": None,
+            "adaptive_mode_switches": None,
+            "sort_finalizations": None,
+            "topn_finalizations": None,
+            "bytes_scanned": events.get("ParquetPrefetcherReadBytes"),
+            "memory_limit_bytes": None,
+            "spill_count": None,
+            "spilled_bytes": None,
+            "spilled_rows": None,
+            "worker_claims": None,
+            "worker_completions": None,
+            "morsel_decode_work_ms": None,
+            "morsel_process_work_ms": None,
+            "morsel_ready_wait_ms": None,
+            "morsel_output_wait_ms": None,
+            "morsel_pending_io_ms": None,
+            "morsel_join_combine_work_ms": None,
+            "morsel_join_finalize_work_ms": None,
+            "morsel_sort_finalize_work_ms": None,
+            "morsel_topn_finalize_work_ms": None,
+            "morsel_peak_ready_depth": None,
+            "morsel_peak_output_depth": None,
+            "morsel_pipelines": None,
+            "operator_compute_ms": None,
+        }
 
 
 def _sum_duckdb_operator_timings(nodes: list[dict], out: dict[str, float]):
@@ -1201,9 +1472,20 @@ def validate_plan(
             )
 
 
-def make_runner(arm: Arm, runner_bin: Path, data_dir: Path, threads: int, timeout: int):
+def make_runner(
+    arm: Arm,
+    runner_bin: Path,
+    data_dir: Path,
+    threads: int,
+    timeout: int,
+    clickhouse_bin: Path | None = None,
+):
     if arm.engine == "duckdb":
         return DuckDbRunner(data_dir, threads, timeout)
+    if arm.engine == "clickhouse":
+        return ClickHouseRunner(
+            find_clickhouse_bin(clickhouse_bin), data_dir, threads, timeout
+        )
     return DataFusionRunner(
         runner_bin, data_dir, threads, timeout, arm.mode, arm.profile
     )
@@ -1225,6 +1507,7 @@ def verify_suite(
     query_names: list[str],
     morsel_arms: tuple[str, ...] = DEFAULT_MORSEL_ARMS,
     roadmap_arms: tuple[str, ...] = DEFAULT_ROADMAP_ARMS,
+    clickhouse_bin: Path | None = None,
 ) -> dict:
     summary = dataset_summary(data_dir)
     scale_factor = infer_scale_factor(summary)
@@ -1234,6 +1517,7 @@ def verify_suite(
     verified = {}
     morsel_rejections = {}
     evidence = []
+    ch_version: str | None = None
 
     for qname in query_names:
         workload = _resolve_workload(qname, scale_factor)
@@ -1243,13 +1527,24 @@ def verify_suite(
         arm_names = morsel_arms if workload.morsel_admitted else roadmap_arms
         for arm_name in arm_names:
             arm = ARMS[arm_name]
-            runner = make_runner(arm, runner_bin, data_dir, threads, timeout)
+            runner = make_runner(
+                arm,
+                runner_bin,
+                data_dir,
+                threads,
+                timeout,
+                clickhouse_bin=clickhouse_bin,
+            )
             if arm.engine != "duckdb":
                 actual_table = runner.query(workload)
                 compare_tables(
                     oracle_table, actual_table, workload.ordered, qname, arm_name
                 )
             sample = runner.measure(workload)
+            if arm.engine == "clickhouse":
+                sample["plan"] = runner.plan(workload)
+                if ch_version is None:
+                    ch_version = sample.get("clickhouse_version")
             validate_plan(sample, arm, workload, table_rgs)
             if sample["output_rows"] != oracle_table.num_rows:
                 raise ValueError(
@@ -1298,12 +1593,15 @@ def verify_suite(
                 )
             morsel_rejections[qname] = plan_result["error"]
 
-    return {
+    report = {
         "scale_factor": scale_factor,
         "verified": verified,
         "morsel_rejections": morsel_rejections,
         "evidence": evidence,
     }
+    if ch_version is not None:
+        report["clickhouse_version"] = ch_version
+    return report
 
 
 def run_bench(args):
@@ -1328,6 +1626,7 @@ def run_bench(args):
         query_names,
         morsel_arms=morsel_arms,
         roadmap_arms=roadmap_arms,
+        clickhouse_bin=args.clickhouse_bin,
     )
 
     # Check runner build revision on every DataFusion evidence record.
@@ -1345,6 +1644,7 @@ def run_bench(args):
         "build_revision": args.revision,
         "scale_factor": scale_factor,
         "duckdb_version": duckdb.__version__,
+        "clickhouse_version": verification.get("clickhouse_version"),
         "pyarrow_version": pa.__version__,
         "python_version": platform.python_version(),
         "host": platform.node(),
@@ -1383,7 +1683,12 @@ def run_bench(args):
         arm_names = morsel_arms if workload.morsel_admitted else roadmap_arms
         runners = {
             arm_name: make_runner(
-                ARMS[arm_name], args.runner, data_dir, args.threads, args.timeout
+                ARMS[arm_name],
+                args.runner,
+                data_dir,
+                args.threads,
+                args.timeout,
+                clickhouse_bin=args.clickhouse_bin,
             )
             for arm_name in arm_names
         }
@@ -1456,9 +1761,11 @@ def summarize_jsonl(path: Path):
         f"threads={header['threads']}, cache={header['cache_regime']}, "
         f"warmups={header['warmups']}, repeats={header['repeats']}"
     )
+    ch_ver = header.get("clickhouse_version")
+    ch_ver_str = f", ClickHouse: {ch_ver}" if ch_ver else ""
     print(
-        f"Revision: {header['build_revision']}, DuckDB: {header['duckdb_version']}, "
-        f"PyArrow: {header['pyarrow_version']}"
+        f"Revision: {header['build_revision']}, DuckDB: {header['duckdb_version']}"
+        f"{ch_ver_str}, PyArrow: {header['pyarrow_version']}"
     )
     print()
     print(
@@ -1620,8 +1927,8 @@ def summarize_jsonl(path: Path):
             f"(sum of medians: {stock_sum:.1f} ms vs {duck_sum:.1f} ms, {stock_sum / duck_sum:.2f}x)"
         )
 
-    # 3-way Standard TPC-H Scorecard (Morsel vs Stock vs DuckDB) across all standard
-    # queries present with stock_default, duckdb_default, and >= 1 Morsel arm.
+    # 3-way/4-way Standard TPC-H Scorecard (Morsel vs Stock vs DuckDB [vs ClickHouse])
+    # across all standard queries present with stock_default, duckdb_default, and >= 1 Morsel arm.
     morsel_arm_order = [
         arm_name
         for arm_name in ("morsel_no_pushdown", "morsel_pruning", "morsel_pushdown")
@@ -1634,18 +1941,32 @@ def summarize_jsonl(path: Path):
         and (c, "duckdb_default") in medians
         and any((c, m) in medians for m in morsel_arm_order)
     ]
+    has_clickhouse = bool(shared_3way) and all(
+        (c, "clickhouse_default") in medians for c in shared_3way
+    )
     if shared_3way and morsel_arm_order:
         print()
         morsel_cols = " | ".join(f"`{m}` ms" for m in morsel_arm_order)
         morsel_align = " | ".join("---:" for _ in morsel_arm_order)
-        print(
-            f"| Query | `stock_default` ms | {morsel_cols} | Best Morsel ms (arm) | "
-            f"`duckdb_default` ms | Best Morsel / Stock | Best Morsel / DuckDB |"
-        )
-        print(f"| --- | ---: | {morsel_align} | ---: | ---: | ---: | ---: |")
+        if has_clickhouse:
+            print(
+                f"| Query | `stock_default` ms | {morsel_cols} | Best Morsel ms (arm) | "
+                f"`duckdb_default` ms | `clickhouse_default` ms | "
+                f"Best Morsel / Stock | Best Morsel / DuckDB | Best Morsel / ClickHouse |"
+            )
+            print(
+                f"| --- | ---: | {morsel_align} | ---: | ---: | ---: | ---: | ---: | ---: |"
+            )
+        else:
+            print(
+                f"| Query | `stock_default` ms | {morsel_cols} | Best Morsel ms (arm) | "
+                f"`duckdb_default` ms | Best Morsel / Stock | Best Morsel / DuckDB |"
+            )
+            print(f"| --- | ---: | {morsel_align} | ---: | ---: | ---: | ---: |")
         best_morsel_vals: list[float] = []
         stock_vals: list[float] = []
         duck_vals: list[float] = []
+        ch_vals: list[float] = []
         for c in shared_3way:
             s_ms = medians[(c, "stock_default")]
             d_ms = medians[(c, "duckdb_default")]
@@ -1660,11 +1981,20 @@ def summarize_jsonl(path: Path):
                 f"{medians[(c, m)]:.1f}" if (c, m) in medians else "—"
                 for m in morsel_arm_order
             )
-            print(
-                f"| `{c}` | {s_ms:.1f} | {m_cells} | "
-                f"{best_ms:.1f} (`{best_arm}`) | {d_ms:.1f} | "
-                f"{best_ms / s_ms:.2f}x | {best_ms / d_ms:.2f}x |"
-            )
+            if has_clickhouse:
+                ch_ms = medians[(c, "clickhouse_default")]
+                ch_vals.append(ch_ms)
+                print(
+                    f"| `{c}` | {s_ms:.1f} | {m_cells} | "
+                    f"{best_ms:.1f} (`{best_arm}`) | {d_ms:.1f} | {ch_ms:.1f} | "
+                    f"{best_ms / s_ms:.2f}x | {best_ms / d_ms:.2f}x | {best_ms / ch_ms:.2f}x |"
+                )
+            else:
+                print(
+                    f"| `{c}` | {s_ms:.1f} | {m_cells} | "
+                    f"{best_ms:.1f} (`{best_arm}`) | {d_ms:.1f} | "
+                    f"{best_ms / s_ms:.2f}x | {best_ms / d_ms:.2f}x |"
+                )
 
         n_q = len(shared_3way)
         s_gm = statistics.geometric_mean(stock_vals)
@@ -1680,30 +2010,56 @@ def summarize_jsonl(path: Path):
             else:
                 m_gm_cells.append("—")
                 m_sum_cells.append("—")
-        print(
-            f"| **GeoMean ({n_q}/{len(STANDARD_TPCH_QUERIES)})** | **{s_gm:.1f}** | "
-            f"{' | '.join(m_gm_cells)} | **{b_gm:.1f}** | **{d_gm:.1f}** | "
-            f"**{b_gm / s_gm:.2f}x** | **{b_gm / d_gm:.2f}x** |"
-        )
         s_sum = sum(stock_vals)
         d_sum = sum(duck_vals)
         b_sum = sum(best_morsel_vals)
-        print(
-            f"| **Sum ({n_q}/{len(STANDARD_TPCH_QUERIES)})** | **{s_sum:.1f}** | "
-            f"{' | '.join(m_sum_cells)} | **{b_sum:.1f}** | **{d_sum:.1f}** | "
-            f"**{b_sum / s_sum:.2f}x** | **{b_sum / d_sum:.2f}x** |"
-        )
+        if has_clickhouse:
+            ch_gm = statistics.geometric_mean(ch_vals)
+            ch_sum = sum(ch_vals)
+            print(
+                f"| **GeoMean ({n_q}/{len(STANDARD_TPCH_QUERIES)})** | **{s_gm:.1f}** | "
+                f"{' | '.join(m_gm_cells)} | **{b_gm:.1f}** | **{d_gm:.1f}** | **{ch_gm:.1f}** | "
+                f"**{b_gm / s_gm:.2f}x** | **{b_gm / d_gm:.2f}x** | **{b_gm / ch_gm:.2f}x** |"
+            )
+            print(
+                f"| **Sum ({n_q}/{len(STANDARD_TPCH_QUERIES)})** | **{s_sum:.1f}** | "
+                f"{' | '.join(m_sum_cells)} | **{b_sum:.1f}** | **{d_sum:.1f}** | **{ch_sum:.1f}** | "
+                f"**{b_sum / s_sum:.2f}x** | **{b_sum / d_sum:.2f}x** | **{b_sum / ch_sum:.2f}x** |"
+            )
+        else:
+            print(
+                f"| **GeoMean ({n_q}/{len(STANDARD_TPCH_QUERIES)})** | **{s_gm:.1f}** | "
+                f"{' | '.join(m_gm_cells)} | **{b_gm:.1f}** | **{d_gm:.1f}** | "
+                f"**{b_gm / s_gm:.2f}x** | **{b_gm / d_gm:.2f}x** |"
+            )
+            print(
+                f"| **Sum ({n_q}/{len(STANDARD_TPCH_QUERIES)})** | **{s_sum:.1f}** | "
+                f"{' | '.join(m_sum_cells)} | **{b_sum:.1f}** | **{d_sum:.1f}** | "
+                f"**{b_sum / s_sum:.2f}x** | **{b_sum / d_sum:.2f}x** |"
+            )
         print()
         for m in morsel_arm_order:
             if all((c, m) in medians for c in shared_3way):
                 m_vals = [medians[(c, m)] for c in shared_3way]
                 m_gm = statistics.geometric_mean(m_vals)
+                ch_ratio_str = (
+                    f", {m_gm / ch_gm:.2f}x vs `clickhouse_default`"
+                    if has_clickhouse
+                    else ""
+                )
                 print(
                     f"Geometric mean ({n_q}/{len(STANDARD_TPCH_QUERIES)} standard queries) "
                     f"`{m}`: {m_gm:.1f} ms "
-                    f"({m_gm / s_gm:.2f}x vs `stock_default`, {m_gm / d_gm:.2f}x vs `duckdb_default`; "
-                    f"sum={sum(m_vals):.1f} ms)"
+                    f"({m_gm / s_gm:.2f}x vs `stock_default`, {m_gm / d_gm:.2f}x vs `duckdb_default`"
+                    f"{ch_ratio_str}; sum={sum(m_vals):.1f} ms)"
                 )
+        if has_clickhouse:
+            print(
+                f"Geometric mean ({n_q}/{len(STANDARD_TPCH_QUERIES)} standard queries) "
+                f"`clickhouse_default`: {ch_gm:.1f} ms "
+                f"({ch_gm / s_gm:.2f}x vs `stock_default`, {ch_gm / d_gm:.2f}x vs `duckdb_default`; "
+                f"sum={ch_sum:.1f} ms)"
+            )
 
     rejections = header.get("morsel_rejections") or {}
     if rejections:
@@ -1836,7 +2192,7 @@ def positive_float(value: str) -> float:
 
 def main():
     parser = argparse.ArgumentParser(
-        description="TPC-H Parquet benchmark suite (Stock DataFusion vs DuckDB vs Morsel)"
+        description="TPC-H Parquet benchmark suite (Stock DataFusion vs Morsel vs DuckDB vs ClickHouse)"
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -1858,6 +2214,12 @@ def main():
     ver = sub.add_parser("verify", help="Verify exact parity and morsel plans")
     ver.add_argument("path", type=Path)
     ver.add_argument("--runner", type=Path, required=True)
+    ver.add_argument(
+        "--clickhouse-bin",
+        type=Path,
+        default=None,
+        help="Path to clickhouse or clickhouse-local binary (auto-discovered if omitted)",
+    )
     ver.add_argument("--threads", type=positive_int, default=4)
     ver.add_argument("--timeout", type=positive_int, default=120)
     ver.add_argument(
@@ -1868,10 +2230,16 @@ def main():
     ver.add_argument("--morsel-arms", nargs="+")
     ver.add_argument("--roadmap-arms", nargs="+")
 
-    bench = sub.add_parser("bench", help="Run controlled 3-way TPC-H benchmark")
+    bench = sub.add_parser("bench", help="Run controlled 3-way/4-way TPC-H benchmark")
     bench.add_argument("path", type=Path)
     bench.add_argument("--runner", type=Path, required=True)
     bench.add_argument("--revision", required=True)
+    bench.add_argument(
+        "--clickhouse-bin",
+        type=Path,
+        default=None,
+        help="Path to clickhouse or clickhouse-local binary (auto-discovered if omitted)",
+    )
     bench.add_argument("--threads", type=positive_int, default=8)
     bench.add_argument("--timeout", type=positive_int, default=120)
     bench.add_argument(
@@ -1957,6 +2325,7 @@ def main():
             query_names,
             morsel_arms=morsel_arms,
             roadmap_arms=roadmap_arms,
+            clickhouse_bin=args.clickhouse_bin,
         )
         print(json.dumps(report, indent=2))
         return
