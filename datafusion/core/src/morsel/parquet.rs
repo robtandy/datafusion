@@ -597,8 +597,8 @@ impl ParquetScan {
     /// (join fan-out) for `key_col_names` in this Parquet build scan:
     /// 1. If Parquet statistics report `Precision::Exact(distinct_count == num_rows)`
     ///    on any key column, keys are provably unique (`Some(1)`).
-    /// 2. Otherwise, for small dimension builds (`<= 131,072` rows, `<= 16 MiB`,
-    ///    `<= 4` files), read ONLY the key column(s) via `ProjectionMask` and
+    /// 2. Otherwise, for small dimension builds (`<= 262,144` rows, `<= 16 MiB`,
+    ///    `<= 4` files), read ONLY the key column(s) via `DataSourceExec` and
     ///    count exact per-key multiplicities, stopping early if any key exceeds
     ///    `max_allowed`.
     /// 3. Returns `None` if fan-out exceeds `max_allowed` or cannot be reliably
@@ -610,7 +610,7 @@ impl ParquetScan {
         key_col_names: &[&str],
         max_allowed: usize,
     ) -> Option<usize> {
-        const MAX_INSPECT_ROWS: usize = 131_072;
+        const MAX_INSPECT_ROWS: usize = 262_144;
         const MAX_INSPECT_FILE_BYTES: u64 = 16 * 1024 * 1024;
         const MAX_INSPECT_FILES: usize = 4;
 
