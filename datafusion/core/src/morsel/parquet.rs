@@ -27,7 +27,7 @@ use datafusion_datasource::morsel::Morselizer;
 use datafusion_datasource::source::{DataSource, DataSourceExec};
 use datafusion_datasource_parquet::{
     AdaptiveRowFilterConfig, AdaptiveRowFilterContext, AdaptiveRowFilterMode,
-    CachedParquetFileReaderFactory, DefaultParquetFileReaderFactory,
+    CachedParquetFileReaderFactory, DefaultParquetFileReaderFactory, ParquetSplitConfig,
     RowFilterSkipPredicate, file_format::ParquetFormat, metadata::DFParquetMetadata,
     source::ParquetSource,
 };
@@ -1538,7 +1538,17 @@ impl ParquetScan {
                 !factory.is::<DefaultParquetFileReaderFactory>()
                     && !factory.is::<CachedParquetFileReaderFactory>()
             });
-        let topn_seed_threshold = has_dynamic_topn_filter
+        // Intra-RG splitting holds `FrontierGuard` and split buffer leases
+        // inside the file continuation planner across slices; never block a
+        // seed lane on `seed_gate` while split execution is enabled.
+        let split_enabled = context
+            .session_config()
+            .get_extension::<ParquetSplitConfig>()
+            .map_or_else(|| ParquetSplitConfig::default().enabled, |c| c.enabled);
+        if split_enabled && let Some(t) = &dynamic_topn_threshold {
+            t.release_seed_gate();
+        }
+        let topn_seed_threshold = (has_dynamic_topn_filter && !split_enabled)
             .then_some(dynamic_topn_threshold)
             .flatten();
         let num_lanes = if has_dynamic_topn_filter && wide_non_pred_payload {
@@ -1865,7 +1875,18 @@ fn bind_pipeline_dynamic_topn_filter(pipeline: &mut Pipeline) -> Result<()> {
         };
         let scan_field = scan_schema.field(col.index());
         let dt = scan_field.data_type();
-        if dt.is_nested() {
+        // Parquet min/max statistics exclude NaN, while Arrow `total_cmp`
+        // orders `+NaN` above `+Inf` (DESC) and `-NaN` below `-Inf` (ASC).
+        // Skip dynamic TopN pushdown on floating-point leading keys so row
+        // groups mixing NaN with finite values are never wrongfully pruned.
+        let unsupported_float_leading = idx == 0
+            && matches!(
+                dt,
+                arrow::datatypes::DataType::Float16
+                    | arrow::datatypes::DataType::Float32
+                    | arrow::datatypes::DataType::Float64
+            );
+        if dt.is_nested() || unsupported_float_leading {
             if idx == 0 {
                 return Ok(());
             }

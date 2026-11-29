@@ -4699,34 +4699,57 @@ async fn topn_dynamic_threshold_all_directions_nulls_ties_offset_and_limit_zero(
                 .collect(),
             fs: (0..64).map(|i| Some(100.0 + i as f64)).collect(),
         },
-        // RG 1: all NULL `k` and `s`, with small `tie` values (0..63)
+        // RG 1: all NULL `k` and `s`, with small `tie` values (0..63) and
+        // finite + NULL `f` (no NaNs here so NaNs live in lower-max RGs below).
         EdgeRgSpec {
             file_idx: 0,
             ks: vec![None; 64],
             ties: (0..64).map(|i| 200 + i).collect(),
             ss: vec![None; 64],
             fs: (0..64)
-                .map(|i| if i % 8 == 0 { None } else { Some(f64::NAN) })
+                .map(|i| {
+                    if i % 8 == 0 {
+                        None
+                    } else {
+                        Some(50.0 + i as f64)
+                    }
+                })
                 .collect(),
         },
         // RG 2: boundary tie cluster k = 10 with HIGH tie values (1000..1063)
+        // and finite `f` mixed with one +NaN and one -NaN.
         EdgeRgSpec {
             file_idx: 1,
             ks: vec![Some(10); 64],
             ties: (0..64).map(|i| 1000 + i).collect(),
             ss: vec![Some("bbb"); 64],
-            fs: (0..64).map(|i| Some(10.0 + (i % 5) as f64)).collect(),
+            fs: (0..64)
+                .map(|i| match i {
+                    0 => Some(f64::NAN),
+                    1 => Some(-f64::NAN),
+                    _ => Some(10.0 + (i % 5) as f64),
+                })
+                .collect(),
         },
         // RG 3: boundary tie cluster k = 10 with LOW tie values (0..63) —
         // MUST NOT be pruned or dropped by strict `< 10` on multi-key sort!
+        // Also mixes +NaN and -NaN into low finite floats [1.0..7.3] so
+        // Parquet min/max statistics would wrongfully prune it on float DESC/ASC.
         EdgeRgSpec {
             file_idx: 1,
             ks: vec![Some(10); 64],
             ties: (0..64).collect(),
             ss: vec![Some("bbb"); 64],
-            fs: (0..64).map(|i| Some(1.0 + i as f64 * 0.1)).collect(),
+            fs: (0..64)
+                .map(|i| match i {
+                    2 => Some(f64::NAN),
+                    3 => Some(-f64::NAN),
+                    _ => Some(1.0 + i as f64 * 0.1),
+                })
+                .collect(),
         },
-        // RG 4: smallest non-null k = 5..8 + mixed NULLs with VERY LOW tie
+        // RG 4: smallest non-null k = 5..8 + mixed NULLs with VERY LOW tie,
+        // mixing finite [-50..13] with +NaN and -NaN.
         EdgeRgSpec {
             file_idx: 2,
             ks: (0..64)
@@ -4736,9 +4759,16 @@ async fn topn_dynamic_threshold_all_directions_nulls_ties_offset_and_limit_zero(
             ss: (0..64)
                 .map(|i| if i < 4 { None } else { Some("aaa") })
                 .collect(),
-            fs: (0..64).map(|i| Some(-50.0 + i as f64)).collect(),
+            fs: (0..64)
+                .map(|i| match i {
+                    5 => Some(f64::NAN),
+                    6 => Some(-f64::NAN),
+                    _ => Some(-50.0 + i as f64),
+                })
+                .collect(),
         },
-        // RG 5: another tie cluster k = 163 (max) with LOW tie values for DESC
+        // RG 5: another tie cluster k = 163 (max) with LOW tie values for DESC,
+        // and high finite `f` [437..500] with NO NaNs so DESC opens it first!
         EdgeRgSpec {
             file_idx: 2,
             ks: vec![Some(163); 64],
@@ -4803,10 +4833,13 @@ async fn topn_dynamic_threshold_all_directions_nulls_ties_offset_and_limit_zero(
         "SELECT s, tie, id FROM edges ORDER BY s ASC NULLS LAST, tie ASC, id ASC LIMIT 10 OFFSET 60",
         "SELECT s, tie, id FROM edges ORDER BY s DESC NULLS FIRST, tie ASC, id ASC LIMIT 10",
         "SELECT s FROM edges ORDER BY s ASC NULLS FIRST LIMIT 5",
-        // Float64 with NaN + NULLs
+        // Float64 with mixed finite + (+NaN / -NaN) + NULLs across row groups
         "SELECT f, id FROM edges ORDER BY f ASC NULLS LAST, id ASC LIMIT 10",
+        "SELECT f, id FROM edges ORDER BY f ASC NULLS FIRST, id ASC LIMIT 10",
         "SELECT f, id FROM edges ORDER BY f DESC NULLS LAST, id ASC LIMIT 10",
         "SELECT f, id FROM edges ORDER BY f DESC NULLS FIRST, id ASC LIMIT 10",
+        "SELECT f FROM edges ORDER BY f DESC NULLS LAST LIMIT 5",
+        "SELECT f FROM edges ORDER BY f ASC NULLS LAST LIMIT 5",
         // LIMIT 0
         "SELECT k, tie, id FROM edges ORDER BY k ASC LIMIT 0",
         // Empty filtered scan (SeedGate must release cleanly without deadlock)
@@ -4814,7 +4847,7 @@ async fn topn_dynamic_threshold_all_directions_nulls_ties_offset_and_limit_zero(
     ];
 
     for pushdown_filters in [true, false] {
-        let make_ctx = |mode: &str| {
+        let make_ctx = |mode: &str, enable_topk_dyn: bool| {
             let dir_path = dir.path().to_str().unwrap().to_owned();
             let mode = mode.to_owned();
             async move {
@@ -4825,6 +4858,10 @@ async fn topn_dynamic_threshold_all_directions_nulls_ties_offset_and_limit_zero(
                 config.options_mut().execution.parquet.pushdown_filters =
                     pushdown_filters;
                 config.options_mut().execution.parquet.reorder_filters = pushdown_filters;
+                config
+                    .options_mut()
+                    .optimizer
+                    .enable_topk_dynamic_filter_pushdown = enable_topk_dyn;
                 let ctx = SessionContext::new_with_config(config);
                 ctx.register_parquet("edges", &dir_path, ParquetReadOptions::default())
                     .await?;
@@ -4834,16 +4871,25 @@ async fn topn_dynamic_threshold_all_directions_nulls_ties_offset_and_limit_zero(
             }
         };
 
-        let stock_ctx = make_ctx("off").await?;
-        let morsel_ctx = make_ctx("required").await?;
+        // Disable TopK dynamic filter on the stock oracle so float DESC + mixed
+        // NaN rows are never dropped by stock Parquet min/max pruning either.
+        let stock_ctx = make_ctx("off", false).await?;
+        let morsel_no_dyn_ctx = make_ctx("required", false).await?;
+        let morsel_ctx = make_ctx("required", true).await?;
 
         for sql in queries {
             let expected = stock_ctx.sql(sql).await?.collect().await?;
+            let no_dyn = morsel_no_dyn_ctx.sql(sql).await?.collect().await?;
             let actual = morsel_ctx.sql(sql).await?.collect().await?;
             assert_eq!(
                 batches_to_sort_string(&actual),
                 batches_to_sort_string(&expected),
-                "parity mismatch (pushdown_filters={pushdown_filters}) on SQL: {sql}"
+                "stock parity mismatch (pushdown_filters={pushdown_filters}) on SQL: {sql}"
+            );
+            assert_eq!(
+                batches_to_sort_string(&actual),
+                batches_to_sort_string(&no_dyn),
+                "morsel no-dyn parity mismatch (pushdown_filters={pushdown_filters}) on SQL: {sql}"
             );
             let exp_rows: usize = expected.iter().map(RecordBatch::num_rows).sum();
             let act_rows: usize = actual.iter().map(RecordBatch::num_rows).sum();
@@ -4961,5 +5007,69 @@ async fn topn_dynamic_threshold_concurrent_plan_reuse_and_early_cancellation()
     let final_batches = collect(Arc::clone(&shared_plan), morsel_ctx.task_ctx()).await?;
     assert_eq!(batches_to_sort_string(&final_batches), expected_str);
     assert!(sum_metric_tree(shared_plan.as_ref(), "topn_dynamic_filters_pushed") >= 1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn topn_dynamic_threshold_with_intra_rg_splitting_does_not_deadlock() -> Result<()>
+{
+    // Regression test for seed-gate + SplitBudget frontier deadlock:
+    // A seed lane must never wait on the TopN seed gate while holding an active
+    // split row group's `FrontierGuard` or split buffer budget, otherwise the
+    // second seed lane blocks forever in `SplitBudget::acquire_frontier`.
+    let dir = wide_six_col_split_fixture(2, 2, 4800)?;
+    let sql = "SELECT * FROM t WHERE a > 990 ORDER BY id DESC LIMIT 100";
+
+    for pushdown_filters in [true, false] {
+        let make_ctx = |mode: &str, with_split: bool| {
+            let dir_path = dir.path().to_str().unwrap().to_owned();
+            let mode = mode.to_owned();
+            async move {
+                let mut config = SessionConfig::new()
+                    .with_target_partitions(8)
+                    .with_repartition_file_scans(false);
+                config.options_mut().execution.parquet.pushdown_filters =
+                    pushdown_filters;
+                config.options_mut().execution.parquet.reorder_filters = pushdown_filters;
+                config.options_mut().execution.parquet.enable_page_index = true;
+                if with_split {
+                    config = config.with_extension(Arc::new(ParquetSplitConfig {
+                        enabled: true,
+                        min_row_group_rows: 800,
+                        target_slice_rows: 300,
+                        split_buffer_cap_bytes: 16 << 10,
+                        ..Default::default()
+                    }));
+                }
+                let ctx = SessionContext::new_with_config(config);
+                ctx.register_parquet("t", &dir_path, ParquetReadOptions::default())
+                    .await?;
+                ctx.sql(&format!("SET datafusion.execution.morsel_mode = '{mode}'"))
+                    .await?;
+                Ok::<_, datafusion::error::DataFusionError>(ctx)
+            }
+        };
+
+        let stock_ctx = make_ctx("off", false).await?;
+        let morsel_ctx = make_ctx("required", true).await?;
+
+        let expected = stock_ctx.sql(sql).await?.collect().await?;
+        let actual = timeout(Duration::from_secs(10), async {
+            morsel_ctx.sql(sql).await?.collect().await
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "TopN dynamic threshold + intra-RG splitting deadlocked (pushdown_filters={pushdown_filters})"
+            )
+        })?;
+
+        assert_eq!(
+            batches_to_sort_string(&actual),
+            batches_to_sort_string(&expected),
+            "parity mismatch with intra-RG splitting (pushdown_filters={pushdown_filters})"
+        );
+    }
+
     Ok(())
 }

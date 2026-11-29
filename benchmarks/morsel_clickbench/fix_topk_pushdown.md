@@ -13,7 +13,7 @@ Native `TopNSink` (`ORDER BY ... LIMIT K [OFFSET O]`) previously did not publish
 ## Changes Implemented (`#237`)
 
 - **Immutable plan-time binding (`datafusion/core/src/morsel/parquet.rs`, `datafusion/core/src/morsel/planner.rs`):**
-  When `enable_dynamic_filter_pushdown` and `enable_topk_dynamic_filter_pushdown` are enabled and a `TopNSink` (`fetch > 0`) sits directly over a native `ParquetScan` (optionally through pass-through `Filter` / `Projection` operators) with a non-nested leading sort key resolving to a physical Parquet column, `bind_dag_dynamic_topn_filters` attaches an immutable `TopNFilterBinding` (for both root pipelines and DAG stages) carrying zero per-run state.
+  When `enable_dynamic_filter_pushdown` and `enable_topk_dynamic_filter_pushdown` are enabled and a `TopNSink` (`fetch > 0`) sits directly over a native `ParquetScan` (optionally through pass-through `Filter` / `Projection` operators) with a non-nested, non-floating-point leading sort key resolving to a physical Parquet column (skipping `Float16`/`Float32`/`Float64` leading keys because Parquet min/max statistics exclude `NaN`), `bind_dag_dynamic_topn_filters` attaches an immutable `TopNFilterBinding` (for both root pipelines and DAG stages) carrying zero per-run state.
 - **Strictly per-run shared monotonic threshold (`datafusion/core/src/morsel/sort.rs`, `datafusion/core/src/morsel.rs`):**
   Each execution of a bound `TopN` pipeline creates a fresh `Arc<SharedTopNThreshold>` owning a live `Arc<DynamicFilterPhysicalExpr>`:
   - For `K + O <= 4096`, tracks the global `(K + O)`-th leading sort key across all workers in a bounded max-heap keyed by Arrow `RowConverter` sort-key bytes; above `4096`, tracks the tightest full worker-heap boundary in O(1) memory.
@@ -22,7 +22,7 @@ Native `TopNSink` (`ORDER BY ... LIMIT K [OFFSET O]`) previously did not publish
 - **Live row-group pruning, file/RG reordering, and `RowFilter` integration (`datafusion/core/src/morsel/parquet.rs`, `datafusion/core/src/morsel/adaptive_filter.rs`, `datafusion/datasource-parquet/src/opener/mod.rs`, `datafusion/datasource-parquet/src/opener/buffered.rs`):**
   - Pushes the live `DynamicFilterPhysicalExpr` into `ParquetSource` alongside `sort_order_for_reorder` (`try_pushdown_sort`) and `reorder_files` so lowest/highest-min files and row groups open first.
   - Wires `RowGroupPruner` into the `buffered == true` morsel readers (`FilteredBufferedReaders`, `FilteredRowGroupPlanner`, `PlainBufferedReaders`, and `SplitPlainBufferedReaders`) without modifying stock `FileStream` (`buffered == false`), recording pruned row groups in `row_groups_pruned_dynamic_filter` and `topn_dynamic_filters_pushed`.
-  - Recognizes `DynamicFilterPhysicalExpr` as infallible/low-cost in `adaptive_filter.rs` so `RowFilter` evaluates narrow `EventTime` bounds before wide `URL` / `SearchPhrase` predicates, skips `BulkDecode` probing on multi-column TopN scans, and seeds up to 2 best-min lanes before launching the remaining file lanes so wave-1 wide payload reads do not flood before the initial threshold is set.
+  - Recognizes `DynamicFilterPhysicalExpr` as infallible/low-cost in `adaptive_filter.rs` so `RowFilter` evaluates narrow `EventTime` bounds before wide `URL` / `SearchPhrase` predicates, skips `BulkDecode` probing on multi-column TopN scans, and (when intra-RG splitting is disabled) seeds up to 2 best-min lanes before launching the remaining file lanes so wave-1 wide payload reads do not flood before the initial threshold is set.
 
 ## Paired Before/After Benchmarks
 
