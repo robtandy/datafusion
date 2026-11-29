@@ -16,8 +16,9 @@ use arrow::array::types::{
     UInt16Type, UInt32Type, UInt64Type,
 };
 use arrow::array::{
-    Array, ArrayRef, ArrowPrimitiveType, Decimal128Array, Float64Array, Int8Array,
-    Int16Array, Int32Array, Int64Array, NullBufferBuilder, PrimitiveArray, RecordBatch,
+    Array, ArrayRef, ArrowPrimitiveType, BinaryArray, BinaryViewArray, Decimal128Array,
+    Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, LargeBinaryArray,
+    LargeStringArray, NullBufferBuilder, PrimitiveArray, RecordBatch, StringArray,
     StringViewArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 use arrow::compute::{take, take_record_batch};
@@ -9095,6 +9096,15 @@ impl LimitedAggregateSink {
         } else {
             None
         };
+        let two_key_col_indices = if self.inner.group_exprs.len() == 2
+            && let (Some(c0), Some(c1)) = (
+                self.inner.group_exprs[0].downcast_ref::<Column>(),
+                self.inner.group_exprs[1].downcast_ref::<Column>(),
+            ) {
+            Some((c0.index(), c1.index()))
+        } else {
+            None
+        };
         Ok(LimitedAggregateWorkerState {
             shared,
             phase,
@@ -9103,6 +9113,7 @@ impl LimitedAggregateSink {
             rebound_group_exprs: self.inner.rebound_group_exprs.clone(),
             needed_columns: self.inner.needed_columns.clone(),
             single_key_col_idx,
+            two_key_col_indices,
             all_count_star: !self.inner.plan.phys_aggrs.is_empty()
                 && self
                     .inner
@@ -9326,8 +9337,10 @@ impl FastPrimTable {
     fn lookup_i64(&self, v: i64) -> u16 {
         match self {
             Self::DenseLut { min, lut, .. } => {
-                let diff = (v as i128).wrapping_sub(*min);
-                if diff >= 0 && (diff as usize) < lut.len() {
+                if let Some(diff) = (v as i128).checked_sub(*min)
+                    && diff >= 0
+                    && diff < lut.len() as i128
+                {
                     unsafe { *lut.get_unchecked(diff as usize) }
                 } else {
                     EMPTY_SLOT
@@ -9356,8 +9369,10 @@ impl FastPrimTable {
     fn lookup_i128(&self, v: i128) -> u16 {
         match self {
             Self::DenseLut { min, lut, .. } => {
-                let diff = v.wrapping_sub(*min);
-                if diff >= 0 && (diff as usize) < lut.len() {
+                if let Some(diff) = v.checked_sub(*min)
+                    && diff >= 0
+                    && diff < lut.len() as i128
+                {
                     unsafe { *lut.get_unchecked(diff as usize) }
                 } else {
                     EMPTY_SLOT
@@ -9791,11 +9806,624 @@ impl FastPrimitiveLookup {
     }
 }
 
+#[inline]
+fn hash_bytes_fast(bytes: &[u8]) -> u64 {
+    let len = bytes.len();
+    let mut h = (len as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mut i = 0usize;
+    while i + 8 <= len {
+        let chunk = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
+        h = (h ^ chunk).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        i += 8;
+    }
+    if i < len {
+        let mut tail = 0u64;
+        for (shift, &b) in bytes[i..].iter().enumerate() {
+            tail |= (b as u64) << (shift * 8);
+        }
+        h = (h ^ tail).wrapping_mul(0x94d0_49bb_1331_11eb);
+    }
+    h ^ (h >> 31)
+}
+
+#[inline]
+fn hash_pair_i64_fast(k0: i64, k1: i64, nm: u8) -> usize {
+    let h = (k0 as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ (k1 as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+        ^ (nm as u64).wrapping_mul(0x94d0_49bb_1331_11eb);
+    ((h ^ (h >> 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize
+}
+
+/// Fast L1-cache flat open-addressed lookup table for single-column string /
+/// binary frozen keys (`Utf8`, `LargeUtf8`, `Utf8View`, `Binary`, `LargeBinary`,
+/// `BinaryView`), eliminating `RowConverter` + `HashMap<Vec<u8>>` overhead.
+struct FastBytesLookup {
+    data_type: DataType,
+    arena: Vec<u8>,
+    hashes: Vec<u64>,
+    offsets: Vec<u32>,
+    lens: Vec<u32>,
+    slots: Vec<u16>,
+    mask: usize,
+    empty_slot: Option<u16>,
+    null_slot: Option<u16>,
+}
+
+macro_rules! dispatch_bytes_array {
+    ($col:expr, $dt:expr, $arr:ident, $get_bytes:ident => $body:expr) => {
+        match $dt {
+            DataType::Utf8 => {
+                let $arr = $col.as_any().downcast_ref::<StringArray>()?;
+                #[inline]
+                fn $get_bytes(a: &StringArray, i: usize) -> &[u8] {
+                    a.value(i).as_bytes()
+                }
+                $body
+            }
+            DataType::LargeUtf8 => {
+                let $arr = $col.as_any().downcast_ref::<LargeStringArray>()?;
+                #[inline]
+                fn $get_bytes(a: &LargeStringArray, i: usize) -> &[u8] {
+                    a.value(i).as_bytes()
+                }
+                $body
+            }
+            DataType::Utf8View => {
+                let $arr = $col.as_any().downcast_ref::<StringViewArray>()?;
+                #[inline]
+                fn $get_bytes(a: &StringViewArray, i: usize) -> &[u8] {
+                    a.value(i).as_bytes()
+                }
+                $body
+            }
+            DataType::Binary => {
+                let $arr = $col.as_any().downcast_ref::<BinaryArray>()?;
+                #[inline]
+                fn $get_bytes(a: &BinaryArray, i: usize) -> &[u8] {
+                    a.value(i)
+                }
+                $body
+            }
+            DataType::LargeBinary => {
+                let $arr = $col.as_any().downcast_ref::<LargeBinaryArray>()?;
+                #[inline]
+                fn $get_bytes(a: &LargeBinaryArray, i: usize) -> &[u8] {
+                    a.value(i)
+                }
+                $body
+            }
+            DataType::BinaryView => {
+                let $arr = $col.as_any().downcast_ref::<BinaryViewArray>()?;
+                #[inline]
+                fn $get_bytes(a: &BinaryViewArray, i: usize) -> &[u8] {
+                    a.value(i)
+                }
+                $body
+            }
+            _ => return None,
+        }
+    };
+}
+
+impl FastBytesLookup {
+    fn try_new(col0: &ArrayRef, num_groups: usize) -> Option<Self> {
+        if num_groups == 0 || num_groups >= EMPTY_SLOT as usize {
+            return None;
+        }
+        let dt = col0.data_type().clone();
+        let cap = num_groups.saturating_mul(2).next_power_of_two().max(8);
+        let mask = cap - 1;
+        let mut arena = Vec::new();
+        let mut hashes = vec![0u64; cap];
+        let mut offsets = vec![0u32; cap];
+        let mut lens = vec![0u32; cap];
+        let mut slots = vec![EMPTY_SLOT; cap];
+        let mut empty_slot: Option<u16> = None;
+        let mut null_slot: Option<u16> = None;
+
+        dispatch_bytes_array!(col0, &dt, arr, get_bytes => {
+            for i in 0..arr.len() {
+                if arr.is_null(i) {
+                    if null_slot.is_none() {
+                        null_slot = Some(i as u16);
+                    }
+                    continue;
+                }
+                let bytes = get_bytes(arr, i);
+                if bytes.is_empty() {
+                    if empty_slot.is_none() {
+                        empty_slot = Some(i as u16);
+                    }
+                    continue;
+                }
+                let offset = u32::try_from(arena.len()).ok()?;
+                let len = u32::try_from(bytes.len()).ok()?;
+                let h = hash_bytes_fast(bytes);
+                let mut pos = (h as usize) & mask;
+                loop {
+                    if slots[pos] == EMPTY_SLOT {
+                        arena.extend_from_slice(bytes);
+                        hashes[pos] = h;
+                        offsets[pos] = offset;
+                        lens[pos] = len;
+                        slots[pos] = i as u16;
+                        break;
+                    }
+                    if hashes[pos] == h && lens[pos] == len {
+                        let o = offsets[pos] as usize;
+                        if &arena[o..o + len as usize] == bytes {
+                            break;
+                        }
+                    }
+                    pos = (pos + 1) & mask;
+                }
+            }
+        });
+        Some(Self {
+            data_type: dt,
+            arena,
+            hashes,
+            offsets,
+            lens,
+            slots,
+            mask,
+            empty_slot,
+            null_slot,
+        })
+    }
+
+    fn memory_size(&self) -> usize {
+        self.arena
+            .capacity()
+            .saturating_add(self.hashes.capacity().saturating_mul(size_of::<u64>()))
+            .saturating_add(self.offsets.capacity().saturating_mul(size_of::<u32>()))
+            .saturating_add(self.lens.capacity().saturating_mul(size_of::<u32>()))
+            .saturating_add(self.slots.capacity().saturating_mul(size_of::<u16>()))
+    }
+
+    #[inline]
+    fn lookup_bytes(&self, bytes: &[u8]) -> u16 {
+        if bytes.is_empty() {
+            return self.empty_slot.unwrap_or(EMPTY_SLOT);
+        }
+        let h = hash_bytes_fast(bytes);
+        let len = bytes.len() as u32;
+        let mut pos = (h as usize) & self.mask;
+        loop {
+            let s = unsafe { *self.slots.get_unchecked(pos) };
+            if s == EMPTY_SLOT {
+                return EMPTY_SLOT;
+            }
+            if unsafe { *self.hashes.get_unchecked(pos) } == h
+                && unsafe { *self.lens.get_unchecked(pos) } == len
+            {
+                let o = unsafe { *self.offsets.get_unchecked(pos) } as usize;
+                if unsafe { self.arena.get_unchecked(o..o + bytes.len()) } == bytes {
+                    return s;
+                }
+            }
+            pos = (pos + 1) & self.mask;
+        }
+    }
+
+    fn count_into_slots(&self, col0: &ArrayRef, counts: &mut [i64]) -> Option<bool> {
+        let null_slot = self.null_slot;
+        let mut any = false;
+        dispatch_bytes_array!(col0, &self.data_type, arr, get_bytes => {
+            if arr.null_count() == 0 {
+                for i in 0..arr.len() {
+                    let s = self.lookup_bytes(get_bytes(arr, i));
+                    if s != EMPTY_SLOT {
+                        unsafe { *counts.get_unchecked_mut(s as usize) += 1 };
+                        any = true;
+                    }
+                }
+            } else {
+                for i in 0..arr.len() {
+                    let s = if arr.is_null(i) {
+                        null_slot.unwrap_or(EMPTY_SLOT)
+                    } else {
+                        self.lookup_bytes(get_bytes(arr, i))
+                    };
+                    if s != EMPTY_SLOT {
+                        unsafe { *counts.get_unchecked_mut(s as usize) += 1 };
+                        any = true;
+                    }
+                }
+            }
+            Some(any)
+        })
+    }
+
+    fn match_slots(
+        &self,
+        col0: &ArrayRef,
+        matched_rows: &mut Vec<u32>,
+        matched_groups: &mut Vec<usize>,
+    ) -> Option<()> {
+        matched_rows.clear();
+        matched_groups.clear();
+        let null_slot = self.null_slot;
+        dispatch_bytes_array!(col0, &self.data_type, arr, get_bytes => {
+            if arr.null_count() == 0 {
+                for i in 0..arr.len() {
+                    let s = self.lookup_bytes(get_bytes(arr, i));
+                    if s != EMPTY_SLOT {
+                        matched_rows.push(i as u32);
+                        matched_groups.push(s as usize);
+                    }
+                }
+            } else {
+                for i in 0..arr.len() {
+                    let s = if arr.is_null(i) {
+                        null_slot.unwrap_or(EMPTY_SLOT)
+                    } else {
+                        self.lookup_bytes(get_bytes(arr, i))
+                    };
+                    if s != EMPTY_SLOT {
+                        matched_rows.push(i as u32);
+                        matched_groups.push(s as usize);
+                    }
+                }
+            }
+            Some(())
+        })
+    }
+}
+
+/// Zero-copy borrowed slice over any `<= 64-bit` signed/unsigned/temporal Arrow
+/// primitive array, allowing `FastTwoPrimLookup` to probe arbitrary 2-column
+/// primitive pairs with zero allocations or `RowConverter` serialization.
+enum PrimI64Slice<'a> {
+    Int8(&'a [i8]),
+    UInt8(&'a [u8]),
+    Int16(&'a [i16]),
+    UInt16(&'a [u16]),
+    Int32(&'a [i32]),
+    UInt32(&'a [u32]),
+    Int64(&'a [i64]),
+}
+
+impl<'a> PrimI64Slice<'a> {
+    fn from_array(col: &'a ArrayRef, dt: &DataType) -> Option<Self> {
+        match dt {
+            DataType::Int8 => Some(Self::Int8(
+                col.as_any()
+                    .downcast_ref::<PrimitiveArray<Int8Type>>()?
+                    .values()
+                    .as_ref(),
+            )),
+            DataType::UInt8 => Some(Self::UInt8(
+                col.as_any()
+                    .downcast_ref::<PrimitiveArray<UInt8Type>>()?
+                    .values()
+                    .as_ref(),
+            )),
+            DataType::Int16 => Some(Self::Int16(
+                col.as_any()
+                    .downcast_ref::<PrimitiveArray<Int16Type>>()?
+                    .values()
+                    .as_ref(),
+            )),
+            DataType::UInt16 => Some(Self::UInt16(
+                col.as_any()
+                    .downcast_ref::<PrimitiveArray<UInt16Type>>()?
+                    .values()
+                    .as_ref(),
+            )),
+            DataType::Int32 => Some(Self::Int32(
+                col.as_any()
+                    .downcast_ref::<PrimitiveArray<Int32Type>>()?
+                    .values()
+                    .as_ref(),
+            )),
+            DataType::UInt32 => Some(Self::UInt32(
+                col.as_any()
+                    .downcast_ref::<PrimitiveArray<UInt32Type>>()?
+                    .values()
+                    .as_ref(),
+            )),
+            DataType::Int64 => Some(Self::Int64(
+                col.as_any()
+                    .downcast_ref::<PrimitiveArray<Int64Type>>()?
+                    .values()
+                    .as_ref(),
+            )),
+            DataType::Date32 => Some(Self::Int32(
+                col.as_any()
+                    .downcast_ref::<PrimitiveArray<Date32Type>>()?
+                    .values()
+                    .as_ref(),
+            )),
+            DataType::Date64 => Some(Self::Int64(
+                col.as_any()
+                    .downcast_ref::<PrimitiveArray<Date64Type>>()?
+                    .values()
+                    .as_ref(),
+            )),
+            DataType::Time32(TimeUnit::Second) => Some(Self::Int32(
+                col.as_any()
+                    .downcast_ref::<PrimitiveArray<Time32SecondType>>()?
+                    .values()
+                    .as_ref(),
+            )),
+            DataType::Time32(TimeUnit::Millisecond) => Some(Self::Int32(
+                col.as_any()
+                    .downcast_ref::<PrimitiveArray<Time32MillisecondType>>()?
+                    .values()
+                    .as_ref(),
+            )),
+            DataType::Time64(TimeUnit::Microsecond) => Some(Self::Int64(
+                col.as_any()
+                    .downcast_ref::<PrimitiveArray<Time64MicrosecondType>>()?
+                    .values()
+                    .as_ref(),
+            )),
+            DataType::Time64(TimeUnit::Nanosecond) => Some(Self::Int64(
+                col.as_any()
+                    .downcast_ref::<PrimitiveArray<Time64NanosecondType>>()?
+                    .values()
+                    .as_ref(),
+            )),
+            DataType::Timestamp(TimeUnit::Second, _) => Some(Self::Int64(
+                col.as_any()
+                    .downcast_ref::<PrimitiveArray<TimestampSecondType>>()?
+                    .values()
+                    .as_ref(),
+            )),
+            DataType::Timestamp(TimeUnit::Millisecond, _) => Some(Self::Int64(
+                col.as_any()
+                    .downcast_ref::<PrimitiveArray<TimestampMillisecondType>>()?
+                    .values()
+                    .as_ref(),
+            )),
+            DataType::Timestamp(TimeUnit::Microsecond, _) => Some(Self::Int64(
+                col.as_any()
+                    .downcast_ref::<PrimitiveArray<TimestampMicrosecondType>>()?
+                    .values()
+                    .as_ref(),
+            )),
+            DataType::Timestamp(TimeUnit::Nanosecond, _) => Some(Self::Int64(
+                col.as_any()
+                    .downcast_ref::<PrimitiveArray<TimestampNanosecondType>>()?
+                    .values()
+                    .as_ref(),
+            )),
+            DataType::Duration(TimeUnit::Second) => Some(Self::Int64(
+                col.as_any()
+                    .downcast_ref::<PrimitiveArray<DurationSecondType>>()?
+                    .values()
+                    .as_ref(),
+            )),
+            DataType::Duration(TimeUnit::Millisecond) => Some(Self::Int64(
+                col.as_any()
+                    .downcast_ref::<PrimitiveArray<DurationMillisecondType>>()?
+                    .values()
+                    .as_ref(),
+            )),
+            DataType::Duration(TimeUnit::Microsecond) => Some(Self::Int64(
+                col.as_any()
+                    .downcast_ref::<PrimitiveArray<DurationMicrosecondType>>()?
+                    .values()
+                    .as_ref(),
+            )),
+            DataType::Duration(TimeUnit::Nanosecond) => Some(Self::Int64(
+                col.as_any()
+                    .downcast_ref::<PrimitiveArray<DurationNanosecondType>>()?
+                    .values()
+                    .as_ref(),
+            )),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    unsafe fn get_unchecked(&self, idx: usize) -> i64 {
+        match self {
+            Self::Int8(s) => (unsafe { *s.get_unchecked(idx) }) as i64,
+            Self::UInt8(s) => (unsafe { *s.get_unchecked(idx) }) as i64,
+            Self::Int16(s) => (unsafe { *s.get_unchecked(idx) }) as i64,
+            Self::UInt16(s) => (unsafe { *s.get_unchecked(idx) }) as i64,
+            Self::Int32(s) => (unsafe { *s.get_unchecked(idx) }) as i64,
+            Self::UInt32(s) => (unsafe { *s.get_unchecked(idx) }) as i64,
+            Self::Int64(s) => unsafe { *s.get_unchecked(idx) },
+        }
+    }
+}
+
+/// Fast L1-cache flat open-addressed lookup table for 2-column `<= 64-bit`
+/// primitive frozen keys (e.g. `("SearchEngineID", "OS")`, `("OS", "AdvEngineID")`).
+struct FastTwoPrimLookup {
+    dt0: DataType,
+    dt1: DataType,
+    keys0: Vec<i64>,
+    keys1: Vec<i64>,
+    null_masks: Vec<u8>,
+    slots: Vec<u16>,
+    mask: usize,
+}
+
+impl FastTwoPrimLookup {
+    fn try_new(col0: &ArrayRef, col1: &ArrayRef, num_groups: usize) -> Option<Self> {
+        if num_groups == 0 || num_groups >= EMPTY_SLOT as usize {
+            return None;
+        }
+        let dt0 = col0.data_type().clone();
+        let dt1 = col1.data_type().clone();
+        let s0 = PrimI64Slice::from_array(col0, &dt0)?;
+        let s1 = PrimI64Slice::from_array(col1, &dt1)?;
+        let cap = num_groups.saturating_mul(2).next_power_of_two().max(8);
+        let mask = cap - 1;
+        let mut keys0 = vec![0i64; cap];
+        let mut keys1 = vec![0i64; cap];
+        let mut null_masks = vec![0u8; cap];
+        let mut slots = vec![EMPTY_SLOT; cap];
+        for i in 0..num_groups {
+            let n0 = col0.is_null(i);
+            let n1 = col1.is_null(i);
+            let nm = u8::from(n0) | (u8::from(n1) << 1);
+            let k0 = if n0 {
+                0
+            } else {
+                unsafe { s0.get_unchecked(i) }
+            };
+            let k1 = if n1 {
+                0
+            } else {
+                unsafe { s1.get_unchecked(i) }
+            };
+            let mut pos = hash_pair_i64_fast(k0, k1, nm) & mask;
+            loop {
+                if slots[pos] == EMPTY_SLOT {
+                    keys0[pos] = k0;
+                    keys1[pos] = k1;
+                    null_masks[pos] = nm;
+                    slots[pos] = i as u16;
+                    break;
+                }
+                if keys0[pos] == k0 && keys1[pos] == k1 && null_masks[pos] == nm {
+                    break;
+                }
+                pos = (pos + 1) & mask;
+            }
+        }
+        Some(Self {
+            dt0,
+            dt1,
+            keys0,
+            keys1,
+            null_masks,
+            slots,
+            mask,
+        })
+    }
+
+    fn memory_size(&self) -> usize {
+        self.keys0
+            .capacity()
+            .saturating_mul(size_of::<i64>() * 2)
+            .saturating_add(self.null_masks.capacity())
+            .saturating_add(self.slots.capacity().saturating_mul(size_of::<u16>()))
+    }
+
+    #[inline]
+    fn lookup(&self, k0: i64, k1: i64, nm: u8) -> u16 {
+        let mut pos = hash_pair_i64_fast(k0, k1, nm) & self.mask;
+        loop {
+            let s = unsafe { *self.slots.get_unchecked(pos) };
+            if s == EMPTY_SLOT {
+                return EMPTY_SLOT;
+            }
+            if unsafe { *self.keys0.get_unchecked(pos) } == k0
+                && unsafe { *self.keys1.get_unchecked(pos) } == k1
+                && unsafe { *self.null_masks.get_unchecked(pos) } == nm
+            {
+                return s;
+            }
+            pos = (pos + 1) & self.mask;
+        }
+    }
+
+    fn count_into_slots(
+        &self,
+        col0: &ArrayRef,
+        col1: &ArrayRef,
+        counts: &mut [i64],
+    ) -> Option<bool> {
+        let s0 = PrimI64Slice::from_array(col0, &self.dt0)?;
+        let s1 = PrimI64Slice::from_array(col1, &self.dt1)?;
+        let len = col0.len();
+        let mut any = false;
+        if col0.null_count() == 0 && col1.null_count() == 0 {
+            for i in 0..len {
+                let k0 = unsafe { s0.get_unchecked(i) };
+                let k1 = unsafe { s1.get_unchecked(i) };
+                let slot = self.lookup(k0, k1, 0);
+                if slot != EMPTY_SLOT {
+                    unsafe { *counts.get_unchecked_mut(slot as usize) += 1 };
+                    any = true;
+                }
+            }
+        } else {
+            for i in 0..len {
+                let n0 = col0.is_null(i);
+                let n1 = col1.is_null(i);
+                let nm = u8::from(n0) | (u8::from(n1) << 1);
+                let k0 = if n0 {
+                    0
+                } else {
+                    unsafe { s0.get_unchecked(i) }
+                };
+                let k1 = if n1 {
+                    0
+                } else {
+                    unsafe { s1.get_unchecked(i) }
+                };
+                let slot = self.lookup(k0, k1, nm);
+                if slot != EMPTY_SLOT {
+                    unsafe { *counts.get_unchecked_mut(slot as usize) += 1 };
+                    any = true;
+                }
+            }
+        }
+        Some(any)
+    }
+
+    fn match_slots(
+        &self,
+        col0: &ArrayRef,
+        col1: &ArrayRef,
+        matched_rows: &mut Vec<u32>,
+        matched_groups: &mut Vec<usize>,
+    ) -> Option<()> {
+        matched_rows.clear();
+        matched_groups.clear();
+        let s0 = PrimI64Slice::from_array(col0, &self.dt0)?;
+        let s1 = PrimI64Slice::from_array(col1, &self.dt1)?;
+        let len = col0.len();
+        if col0.null_count() == 0 && col1.null_count() == 0 {
+            for i in 0..len {
+                let k0 = unsafe { s0.get_unchecked(i) };
+                let k1 = unsafe { s1.get_unchecked(i) };
+                let slot = self.lookup(k0, k1, 0);
+                if slot != EMPTY_SLOT {
+                    matched_rows.push(i as u32);
+                    matched_groups.push(slot as usize);
+                }
+            }
+        } else {
+            for i in 0..len {
+                let n0 = col0.is_null(i);
+                let n1 = col1.is_null(i);
+                let nm = u8::from(n0) | (u8::from(n1) << 1);
+                let k0 = if n0 {
+                    0
+                } else {
+                    unsafe { s0.get_unchecked(i) }
+                };
+                let k1 = if n1 {
+                    0
+                } else {
+                    unsafe { s1.get_unchecked(i) }
+                };
+                let slot = self.lookup(k0, k1, nm);
+                if slot != EMPTY_SLOT {
+                    matched_rows.push(i as u32);
+                    matched_groups.push(slot as usize);
+                }
+            }
+        }
+        Some(())
+    }
+}
+
 pub(super) struct FrozenKeySet {
     key_arrays: Vec<ArrayRef>,
     row_converter: RowConverter,
     key_to_slot: HashMap<Vec<u8>, usize>,
     fast_first_key: Option<FastPrimitiveLookup>,
+    fast_single_bytes: Option<FastBytesLookup>,
+    fast_two_prim: Option<FastTwoPrimLookup>,
     is_single_col: bool,
     num_groups: usize,
 }
@@ -9824,11 +10452,25 @@ impl FrozenKeySet {
         let fast_first_key = key_arrays
             .first()
             .and_then(|c0| FastPrimitiveLookup::try_new(c0, num_groups));
+        let fast_single_bytes = if is_single_col && fast_first_key.is_none() {
+            key_arrays
+                .first()
+                .and_then(|c0| FastBytesLookup::try_new(c0, num_groups))
+        } else {
+            None
+        };
+        let fast_two_prim = if key_arrays.len() == 2 {
+            FastTwoPrimLookup::try_new(&key_arrays[0], &key_arrays[1], num_groups)
+        } else {
+            None
+        };
         Ok(Self {
             key_arrays,
             row_converter,
             key_to_slot,
             fast_first_key,
+            fast_single_bytes,
+            fast_two_prim,
             is_single_col,
             num_groups,
         })
@@ -9844,7 +10486,17 @@ impl FrozenKeySet {
         let fast_bytes = self
             .fast_first_key
             .as_ref()
-            .map_or(0, FastPrimitiveLookup::memory_size);
+            .map_or(0, FastPrimitiveLookup::memory_size)
+            .saturating_add(
+                self.fast_single_bytes
+                    .as_ref()
+                    .map_or(0, FastBytesLookup::memory_size),
+            )
+            .saturating_add(
+                self.fast_two_prim
+                    .as_ref()
+                    .map_or(0, FastTwoPrimLookup::memory_size),
+            );
         key_bytes
             .saturating_add(map_bytes)
             .saturating_add(fast_bytes)
@@ -9862,10 +10514,25 @@ impl FrozenKeySet {
         if num_rows == 0 {
             return Ok(());
         }
-        if self.is_single_col
-            && let Some(fast) = &self.fast_first_key
+        if self.is_single_col {
+            if let Some(fast) = &self.fast_first_key
+                && fast
+                    .match_slots(&key_cols[0], matched_rows, matched_groups)
+                    .is_some()
+            {
+                return Ok(());
+            }
+            if let Some(fast) = &self.fast_single_bytes
+                && fast
+                    .match_slots(&key_cols[0], matched_rows, matched_groups)
+                    .is_some()
+            {
+                return Ok(());
+            }
+        } else if key_cols.len() == 2
+            && let Some(fast) = &self.fast_two_prim
             && fast
-                .match_slots(&key_cols[0], matched_rows, matched_groups)
+                .match_slots(&key_cols[0], &key_cols[1], matched_rows, matched_groups)
                 .is_some()
         {
             return Ok(());
@@ -9880,6 +10547,11 @@ impl FrozenKeySet {
         Ok(())
     }
 
+    fn has_fast_single_col(&self) -> bool {
+        self.is_single_col
+            && (self.fast_first_key.is_some() || self.fast_single_bytes.is_some())
+    }
+
     fn count_single_col_into_slots(
         &self,
         col0: &ArrayRef,
@@ -9888,7 +10560,23 @@ impl FrozenKeySet {
         if !self.is_single_col {
             return None;
         }
-        self.fast_first_key.as_ref()?.count_into_slots(col0, counts)
+        if let Some(fast) = &self.fast_first_key {
+            return fast.count_into_slots(col0, counts);
+        }
+        self.fast_single_bytes
+            .as_ref()?
+            .count_into_slots(col0, counts)
+    }
+
+    fn count_two_col_into_slots(
+        &self,
+        col0: &ArrayRef,
+        col1: &ArrayRef,
+        counts: &mut [i64],
+    ) -> Option<bool> {
+        self.fast_two_prim
+            .as_ref()?
+            .count_into_slots(col0, col1, counts)
     }
 
     fn match_batch(
@@ -9904,37 +10592,62 @@ impl FrozenKeySet {
         if batch.num_rows() == 0 {
             return Ok(());
         }
-        if let Some(fast) = &self.fast_first_key {
-            let col0 = group_exprs[0].evaluate(batch)?;
-            if self.is_single_col
-                && fast
+        if self.is_single_col {
+            if let Some(fast) = &self.fast_first_key {
+                let col0 = group_exprs[0].evaluate(batch)?;
+                if fast
                     .match_slots(&col0, matched_rows, matched_groups)
                     .is_some()
+                {
+                    return Ok(());
+                }
+            } else if let Some(fast) = &self.fast_single_bytes {
+                let col0 = group_exprs[0].evaluate(batch)?;
+                if fast
+                    .match_slots(&col0, matched_rows, matched_groups)
+                    .is_some()
+                {
+                    return Ok(());
+                }
+            }
+        } else if group_exprs.len() == 2
+            && let Some(fast) = &self.fast_two_prim
+        {
+            let col0 = group_exprs[0].evaluate(batch)?;
+            let col1 = group_exprs[1].evaluate(batch)?;
+            if fast
+                .match_slots(&col0, &col1, matched_rows, matched_groups)
+                .is_some()
             {
                 return Ok(());
             }
+        }
+        if let Some(fast) = &self.fast_first_key {
+            let col0 = group_exprs[0].evaluate(batch)?;
             if fast.filter_matching_rows(&col0, cand_rows).is_some() {
                 if cand_rows.is_empty() {
                     return Ok(());
                 }
-                let take_idx = UInt32Array::from(cand_rows.clone());
-                let taken_col0 = take(col0.as_ref(), &take_idx, None)?;
-                let mut cand_cols = Vec::with_capacity(group_exprs.len());
-                cand_cols.push(taken_col0);
-                if group_exprs.len() > 1 {
-                    let sub_batch = take_record_batch(batch, &take_idx)?;
-                    for eval in &mut group_exprs[1..] {
-                        cand_cols.push(eval.evaluate(&sub_batch)?);
+                if cand_rows.len().saturating_mul(2) < batch.num_rows() {
+                    let take_idx = UInt32Array::from(cand_rows.clone());
+                    let taken_col0 = take(col0.as_ref(), &take_idx, None)?;
+                    let mut cand_cols = Vec::with_capacity(group_exprs.len());
+                    cand_cols.push(taken_col0);
+                    if group_exprs.len() > 1 {
+                        let sub_batch = take_record_batch(batch, &take_idx)?;
+                        for eval in &mut group_exprs[1..] {
+                            cand_cols.push(eval.evaluate(&sub_batch)?);
+                        }
                     }
-                }
-                let rows = self.row_converter.convert_columns(&cand_cols)?;
-                for (j, row) in rows.iter().enumerate() {
-                    if let Some(&slot) = self.key_to_slot.get(row.as_ref()) {
-                        matched_rows.push(cand_rows[j]);
-                        matched_groups.push(slot);
+                    let rows = self.row_converter.convert_columns(&cand_cols)?;
+                    for (j, row) in rows.iter().enumerate() {
+                        if let Some(&slot) = self.key_to_slot.get(row.as_ref()) {
+                            matched_rows.push(cand_rows[j]);
+                            matched_groups.push(slot);
+                        }
                     }
+                    return Ok(());
                 }
-                return Ok(());
             }
         }
         let mut key_cols = Vec::with_capacity(group_exprs.len());
@@ -10196,6 +10909,7 @@ pub(super) struct LimitedAggregateWorkerState {
     rebound_group_exprs: Vec<Arc<dyn PhysicalExpr>>,
     needed_columns: Vec<usize>,
     single_key_col_idx: Option<usize>,
+    two_key_col_indices: Option<(usize, usize)>,
     all_count_star: bool,
 }
 
@@ -10512,30 +11226,51 @@ impl LimitedAggregateWorkerState {
 
         match &mut self.phase {
             LimitedAggPhase::Frozen(fw) => {
-                // Direct in-place primitive slot counting for single-column
-                // `COUNT(*)`: zero RowConverter, zero HashMap<Vec<u8>>, zero
-                // matched_rows/take allocations!
-                if self.all_count_star
-                    && fw.accumulators.len() == 1
-                    && let Some(key_col_idx) = self.single_key_col_idx
-                    && fw.frozen.is_single_col
-                    && fw.frozen.fast_first_key.is_some()
-                {
-                    let col0 = if view.is_all() {
-                        Arc::clone(view.batch().column(key_col_idx))
-                    } else {
-                        let compact = view.materialize_columns(&[key_col_idx])?;
-                        Arc::clone(compact.column(0))
-                    };
-                    if let FastGroupsAccumulator::CountStar { counts } =
-                        &mut fw.accumulators[0]
-                        && let Some(any) =
-                            fw.frozen.count_single_col_into_slots(&col0, counts)
+                // Direct in-place slot counting for single-column (primitive or
+                // string/binary) and 2-column primitive `COUNT(*)`: zero
+                // RowConverter, zero HashMap<Vec<u8>>, zero matched_rows/take!
+                if self.all_count_star && fw.accumulators.len() == 1 {
+                    if let Some(key_col_idx) = self.single_key_col_idx
+                        && fw.frozen.has_fast_single_col()
                     {
-                        if any {
-                            fw.has_any_update = true;
+                        let col0 = if view.is_all() {
+                            Arc::clone(view.batch().column(key_col_idx))
+                        } else {
+                            let compact = view.materialize_columns(&[key_col_idx])?;
+                            Arc::clone(compact.column(0))
+                        };
+                        if let FastGroupsAccumulator::CountStar { counts } =
+                            &mut fw.accumulators[0]
+                            && let Some(any) =
+                                fw.frozen.count_single_col_into_slots(&col0, counts)
+                        {
+                            if any {
+                                fw.has_any_update = true;
+                            }
+                            return Ok(());
                         }
-                        return Ok(());
+                    } else if let Some((c0, c1)) = self.two_key_col_indices
+                        && fw.frozen.fast_two_prim.is_some()
+                    {
+                        let (col0, col1) = if view.is_all() {
+                            (
+                                Arc::clone(view.batch().column(c0)),
+                                Arc::clone(view.batch().column(c1)),
+                            )
+                        } else {
+                            let compact = view.materialize_columns(&[c0, c1])?;
+                            (Arc::clone(compact.column(0)), Arc::clone(compact.column(1)))
+                        };
+                        if let FastGroupsAccumulator::CountStar { counts } =
+                            &mut fw.accumulators[0]
+                            && let Some(any) =
+                                fw.frozen.count_two_col_into_slots(&col0, &col1, counts)
+                        {
+                            if any {
+                                fw.has_any_update = true;
+                            }
+                            return Ok(());
+                        }
                     }
                 }
                 let (batch, rebound) = if view.is_all() {
@@ -10580,6 +11315,7 @@ impl LimitedAggregateWorkerState {
                     &mut fw.aggr_args
                 };
                 let n = fw.frozen.num_groups;
+                let all_rows_matched = fw.matched_rows.len() == batch.num_rows();
                 let mut taken_opt: Option<RecordBatch> = None;
                 for (acc, args) in fw.accumulators.iter_mut().zip(args_iter.iter_mut()) {
                     if acc.try_update_indexed(
@@ -10591,15 +11327,26 @@ impl LimitedAggregateWorkerState {
                     )? {
                         continue;
                     }
-                    let taken = match taken_opt.as_ref() {
-                        Some(t) => t,
-                        None => {
-                            let take_idx = UInt32Array::from(fw.matched_rows.clone());
-                            let t = take_record_batch(&batch, &take_idx)?;
-                            taken_opt.insert(t)
+                    let target_batch = if all_rows_matched {
+                        &batch
+                    } else {
+                        match taken_opt.as_ref() {
+                            Some(t) => t,
+                            None => {
+                                let take_idx = UInt32Array::from(fw.matched_rows.clone());
+                                let t = take_record_batch(&batch, &take_idx)?;
+                                taken_opt.insert(t)
+                            }
                         }
                     };
-                    acc.update_dense(taken, rebound, args, &fw.matched_groups, n, n)?;
+                    acc.update_dense(
+                        target_batch,
+                        rebound,
+                        args,
+                        &fw.matched_groups,
+                        n,
+                        n,
+                    )?;
                 }
                 fw.update_reservation()?;
                 Ok(())

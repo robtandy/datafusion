@@ -3003,5 +3003,158 @@ async fn limited_aggregate_and_distinct_primitive_fast_paths_parity() -> Result<
         }
     }
 
+    // Regression test for `FastPrimTable::lookup_i128` / `DenseLut` truncation:
+    // Decimal128(38, 0) keys {1, 2, 3} freeze into DenseLut (min=1, len=3);
+    // subsequent rows with `2^64 + 1` (diff = 2^64, which truncates to 0 as
+    // `usize` if cast before bounds check!) and `-(2^64) + 1` must NOT alias
+    // onto slot 0! Covers both `count_into_slots` and `match_slots`.
+    {
+        let dec_schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Decimal128(38, 0), false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let b1 = RecordBatch::try_new(
+            Arc::clone(&dec_schema),
+            vec![
+                Arc::new(
+                    Decimal128Array::from(vec![1i128, 2i128, 3i128])
+                        .with_precision_and_scale(38, 0)?,
+                ),
+                Arc::new(Int64Array::from(vec![10i64, 20, 30])),
+            ],
+        )?;
+        let wrap_pos: i128 = (1i128 << 64) + 1;
+        let wrap_neg: i128 = -(1i128 << 64) + 1;
+        let mut big_ks = vec![wrap_pos; 200];
+        big_ks.extend(std::iter::repeat_n(wrap_neg, 50));
+        let big_vs = vec![100i64; 250];
+        let b2 = RecordBatch::try_new(
+            Arc::clone(&dec_schema),
+            vec![
+                Arc::new(Decimal128Array::from(big_ks).with_precision_and_scale(38, 0)?),
+                Arc::new(Int64Array::from(big_vs)),
+            ],
+        )?;
+        let dec_mem = Arc::new(MemTable::try_new(
+            Arc::clone(&dec_schema),
+            vec![vec![b1, b2]],
+        )?);
+        let dec_cfg = SessionConfig::new()
+            .with_target_partitions(1)
+            .with_batch_size(64);
+        let dec_stock = SessionContext::new_with_config(dec_cfg.clone());
+        let dec_native = morsel_context_with_config(1, dec_cfg);
+        dec_native
+            .sql("SET datafusion.execution.morsel_mode = 'required'")
+            .await?;
+        for ctx in [&dec_stock, &dec_native] {
+            ctx.register_table("dec_t", dec_mem.clone())?;
+        }
+        // Path 1: `count_into_slots`
+        let oracle_c = build_oracle(
+            &dec_stock
+                .sql("SELECT k, COUNT(*) FROM dec_t GROUP BY k")
+                .await?
+                .collect()
+                .await?,
+            1,
+        )?;
+        let actual_c = build_oracle(
+            &collect(
+                physical(
+                    &dec_native,
+                    "SELECT k, COUNT(*) FROM dec_t GROUP BY k LIMIT 3",
+                )
+                .await?,
+                dec_native.task_ctx(),
+            )
+            .await?,
+            1,
+        )?;
+        assert_eq!(actual_c.len(), 3);
+        for (k, v) in &actual_c {
+            assert_eq!(
+                oracle_c.get(k),
+                Some(v),
+                "Decimal128 count_into_slots mismatch"
+            );
+        }
+        // Path 2: `match_slots`
+        let oracle_s = build_oracle(
+            &dec_stock
+                .sql("SELECT k, COUNT(*), SUM(v) FROM dec_t GROUP BY k")
+                .await?
+                .collect()
+                .await?,
+            1,
+        )?;
+        let actual_s = build_oracle(
+            &collect(
+                physical(
+                    &dec_native,
+                    "SELECT k, COUNT(*), SUM(v) FROM dec_t GROUP BY k LIMIT 3",
+                )
+                .await?,
+                dec_native.task_ctx(),
+            )
+            .await?,
+            1,
+        )?;
+        assert_eq!(actual_s.len(), 3);
+        for (k, v) in &actual_s {
+            assert_eq!(oracle_s.get(k), Some(v), "Decimal128 match_slots mismatch");
+        }
+    }
+
+    // FastBytesLookup (Utf8 / LargeUtf8 / Utf8View) and FastTwoPrimLookup
+    // (2-col primitive pairs including NULLs) parity checks.
+    for (base_sql, limit_sql, key_cols, lim) in [
+        (
+            "SELECT k_str, COUNT(*) FROM t GROUP BY k_str",
+            "SELECT k_str, COUNT(*) FROM t GROUP BY k_str LIMIT 5",
+            1usize,
+            5usize,
+        ),
+        (
+            "SELECT k_lstr, COUNT(*), SUM(v_i64) FROM t GROUP BY k_lstr",
+            "SELECT k_lstr, COUNT(*), SUM(v_i64) FROM t GROUP BY k_lstr LIMIT 5",
+            1,
+            5,
+        ),
+        (
+            "SELECT k_sview, COUNT(*) FROM t GROUP BY k_sview",
+            "SELECT k_sview, COUNT(*) FROM t GROUP BY k_sview LIMIT 5",
+            1,
+            5,
+        ),
+        (
+            "SELECT k_i16, k_u16, COUNT(*) FROM t GROUP BY k_i16, k_u16",
+            "SELECT k_i16, k_u16, COUNT(*) FROM t GROUP BY k_i16, k_u16 LIMIT 6",
+            2,
+            6,
+        ),
+        (
+            "SELECT k_i16, k_i32, COUNT(*), SUM(v_i64), MIN(k_date) FROM t GROUP BY k_i16, k_i32",
+            "SELECT k_i16, k_i32, COUNT(*), SUM(v_i64), MIN(k_date) FROM t GROUP BY k_i16, k_i32 LIMIT 6 OFFSET 2",
+            2,
+            6,
+        ),
+    ] {
+        let oracle =
+            build_oracle(&stock.sql(base_sql).await?.collect().await?, key_cols)?;
+        let expected_rows = if limit_sql.contains("OFFSET 2") {
+            oracle.len().saturating_sub(2).min(lim)
+        } else {
+            oracle.len().min(lim)
+        };
+        let plan = physical(&native, limit_sql).await?;
+        let batches = collect(plan, native.task_ctx()).await?;
+        let actual = build_oracle(&batches, key_cols)?;
+        assert_eq!(actual.len(), expected_rows, "{limit_sql}");
+        for (k, v) in &actual {
+            assert_eq!(oracle.get(k), Some(v), "mismatch for `{limit_sql}`");
+        }
+    }
+
     Ok(())
 }
