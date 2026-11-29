@@ -26,7 +26,7 @@ use datafusion_datasource::morsel::Morselizer;
 use datafusion_datasource::source::{DataSource, DataSourceExec};
 use datafusion_datasource_parquet::{
     AdaptiveRowFilterConfig, AdaptiveRowFilterContext, AdaptiveRowFilterMode,
-    ParquetFileMetrics, ParquetFileReader, RowFilterSkipPredicate,
+    DefaultParquetFileReaderFactory, ParquetFileReaderFactory, RowFilterSkipPredicate,
     file_format::ParquetFormat, metadata::DFParquetMetadata, source::ParquetSource,
 };
 use datafusion_execution::TaskContext;
@@ -47,8 +47,10 @@ use datafusion_physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder};
 use datafusion_session::Session;
 use futures::StreamExt;
 use parquet::arrow::ProjectionMask;
-use parquet::arrow::arrow_reader::ArrowReaderMetadata;
-use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
+use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
+use parquet::arrow::async_reader::{AsyncFileReader, ParquetRecordBatchStreamBuilder};
+use parquet::errors::Result as ParquetResult;
+use parquet::file::metadata::ParquetMetaData;
 
 use crate::datasource::listing::ListingTable;
 
@@ -690,6 +692,34 @@ impl ParquetScan {
             None
         };
 
+        struct BoxedAsyncFileReader(Box<dyn AsyncFileReader + Send>);
+
+        impl AsyncFileReader for BoxedAsyncFileReader {
+            fn get_bytes(
+                &mut self,
+                range: std::ops::Range<u64>,
+            ) -> futures::future::BoxFuture<'_, ParquetResult<bytes::Bytes>> {
+                self.0.get_bytes(range)
+            }
+
+            fn get_byte_ranges(
+                &mut self,
+                ranges: Vec<std::ops::Range<u64>>,
+            ) -> futures::future::BoxFuture<'_, ParquetResult<Vec<bytes::Bytes>>>
+            {
+                self.0.get_byte_ranges(ranges)
+            }
+
+            fn get_metadata<'a>(
+                &'a mut self,
+                options: Option<&'a ArrowReaderOptions>,
+            ) -> futures::future::BoxFuture<'a, ParquetResult<Arc<ParquetMetaData>>>
+            {
+                self.0.get_metadata(options)
+            }
+        }
+
+        let reader_factory = DefaultParquetFileReaderFactory::new(Arc::clone(&store));
         let scratch_metrics = ExecutionPlanMetricsSet::new();
         for file in self.files.iter() {
             let metadata = DFParquetMetadata::new(&store, &file.object_meta)
@@ -703,13 +733,11 @@ impl ParquetScan {
                 reader_meta.parquet_schema(),
                 key_col_indices.iter().copied(),
             );
-            let file_metrics = ParquetFileMetrics::new(
-                0,
-                file.object_meta.location.as_ref(),
-                &scratch_metrics,
+            let reader = BoxedAsyncFileReader(
+                reader_factory
+                    .create_reader(0, file.clone(), None, &scratch_metrics)
+                    .ok()?,
             );
-            let reader =
-                ParquetFileReader::new(file_metrics, Arc::clone(&store), file.clone());
             let mut stream =
                 ParquetRecordBatchStreamBuilder::new_with_metadata(reader, reader_meta)
                     .with_projection(mask)
