@@ -1642,3 +1642,284 @@ async fn nested_join_build_side_spills_parent_build_on_nested_p2_oom() -> Result
 
     Ok(())
 }
+
+/// Regression test for `LimitedAggregateSink` spilling in Phase 1 before
+/// freezing (and in the unfrozen path when total distinct < K + O), across both
+/// `GreedyMemoryPool` (1 worker) and `FairSpillPool` (4 workers) with disk
+/// manager enabled:
+/// - Verifies `spill_count > 0`
+/// - Verifies exact per-group `COUNT(*)` and `SUM(v)` parity against an
+///   unconstrained full `GROUP BY` oracle
+/// - Verifies zero leaked memory reservations or spill files
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn limited_aggregate_spill_before_freeze_and_unfrozen_parity() -> Result<()> {
+    use std::collections::HashMap;
+
+    // 3,000 distinct Utf8 keys of 2-4 KB each (~9 MB total key data), where
+    // keys 0..999 appear 3 times across separate batches and keys 1000..2999
+    // appear once or twice.
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Utf8, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+
+    let make_key = |id: usize| -> String {
+        let pad_len = 2048 + (id % 2048);
+        let prefix = format!("key_{id:05}_");
+        let mut s = String::with_capacity(prefix.len() + pad_len);
+        s.push_str(&prefix);
+        let ch = (b'a' + (id % 26) as u8) as char;
+        for _ in 0..pad_len {
+            s.push(ch);
+        }
+        s
+    };
+
+    // Build rows so keys 0..999 appear in early, middle, and late batches
+    // (forcing spilled Phase-1 partial states to be replayed and combined with
+    // later Phase-1 / Phase-2 rows).
+    let mut rows: Vec<(String, i64)> = Vec::with_capacity(6000);
+    for id in 0..1000 {
+        rows.push((make_key(id), (id as i64) + 1));
+    }
+    for id in 1000..2000 {
+        rows.push((make_key(id), (id as i64) + 1));
+    }
+    for id in 0..1000 {
+        rows.push((make_key(id), (id as i64) + 10));
+    }
+    for id in 2000..3000 {
+        rows.push((make_key(id), (id as i64) + 1));
+    }
+    for id in 0..1000 {
+        rows.push((make_key(id), (id as i64) + 100));
+    }
+
+    let chunk_size = 200usize;
+    let mut batches: Vec<RecordBatch> = Vec::new();
+    for chunk in rows.chunks(chunk_size) {
+        let ks: Vec<&str> = chunk.iter().map(|(k, _)| k.as_str()).collect();
+        let vs: Vec<i64> = chunk.iter().map(|(_, v)| *v).collect();
+        batches.push(RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(ks)),
+                Arc::new(Int64Array::from(vs)),
+            ],
+        )?);
+    }
+
+    // Partition across 4 partitions for multi-worker tests and 1 partition for 1-worker.
+    let mem_1 = Arc::new(MemTable::try_new(
+        Arc::clone(&schema),
+        vec![batches.clone()],
+    )?);
+    let mut parts_4: Vec<Vec<RecordBatch>> = vec![Vec::new(); 4];
+    for (idx, b) in batches.into_iter().enumerate() {
+        parts_4[idx % 4].push(b);
+    }
+    let mem_4 = Arc::new(MemTable::try_new(Arc::clone(&schema), parts_4)?);
+
+    // Unconstrained full GROUP BY oracle.
+    let stock = stock_context(4, 256);
+    stock.register_table("t", mem_4.clone())?;
+    let oracle_batches = stock
+        .sql("SELECT k, COUNT(*) AS c, SUM(v) AS s FROM t GROUP BY k")
+        .await?
+        .collect()
+        .await?;
+    let mut oracle: HashMap<String, (i64, i64)> = HashMap::with_capacity(3000);
+    for b in &oracle_batches {
+        let ks = b.column(0).as_any().downcast_ref::<StringArray>().unwrap();
+        let cs = b.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
+        let ss = b.column(2).as_any().downcast_ref::<Int64Array>().unwrap();
+        for i in 0..b.num_rows() {
+            oracle.insert(ks.value(i).to_owned(), (cs.value(i), ss.value(i)));
+        }
+    }
+    assert_eq!(oracle.len(), 3000);
+
+    let verify_batches = |batches: &[RecordBatch], expected_rows: usize, label: &str| {
+        let mut seen: HashMap<String, (i64, i64)> = HashMap::with_capacity(expected_rows);
+        let mut total = 0usize;
+        for b in batches {
+            let ks = b.column(0).as_any().downcast_ref::<StringArray>().unwrap();
+            let cs = b.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
+            let ss = b.column(2).as_any().downcast_ref::<Int64Array>().unwrap();
+            for i in 0..b.num_rows() {
+                total += 1;
+                let k = ks.value(i).to_owned();
+                let got = (cs.value(i), ss.value(i));
+                assert!(
+                    seen.insert(k.clone(), got).is_none(),
+                    "{label}: duplicate group key emitted"
+                );
+                let exp = oracle
+                    .get(&k)
+                    .unwrap_or_else(|| panic!("{label}: unexpected key"));
+                assert_eq!(
+                    &got,
+                    exp,
+                    "{label}: wrong aggregate for key prefix {}",
+                    &k[..12]
+                );
+            }
+        }
+        assert_eq!(total, expected_rows, "{label}: row count mismatch");
+    };
+
+    let frozen_finalizations = |plan: &dyn ExecutionPlan| -> usize {
+        plan.metrics()
+            .and_then(|m| m.sum_by_name("limited_aggregate_frozen_finalizations"))
+            .map_or(0, |v| v.as_usize())
+    };
+
+    // Case 1a (frozen AFTER Phase-1 spill, distinct 3000 > K=1000):
+    // GreedyMemoryPool 4.5 MiB, 1 worker -> worker spills early batches to
+    // SpillContext partition writers, then freezes at 1000 groups, and
+    // finalize_and_emit must replay finish_partition_writers()!
+    {
+        let label = "limited_agg_frozen_after_spill_greedy_4.5mib_1w";
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4608 * 1024));
+        let runtime = runtime_with_pool(pool, None)?;
+        let ctx = morsel_context(1, 256, Arc::clone(&runtime))?;
+        ctx.register_table("t", mem_1.clone())?;
+        let sql = "SELECT k, COUNT(*) AS c, SUM(v) AS s FROM t GROUP BY k LIMIT 1000";
+        let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+        let plan_str = datafusion_physical_plan::displayable(plan.as_ref())
+            .indent(false)
+            .to_string();
+        assert!(plan_str.contains("LimitedAggregateSink"), "{plan_str}");
+        let actual = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+        verify_batches(&actual, 1000, label);
+        assert!(
+            spill_count(plan.as_ref()) > 0,
+            "{label}: expected spill_count > 0"
+        );
+        assert_eq!(
+            frozen_finalizations(plan.as_ref()),
+            1,
+            "{label}: expected frozen path after Phase-1 spill"
+        );
+        drop(plan);
+        wait_zero_leaks(&runtime, label).await;
+    }
+
+    // Case 1b (ultra-tight GreedyMemoryPool 3.5 MiB, 1 worker — reviewer repro):
+    {
+        let label = "limited_agg_tight_greedy_3.5mib_1w";
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(3584 * 1024));
+        let runtime = runtime_with_pool(pool, None)?;
+        let ctx = morsel_context(1, 256, Arc::clone(&runtime))?;
+        ctx.register_table("t", mem_1.clone())?;
+        let sql = "SELECT k, COUNT(*) AS c, SUM(v) AS s FROM t GROUP BY k LIMIT 1000";
+        let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+        let actual = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+        verify_batches(&actual, 1000, label);
+        assert!(
+            spill_count(plan.as_ref()) > 0,
+            "{label}: expected spill_count > 0"
+        );
+        drop(plan);
+        wait_zero_leaks(&runtime, label).await;
+    }
+
+    // Case 2a (frozen AFTER Phase-1 spill with OFFSET, distinct 3000 > K+O=1050):
+    // FairSpillPool 20 MiB, 4 workers.
+    {
+        let label = "limited_agg_frozen_after_spill_fair_20mib_4w";
+        let pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(20 * 1024 * 1024));
+        let runtime = runtime_with_pool(pool, None)?;
+        let ctx = morsel_context(4, 256, Arc::clone(&runtime))?;
+        ctx.register_table("t", mem_4.clone())?;
+        let sql =
+            "SELECT k, COUNT(*) AS c, SUM(v) AS s FROM t GROUP BY k LIMIT 1000 OFFSET 50";
+        let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+        let plan_str = datafusion_physical_plan::displayable(plan.as_ref())
+            .indent(false)
+            .to_string();
+        assert!(plan_str.contains("LimitedAggregateSink"), "{plan_str}");
+        let actual = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+        verify_batches(&actual, 1000, label);
+        assert!(
+            spill_count(plan.as_ref()) > 0,
+            "{label}: expected spill_count > 0"
+        );
+        assert_eq!(
+            frozen_finalizations(plan.as_ref()),
+            1,
+            "{label}: expected frozen path after Phase-1 spill"
+        );
+        drop(plan);
+        wait_zero_leaks(&runtime, label).await;
+    }
+
+    // Case 2b (tight FairSpillPool 8 MiB, 4 workers — reviewer repro):
+    {
+        let label = "limited_agg_tight_fair_8mib_4w";
+        let pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(8 * 1024 * 1024));
+        let runtime = runtime_with_pool(pool, None)?;
+        let ctx = morsel_context(4, 256, Arc::clone(&runtime))?;
+        ctx.register_table("t", mem_4.clone())?;
+        let sql = "SELECT k, COUNT(*) AS c, SUM(v) AS s FROM t GROUP BY k LIMIT 1000";
+        let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+        let actual = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+        verify_batches(&actual, 1000, label);
+        assert!(
+            spill_count(plan.as_ref()) > 0,
+            "{label}: expected spill_count > 0"
+        );
+        drop(plan);
+        wait_zero_leaks(&runtime, label).await;
+    }
+
+    // Case 3 (unfrozen, distinct 3000 < K=4000): FairSpillPool 6 MiB, 4 workers.
+    {
+        let label = "limited_agg_unfrozen_fair_6mib_4w";
+        let pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(6 * 1024 * 1024));
+        let runtime = runtime_with_pool(pool, None)?;
+        let ctx = morsel_context(4, 256, Arc::clone(&runtime))?;
+        ctx.register_table("t", mem_4.clone())?;
+        let sql = "SELECT k, COUNT(*) AS c, SUM(v) AS s FROM t GROUP BY k LIMIT 4000";
+        let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+        let plan_str = datafusion_physical_plan::displayable(plan.as_ref())
+            .indent(false)
+            .to_string();
+        assert!(plan_str.contains("LimitedAggregateSink"), "{plan_str}");
+        let actual = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+        verify_batches(&actual, 3000, label);
+        assert!(
+            spill_count(plan.as_ref()) > 0,
+            "{label}: expected spill_count > 0"
+        );
+        assert_eq!(frozen_finalizations(plan.as_ref()), 0, "{label}");
+        drop(plan);
+        wait_zero_leaks(&runtime, label).await;
+    }
+
+    // Case 4 (unfrozen with OFFSET, distinct 3000 < K+O=3900): GreedyMemoryPool 4 MiB, 1 worker.
+    {
+        let label = "limited_agg_unfrozen_greedy_4mib_1w";
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
+        let runtime = runtime_with_pool(pool, None)?;
+        let ctx = morsel_context(1, 256, Arc::clone(&runtime))?;
+        ctx.register_table("t", mem_1.clone())?;
+        let sql = "SELECT k, COUNT(*) AS c, SUM(v) AS s FROM t GROUP BY k LIMIT 3800 OFFSET 100";
+        let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+        let plan_str = datafusion_physical_plan::displayable(plan.as_ref())
+            .indent(false)
+            .to_string();
+        assert!(plan_str.contains("LimitedAggregateSink"), "{plan_str}");
+        let actual = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+        verify_batches(&actual, 2900, label);
+        assert!(
+            spill_count(plan.as_ref()) > 0,
+            "{label}: expected spill_count > 0"
+        );
+        assert_eq!(frozen_finalizations(plan.as_ref()), 0, "{label}");
+        drop(plan);
+        wait_zero_leaks(&runtime, label).await;
+    }
+
+    Ok(())
+}

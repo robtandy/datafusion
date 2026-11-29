@@ -7643,6 +7643,7 @@ impl LimitedDistinctSink {
             needed_columns: self.needed_columns.clone(),
             group_indices: Vec::new(),
             new_row_indices: Vec::new(),
+            seen_new_ids: Vec::new(),
             tracked_bytes: 0,
             reservation,
         })
@@ -7815,8 +7816,40 @@ pub(super) struct LimitedDistinctWorkerState {
     needed_columns: Vec<usize>,
     group_indices: Vec<usize>,
     new_row_indices: Vec<u32>,
+    seen_new_ids: Vec<bool>,
     tracked_bytes: usize,
     reservation: MemoryReservation,
+}
+
+fn collect_new_group_row_indices(
+    group_indices: &[usize],
+    prev_len: usize,
+    new_len: usize,
+    max_count: usize,
+    seen_new_ids: &mut Vec<bool>,
+    out: &mut Vec<u32>,
+) {
+    out.clear();
+    let delta = new_len.saturating_sub(prev_len);
+    let mut remaining = delta.min(max_count);
+    if remaining == 0 {
+        return;
+    }
+    seen_new_ids.clear();
+    seen_new_ids.resize(delta, false);
+    for (row_idx, &gid) in group_indices.iter().enumerate() {
+        if gid >= prev_len {
+            let rel = gid - prev_len;
+            if rel < delta && !seen_new_ids[rel] {
+                seen_new_ids[rel] = true;
+                out.push(row_idx as u32);
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 impl LimitedDistinctWorkerState {
@@ -7894,18 +7927,14 @@ impl LimitedDistinctWorkerState {
             let new_len = self.local_values.len();
             if new_len > prev_len {
                 self.update_reservation()?;
-                self.new_row_indices.clear();
-                let mut next_expected = prev_len;
-                let cap = prev_len.saturating_add(self.shared.target).min(new_len);
-                for (row_idx, &gid) in self.group_indices.iter().enumerate() {
-                    if gid == next_expected {
-                        self.new_row_indices.push(row_idx as u32);
-                        next_expected += 1;
-                        if next_expected == cap {
-                            break;
-                        }
-                    }
-                }
+                collect_new_group_row_indices(
+                    &self.group_indices,
+                    prev_len,
+                    new_len,
+                    self.shared.target,
+                    &mut self.seen_new_ids,
+                    &mut self.new_row_indices,
+                );
                 if !self.new_row_indices.is_empty() {
                     let take_idx = UInt32Array::from(self.new_row_indices.clone());
                     let new_key_cols: Vec<ArrayRef> = group_cols
@@ -8017,6 +8046,7 @@ impl LimitedAggregateSink {
     pub(super) fn new_shared(
         &self,
         reservation: MemoryReservation,
+        can_spill: bool,
         #[cfg(feature = "parquet")] dynamic_filter_binding: Option<
             &FrozenGroupFilterBinding,
         >,
@@ -8045,6 +8075,7 @@ impl LimitedAggregateSink {
         Ok(Arc::new(SharedFrozenGroups {
             target: self.target(),
             group_schema,
+            can_spill,
             frozen: OnceLock::new(),
             candidates: Mutex::new(Some(SharedCandidateKeys {
                 group_values: candidate_gv,
@@ -8071,6 +8102,7 @@ impl LimitedAggregateSink {
             phase: LimitedAggPhase::Collecting {
                 state: Box::new(state),
                 new_row_indices: Vec::new(),
+                seen_new_ids: Vec::new(),
             },
             plan: (*self.inner.plan).clone(),
             group_exprs: self.inner.group_exprs.clone(),
@@ -8092,6 +8124,7 @@ impl LimitedAggregateSink {
         reservation: MemoryReservation,
         spill: Option<SpillContext>,
     ) -> Result<LimitedAggregateCombiner> {
+        let sink_spill = spill.clone();
         let unfrozen = self
             .inner
             .new_grouped_state_with_spill(reservation, spill)?;
@@ -8115,6 +8148,7 @@ impl LimitedAggregateSink {
             skip: self.skip,
             fetch: self.fetch,
             shared,
+            sink_spill,
             unfrozen,
             frozen_accs: None,
             frozen_has_updates: false,
@@ -8465,6 +8499,7 @@ struct FrozenDynamicFilterState {
 pub(super) struct SharedFrozenGroups {
     target: usize,
     group_schema: SchemaRef,
+    can_spill: bool,
     frozen: OnceLock<Arc<FrozenKeySet>>,
     candidates: Mutex<Option<SharedCandidateKeys>>,
     #[cfg(feature = "parquet")]
@@ -8522,7 +8557,15 @@ impl SharedFrozenGroups {
         cands
             .group_values
             .intern(new_key_cols, &mut cands.scratch_ids)?;
-        cands.update_reservation()?;
+        if let Err(err) = cands.update_reservation() {
+            if self.can_spill && matches!(err, DataFusionError::ResourcesExhausted(_)) {
+                // Tight memory pool with spilling enabled: release candidate
+                // memory and let workers spill/finalize via the unfrozen radix path.
+                *guard = None;
+                return Ok(None);
+            }
+            return Err(err);
+        }
         if cands.group_values.len() >= self.target {
             let emitted = cands.group_values.emit(EmitTo::First(self.target))?;
             *guard = None;
@@ -8609,14 +8652,17 @@ struct FrozenWorkerState {
     matched_rows: Vec<u32>,
     matched_groups: Vec<usize>,
     has_any_update: bool,
-    /// Deferred Phase-1 radix/spill store if Phase 1 had already flushed before freezing.
-    deferred_radix: Option<(RadixPartitionStore, Option<SpillContext>)>,
+    /// Deferred Phase-1 radix/spill store (with its active memory reservation)
+    /// if Phase 1 had already flushed before freezing.
+    deferred_radix:
+        Option<(RadixPartitionStore, Option<SpillContext>, MemoryReservation)>,
 }
 
 enum LimitedAggPhase {
     Collecting {
         state: Box<GroupedState>,
         new_row_indices: Vec<u32>,
+        seen_new_ids: Vec<bool>,
     },
     Frozen(Box<FrozenWorkerState>),
 }
@@ -8857,7 +8903,11 @@ impl LimitedAggregateWorkerState {
             )?;
         }
         if let Some(radix) = state.radix.take() {
-            fw.deferred_radix = Some((radix, state.spill.take()));
+            let radix_bytes = radix.total_mem_bytes;
+            let mut radix_res = state.reservation.new_empty();
+            state.reservation.resize(radix_bytes);
+            std::mem::swap(&mut radix_res, &mut state.reservation);
+            fw.deferred_radix = Some((radix, state.spill.take(), radix_res));
         }
         drop(state);
         self.phase = LimitedAggPhase::Frozen(Box::new(fw));
@@ -8938,6 +8988,7 @@ impl LimitedAggregateWorkerState {
             LimitedAggPhase::Collecting {
                 state,
                 new_row_indices,
+                seen_new_ids,
             } => {
                 let (batch, rebound) = if view.is_all() {
                     (view.batch().clone(), false)
@@ -8991,23 +9042,25 @@ impl LimitedAggregateWorkerState {
                             &mut fw.matched_groups,
                         )?;
                         if let Some(radix) = state.radix.take() {
-                            fw.deferred_radix = Some((radix, state.spill.take()));
+                            let radix_bytes = radix.total_mem_bytes;
+                            let mut radix_res = state.reservation.new_empty();
+                            state.reservation.resize(radix_bytes);
+                            std::mem::swap(&mut radix_res, &mut state.reservation);
+                            fw.deferred_radix =
+                                Some((radix, state.spill.take(), radix_res));
                         }
                         self.phase = LimitedAggPhase::Frozen(Box::new(fw));
                         return Ok(());
                     } else if new_len > prev_len {
                         // Report newly discovered keys to cross-worker candidates.
-                        new_row_indices.clear();
-                        let mut next_expected = prev_len;
-                        for (row_idx, &gid) in state.group_indices.iter().enumerate() {
-                            if gid == next_expected {
-                                new_row_indices.push(row_idx as u32);
-                                next_expected += 1;
-                                if next_expected == new_len {
-                                    break;
-                                }
-                            }
-                        }
+                        collect_new_group_row_indices(
+                            &state.group_indices,
+                            prev_len,
+                            new_len,
+                            new_len - prev_len,
+                            seen_new_ids,
+                            new_row_indices,
+                        );
                         if !new_row_indices.is_empty() {
                             let take_idx = UInt32Array::from(new_row_indices.clone());
                             let new_key_cols: Vec<ArrayRef> = group_arrays
@@ -9057,6 +9110,7 @@ pub(super) struct LimitedAggregateCombiner {
     skip: usize,
     fetch: usize,
     shared: Arc<SharedFrozenGroups>,
+    sink_spill: Option<SpillContext>,
     unfrozen: GroupedState,
     frozen_accs: Option<Vec<FastGroupsAccumulator>>,
     frozen_has_updates: bool,
@@ -9098,7 +9152,7 @@ impl LimitedAggregateCombiner {
             }
             LimitedAggPhase::Frozen(mut fw) => {
                 let frozen = Arc::clone(&fw.frozen);
-                if let Some((radix, spill)) = fw.deferred_radix.take() {
+                if let Some((radix, spill, radix_res)) = fw.deferred_radix.take() {
                     let num_keys = self.group_schema.fields().len();
                     let state_col_counts = self.state_col_counts.clone();
                     let cs_idx = self.plan.count_star_idx;
@@ -9115,6 +9169,7 @@ impl LimitedAggregateCombiner {
                         &mut has_upd,
                     )
                     .await?;
+                    drop(radix_res);
                     self.frozen_has_updates = has_upd;
                 }
                 if fw.has_any_update {
@@ -9197,9 +9252,9 @@ impl LimitedAggregateCombiner {
         memory_pool: &Arc<dyn MemoryPool>,
         tx: mpsc::Sender<RecordBatch>,
         measurement: Option<Arc<RunMetrics>>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if self.fetch == 0 || tx.is_closed() {
-            return Ok(());
+            return Ok(false);
         }
         if let Some(frozen) = self.shared.get_frozen().cloned() {
             // Merge any early-finishing worker state that arrived before `frozen` was set.
@@ -9230,8 +9285,47 @@ impl LimitedAggregateCombiner {
                 self.merge_grouped_into_frozen(prev_unfrozen, &frozen)
                     .await?;
             }
+            // Replay any Phase-1 partial states spilled to the shared
+            // SpillContext partition writers before freezing.
+            if let Some(spill_ctx) = self.sink_spill.take()
+                && let Some(finished) = spill_ctx.finish_partition_writers()?
+            {
+                let num_keys = self.group_schema.fields().len();
+                let state_col_counts = self.state_col_counts.clone();
+                let cs_idx = self.plan.count_star_idx;
+                let mut has_upd = self.frozen_has_updates;
+                let accs = self.ensure_frozen_accs(frozen.num_groups)?;
+                let mut matched_rows = Vec::new();
+                let mut matched_groups = Vec::new();
+                for spill_file in finished.into_iter().flatten() {
+                    if tx.is_closed() {
+                        return Ok(true);
+                    }
+                    let mut stream = spill_ctx
+                        .manager
+                        .read_spill_as_stream_unbuffered(spill_file, None)?;
+                    while let Some(batch_res) = stream.next().await {
+                        if tx.is_closed() {
+                            return Ok(true);
+                        }
+                        let batch = batch_res?;
+                        merge_partial_batch_into_frozen(
+                            &frozen,
+                            &batch,
+                            num_keys,
+                            &state_col_counts,
+                            cs_idx,
+                            accs,
+                            &mut has_upd,
+                            &mut matched_rows,
+                            &mut matched_groups,
+                        )?;
+                    }
+                }
+                self.frozen_has_updates = has_upd;
+            }
             if !self.frozen_has_updates {
-                return Ok(());
+                return Ok(true);
             }
             let mut accs = self.frozen_accs.take().expect("frozen accumulators");
             let mut columns = frozen.key_arrays.clone();
@@ -9243,11 +9337,11 @@ impl LimitedAggregateCombiner {
             let batch = RecordBatch::try_new(Arc::clone(&self.schema), columns)?;
             let total = batch.num_rows();
             if self.skip >= total {
-                return Ok(());
+                return Ok(true);
             }
             let take_len = (total - self.skip).min(self.fetch);
             if take_len == 0 {
-                return Ok(());
+                return Ok(true);
             }
             let mut out = batch.slice(self.skip, take_len);
             if out.num_columns() > 0
@@ -9258,14 +9352,15 @@ impl LimitedAggregateCombiner {
                 let compacted = take_record_batch(&out, &indices)?;
                 out = gc_view_batch(&compacted)?;
             }
-            return emit_finalized_batch(
+            emit_finalized_batch(
                 out,
                 result_operators.ops(),
                 batch_size,
                 &tx,
                 measurement.as_deref(),
             )
-            .await;
+            .await?;
+            return Ok(true);
         }
 
         // Fewer than `skip + fetch` distinct groups existed in the entire input:
@@ -9349,11 +9444,11 @@ impl LimitedAggregateCombiner {
                     "LimitedAggregate radix task failed: {e}"
                 )
             })??;
-            return Ok(());
+            return Ok(false);
         }
 
         if self.unfrozen.group_values.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let mut columns = self.unfrozen.group_values.emit(EmitTo::All)?;
         columns.extend(evaluate_fast_groups(
@@ -9364,11 +9459,11 @@ impl LimitedAggregateCombiner {
         let batch = RecordBatch::try_new(Arc::clone(&self.schema), columns)?;
         let total = batch.num_rows();
         if self.skip >= total {
-            return Ok(());
+            return Ok(false);
         }
         let take_len = (total - self.skip).min(self.fetch);
         if take_len == 0 {
-            return Ok(());
+            return Ok(false);
         }
         let out = batch.slice(self.skip, take_len);
         emit_finalized_batch(
@@ -9378,7 +9473,8 @@ impl LimitedAggregateCombiner {
             &tx,
             measurement.as_deref(),
         )
-        .await
+        .await?;
+        Ok(false)
     }
 }
 
@@ -10054,5 +10150,37 @@ mod tests {
             other => panic!("expected AVG(b) to share COUNT(b), got {other:?}"),
         }
         Ok(())
+    }
+
+    #[test]
+    fn collect_new_group_row_indices_handles_out_of_order_group_ids() {
+        // Simulate `GroupValuesColumn::scalarized_intern_remaining` assigning
+        // new group IDs out of row order (e.g. row 0 gets prev_len+2, row 2
+        // gets prev_len+0, row 3 repeats prev_len+2, row 4 gets prev_len+1).
+        let prev_len = 10usize;
+        let new_len = 13usize;
+        let group_indices = [12, 3, 10, 12, 11, 10, 0];
+        let mut seen = Vec::new();
+        let mut out = Vec::new();
+        collect_new_group_row_indices(
+            &group_indices,
+            prev_len,
+            new_len,
+            10,
+            &mut seen,
+            &mut out,
+        );
+        assert_eq!(out, vec![0, 2, 4]);
+
+        // Also verify `max_count` caps the collected rows cleanly.
+        collect_new_group_row_indices(
+            &group_indices,
+            prev_len,
+            new_len,
+            2,
+            &mut seen,
+            &mut out,
+        );
+        assert_eq!(out, vec![0, 2]);
     }
 }

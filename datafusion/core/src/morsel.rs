@@ -5563,6 +5563,7 @@ impl Pipeline {
                 };
                 Some(sink.new_shared(
                     res,
+                    sink_spill.is_some(),
                     #[cfg(feature = "parquet")]
                     dyn_binding,
                 )?)
@@ -6244,7 +6245,7 @@ impl Pipeline {
                     MetricBuilder::new(metrics)
                         .counter("limited_aggregate_finalizations", 0)
                         .add(1);
-                    combiner
+                    let was_frozen = combiner
                         .finalize_and_emit(
                             ResultOpsRef::Pipeline(Arc::clone(&self)),
                             self.workers.get(),
@@ -6254,6 +6255,11 @@ impl Pipeline {
                             measurement.cloned(),
                         )
                         .await?;
+                    if was_frozen {
+                        MetricBuilder::new(metrics)
+                            .counter("limited_aggregate_frozen_finalizations", 0)
+                            .add(1);
+                    }
                 }
             }
             Sink::TopN {
