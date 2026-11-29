@@ -1904,6 +1904,7 @@ fn source_schema(source: &Source) -> SchemaRef {
         Source::MetadataValues(m) => Arc::clone(&m.schema),
         Source::Parquet(p) => Arc::clone(&p.schema),
         Source::Stage(s) => Arc::clone(&s.schema),
+        Source::Union(u) => Arc::clone(&u.schema),
     }
 }
 
@@ -1995,6 +1996,13 @@ pub(super) fn bind_dag_dynamic_topn_filters(
 }
 
 fn bind_pipeline_dynamic_topn_filter(pipeline: &mut Pipeline) -> Result<()> {
+    if let Source::Union(union_src) = &mut pipeline.source {
+        for branch_arc in &mut union_src.branches {
+            if let Some(branch) = Arc::get_mut(branch_arc) {
+                bind_pipeline_dynamic_topn_filter(branch)?;
+            }
+        }
+    }
     let Sink::TopN { sink, .. } = &pipeline.sink else {
         return Ok(());
     };
@@ -2105,6 +2113,13 @@ pub(super) fn bind_dag_dynamic_frozen_group_filters(
 }
 
 fn bind_pipeline_dynamic_frozen_group_filter(pipeline: &mut Pipeline) -> Result<()> {
+    if let Source::Union(union_src) = &mut pipeline.source {
+        for branch_arc in &mut union_src.branches {
+            if let Some(branch) = Arc::get_mut(branch_arc) {
+                bind_pipeline_dynamic_frozen_group_filter(branch)?;
+            }
+        }
+    }
     let Sink::LimitedAggregate { sink, .. } = &pipeline.sink else {
         return Ok(());
     };
@@ -2249,6 +2264,11 @@ pub(super) fn collect_pipeline_bound_filter_ids(
                 collect_pipeline_bound_filter_ids(&spec.pipeline, stages, out);
             }
         }
+        Source::Union(union_src) => {
+            for branch in &union_src.branches {
+                collect_pipeline_bound_filter_ids(branch, stages, out);
+            }
+        }
         Source::Memory(_) | Source::MetadataValues(_) => {}
     }
     for op in &pipeline.operators {
@@ -2262,6 +2282,15 @@ fn build_pipeline_is_filtered(pipeline: &Pipeline) -> bool {
     match &pipeline.source {
         Source::Stage(_) => return true,
         Source::Parquet(pq) if !pq.dynamic_join_filters().is_empty() => return true,
+        Source::Union(union_src)
+            if !union_src.branches.is_empty()
+                && union_src
+                    .branches
+                    .iter()
+                    .all(|b| build_pipeline_is_filtered(b)) =>
+        {
+            return true;
+        }
         _ => {}
     }
     if super::pipeline_filter_shift(&pipeline.source, &pipeline.operators) > 0 {
@@ -2311,6 +2340,22 @@ fn bind_pipeline_dynamic_join_filters_with_stages(
     max_inlist_values: usize,
     max_inlist_bytes: usize,
 ) -> Result<()> {
+    // Bind joins inside union branches first.
+    if let Source::Union(union_src) = source {
+        for branch_arc in &mut union_src.branches {
+            if let Some(branch) = Arc::get_mut(branch_arc) {
+                bind_pipeline_dynamic_join_filters_with_stages(
+                    &mut branch.source,
+                    &mut branch.operators,
+                    stages_prefix,
+                    stage_ref_counts,
+                    max_inlist_values,
+                    max_inlist_bytes,
+                )?;
+            }
+        }
+    }
+
     // Bind joins inside nested build pipelines first.
     for op in operators.iter_mut() {
         if let Operator::HashProbe(probe_arc) = op
@@ -2664,6 +2709,65 @@ fn push_filter_into_prefix(
                 }
             }
         }
+        Source::Union(union_src) => {
+            let mut union_out_keys = Vec::with_capacity(key_exprs.len());
+            for expr_opt in key_exprs {
+                let mapped = match expr_opt {
+                    Some(e) => {
+                        remap_probe_key_to_scan(Arc::clone(e), prefix_ops, schemas)?
+                    }
+                    None => None,
+                };
+                union_out_keys.push(mapped);
+            }
+            if union_out_keys.iter().any(Option::is_some) {
+                for (branch_arc, branch_schema) in union_src
+                    .branches
+                    .iter_mut()
+                    .zip(union_src.branch_schemas.iter())
+                {
+                    let Some(branch) = Arc::get_mut(branch_arc) else {
+                        continue;
+                    };
+                    let mut branch_out_keys = Vec::with_capacity(union_out_keys.len());
+                    for key_opt in &union_out_keys {
+                        let mapped = match key_opt {
+                            Some(e) => relabel_expr_columns_for_schema(
+                                Arc::clone(e),
+                                branch_schema,
+                            )?,
+                            None => None,
+                        };
+                        branch_out_keys.push(mapped);
+                    }
+                    if !branch_out_keys.iter().any(Option::is_some) {
+                        continue;
+                    }
+                    let branch_schemas =
+                        compute_pipeline_schemas(&branch.source, &branch.operators)?;
+                    let pre_sink_schema =
+                        branch_schemas.last().expect("non-empty schemas");
+                    if let Some(pre_sink_keys) = remap_keys_through_stage_sink(
+                        &branch.sink,
+                        pre_sink_schema,
+                        &branch_out_keys,
+                    )? && pre_sink_keys.iter().any(Option::is_some)
+                    {
+                        let (sub_bound, sub_pushdown) = push_filter_into_prefix(
+                            &mut branch.source,
+                            &mut branch.operators,
+                            &branch_schemas,
+                            filter_id,
+                            &pre_sink_keys,
+                            stages_prefix,
+                            stage_ref_counts,
+                        )?;
+                        bound_any |= sub_bound;
+                        any_pushdown |= sub_pushdown;
+                    }
+                }
+            }
+        }
         _ => {}
     }
 
@@ -2750,6 +2854,32 @@ fn push_filter_into_prefix(
 }
 
 type MappedKeyExprs = Vec<Option<Arc<dyn PhysicalExpr>>>;
+
+fn relabel_expr_columns_for_schema(
+    expr: Arc<dyn PhysicalExpr>,
+    target_schema: &arrow::datatypes::Schema,
+) -> Result<Option<Arc<dyn PhysicalExpr>>> {
+    let mut valid = true;
+    let transformed = expr.transform_up(|e| {
+        if !valid {
+            return Ok(Transformed::no(e));
+        }
+        if let Some(col) = e.downcast_ref::<Column>() {
+            let Some(field) = target_schema.fields().get(col.index()) else {
+                valid = false;
+                return Ok(Transformed::no(e));
+            };
+            if field.name() == col.name() {
+                return Ok(Transformed::no(e));
+            }
+            return Ok(Transformed::yes(
+                Arc::new(Column::new(field.name(), col.index())) as Arc<dyn PhysicalExpr>,
+            ));
+        }
+        Ok(Transformed::no(e))
+    })?;
+    Ok(valid.then_some(transformed.data))
+}
 
 fn remap_keys_through_ops(
     keys: &[Option<Arc<dyn PhysicalExpr>>],

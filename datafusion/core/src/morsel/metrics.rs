@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::pin::pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -68,6 +68,7 @@ pub(super) struct RunMetrics {
     collector: Arc<MorselMetrics>,
     metrics: ExecutionPlanMetricsSet,
     pub(super) output: QueueStats,
+    root_tx: OnceLock<mpsc::WeakSender<RecordBatch>>,
     #[cfg(feature = "parquet")]
     pub(super) ready: QueueStats,
     #[cfg(feature = "parquet")]
@@ -83,9 +84,21 @@ impl RunMetrics {
             pending_io: MetricBuilder::new(&metrics).subset_time("morsel_pending_io", 0),
             metrics,
             output: QueueStats::default(),
+            root_tx: OnceLock::new(),
             #[cfg(feature = "parquet")]
             ready: QueueStats::default(),
         })
+    }
+
+    pub(super) fn set_root_output(&self, tx: &mpsc::Sender<RecordBatch>) {
+        let _ = self.root_tx.set(tx.downgrade());
+    }
+
+    fn is_root_output(&self, tx: &mpsc::Sender<RecordBatch>) -> bool {
+        match self.root_tx.get() {
+            Some(weak) => weak.upgrade().is_some_and(|root| root.same_channel(tx)),
+            None => true,
+        }
     }
 
     pub(super) fn record_pipeline_time(
@@ -324,7 +337,11 @@ pub(super) async fn send(
     let Ok(permit) = wait(wait_time, tx.reserve()).await else {
         return false;
     };
-    run.output.publish(permit, batch, Footprint::batch);
+    if run.is_root_output(tx) {
+        run.output.publish(permit, batch, Footprint::batch);
+    } else {
+        permit.send(batch);
+    }
     true
 }
 

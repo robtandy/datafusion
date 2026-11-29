@@ -33,7 +33,7 @@ use tokio::sync::mpsc;
 use super::join_filter::DynamicJoinFilterData;
 use super::metrics::RunMetrics;
 use super::spill::{SpillContext, SyncSpillWriter};
-use super::{BoxFuture, Operator, Pipeline, SideEstimate, Source, abort_and_drain};
+use super::{BoxFuture, Operator, Pipeline, SideEstimate, Source};
 
 /// Identifier of an upstream materialized stage in a morsel DAG.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -212,12 +212,20 @@ pub(super) fn collect_stage_seed_buffers(
 }
 
 fn collect_memory_source_buffers(pipeline: &Pipeline, out: &mut HashSet<usize>) {
-    if let Source::Memory(mem) = &pipeline.source {
-        for batch in &mem.batches {
-            for col in batch.columns() {
-                collect_array_data_buffers(&col.to_data(), out);
+    match &pipeline.source {
+        Source::Memory(mem) => {
+            for batch in &mem.batches {
+                for col in batch.columns() {
+                    collect_array_data_buffers(&col.to_data(), out);
+                }
             }
         }
+        Source::Union(union_src) => {
+            for branch in &union_src.branches {
+                collect_memory_source_buffers(branch, out);
+            }
+        }
+        _ => {}
     }
     for op in &pipeline.operators {
         if let Operator::HashProbe(probe) = op {
@@ -507,8 +515,14 @@ impl DagRuntime {
     }
 
     pub(super) fn release_source_ref(&mut self, source: &Source) {
-        if let Source::Stage(src) = source {
-            self.release_consumer(src.stage_id);
+        match source {
+            Source::Stage(src) => self.release_consumer(src.stage_id),
+            Source::Union(union_src) => {
+                for branch in &union_src.branches {
+                    self.release_pipeline_refs(branch);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -527,8 +541,14 @@ pub(super) fn collect_pipeline_stage_refs(
     pipeline: &Pipeline,
     out: &mut Vec<(StageId, SchemaRef)>,
 ) {
-    if let Source::Stage(src) = &pipeline.source {
-        out.push((src.stage_id, Arc::clone(&src.schema)));
+    match &pipeline.source {
+        Source::Stage(src) => out.push((src.stage_id, Arc::clone(&src.schema))),
+        Source::Union(union_src) => {
+            for branch in &union_src.branches {
+                collect_pipeline_stage_refs(branch, out);
+            }
+        }
+        _ => {}
     }
     for op in &pipeline.operators {
         if let Operator::HashProbe(probe) = op {
@@ -543,8 +563,14 @@ pub(super) fn collect_pipeline_stage_ref_ids(
     pipeline: &Pipeline,
     out: &mut Vec<StageId>,
 ) {
-    if let Source::Stage(src) = &pipeline.source {
-        out.push(src.stage_id);
+    match &pipeline.source {
+        Source::Stage(src) => out.push(src.stage_id),
+        Source::Union(union_src) => {
+            for branch in &union_src.branches {
+                collect_pipeline_stage_ref_ids(branch, out);
+            }
+        }
+        _ => {}
     }
     for op in &pipeline.operators {
         if let Operator::HashProbe(probe) = op {
@@ -691,10 +717,18 @@ fn collect_pipeline_defined_filter_ids(
     stages: &[StageSpec],
     out: &mut HashSet<usize>,
 ) {
-    if let Source::Stage(stage_src) = &pipeline.source
-        && let Some(spec) = stages.get(stage_src.stage_id.0)
-    {
-        collect_pipeline_defined_filter_ids(&spec.pipeline, stages, out);
+    match &pipeline.source {
+        Source::Stage(stage_src) => {
+            if let Some(spec) = stages.get(stage_src.stage_id.0) {
+                collect_pipeline_defined_filter_ids(&spec.pipeline, stages, out);
+            }
+        }
+        Source::Union(union_src) => {
+            for branch in &union_src.branches {
+                collect_pipeline_defined_filter_ids(branch, stages, out);
+            }
+        }
+        _ => {}
     }
     for op in &pipeline.operators {
         if let Operator::HashProbe(probe) = op {
@@ -964,7 +998,7 @@ pub(super) fn ensure_stage<'a>(
                     biased;
                     _ = cancel_tx.closed() => {
                         drop(stage_rx);
-                        abort_and_drain(&mut stage_tasks).await;
+                        while stage_tasks.join_next().await.is_some() {}
                         drop(spill_writer);
                         drop(stage);
                         return Ok(None);
@@ -1009,7 +1043,7 @@ pub(super) fn ensure_stage<'a>(
                             &mut spill_writer,
                         ) {
                             drop(stage_rx);
-                            abort_and_drain(&mut stage_tasks).await;
+                            while stage_tasks.join_next().await.is_some() {}
                             drop(spill_writer);
                             drop(stage);
                             return Err(err);

@@ -101,6 +101,10 @@ enum ExactNode {
         skip: usize,
         fetch: Option<usize>,
     },
+    Union {
+        inputs: Vec<ExactId>,
+        output_types: Vec<(DataType, bool)>,
+    },
     MaterializedCteScan {
         scope_id: usize,
     },
@@ -773,6 +777,37 @@ impl<'plan> Analyzer<'plan> {
                     join_rel: None,
                 }
             }
+            LogicalPlan::Union(union) => {
+                if union.inputs.is_empty() {
+                    return None;
+                }
+                let mut input_ids = Vec::with_capacity(union.inputs.len());
+                let mut has_blocking = false;
+                let mut has_join = false;
+                let mut all_analyzed = true;
+                for input in &union.inputs {
+                    if let Some(child) = self.analyze_plan(input) {
+                        input_ids.push(child.exact_id);
+                        has_blocking |= child.has_blocking;
+                        has_join |= child.has_join;
+                    } else {
+                        all_analyzed = false;
+                    }
+                }
+                if !all_analyzed {
+                    return None;
+                }
+                let exact_id = self.intern_exact(ExactNode::Union {
+                    inputs: input_ids,
+                    output_types: schema_types(&union.schema),
+                });
+                NodeAnalysis {
+                    exact_id,
+                    has_blocking,
+                    has_join,
+                    join_rel: None,
+                }
+            }
             _ => return None,
         };
 
@@ -1308,6 +1343,17 @@ impl<'plan> RoundCounter<'plan> {
                     false,
                 );
             }
+            LogicalPlan::Union(union) => {
+                for input in &union.inputs {
+                    self.walk(
+                        input,
+                        analyzer,
+                        already_selected,
+                        under_filtered_outer_join,
+                        false,
+                    );
+                }
+            }
             _ => {}
         }
     }
@@ -1456,6 +1502,11 @@ impl<'plan> MaximalCollector<'_, 'plan> {
             }
             LogicalPlan::Filter(filter) => {
                 self.walk(&filter.input, outer_join_siblings, false)
+            }
+            LogicalPlan::Union(union) => {
+                for input in &union.inputs {
+                    self.walk(input, outer_join_siblings, false);
+                }
             }
             _ => {}
         }
