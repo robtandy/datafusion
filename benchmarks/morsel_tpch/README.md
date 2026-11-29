@@ -7,11 +7,11 @@ SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one
 # Morsel TPC-H Parquet Benchmark Suite
 
 This fork-only benchmark suite compares **Stock DataFusion** (`morsel_mode=off`),
-**Morsel DataFusion** (`morsel_mode=required`), and **DuckDB** on the exact same
-standard TPC-H Parquet files (#165). It lives entirely under
-`benchmarks/morsel_tpch/` and reuses the detached-example build pattern from
-`benchmarks/morsel_parquet/` without modifying any workspace `Cargo.toml` or
-production crate.
+**Morsel DataFusion** (`morsel_mode=required`), **DuckDB**, and **ClickHouse
+(`clickhouse-local`)** on the exact same standard TPC-H Parquet files (#165,
+#232). It lives entirely under `benchmarks/morsel_tpch/` and reuses the
+detached-example build pattern from `benchmarks/morsel_parquet/` without
+modifying any workspace `Cargo.toml` or production crate.
 
 ## Dataset Generation and Layout
 
@@ -41,9 +41,11 @@ Three common scale modes are supported (or any positive `--sf`):
 - **SF5 benchmark mode (`--sf 5`):** 43,299,825 total rows across 35 files and
   353 row groups (1,400,570,073 bytes / 1.30 GiB on disk; 29,999,795 `lineitem`
   rows across 16 files / 240 row groups; see
-  [sf5_22q_wave6_scorecard.md](sf5_22q_wave6_scorecard.md) for the Wave-6
-  post-`#228` Materialized CTE / Stage CSE idle-`dduck2` **22/22 3-way SF5
-  scorecard**,
+  [sf5_22q_4way_clickhouse.md](sf5_22q_4way_clickhouse.md) for the idle-`dduck2`
+  **22/22 4-way SF5 scorecard** adding ClickHouse `clickhouse-local` 26.11.1.2942
+  (`#232`), [sf5_22q_wave6_scorecard.md](sf5_22q_wave6_scorecard.md) for the
+  Wave-6 post-`#228` Materialized CTE / Stage CSE idle-`dduck2` **22/22 3-way
+  SF5 scorecard**,
   [sf5_22q_wave5_scorecard.md](sf5_22q_wave5_scorecard.md) for the Wave-5
   post-`#217`/`#218`/`#219` idle-`dduck2` **22/22 3-way SF5 scorecard**,
   [sf5_22q_wave4_scorecard.md](sf5_22q_wave4_scorecard.md) for the Wave-4
@@ -95,6 +97,10 @@ workloads** — run directly over the real TPC-H Parquet schemas (`l_quantity`,
 with zero casts or schema workarounds; `morsel_mode=required` admits all 25
 natively under `MorselExec` with zero fallbacks and verified DuckDB parity:
 
+- See [sf5_22q_4way_clickhouse.md](sf5_22q_4way_clickhouse.md) for the
+  idle-`dduck2` **22/22 SF5 4-way warm-cache scorecard** comparing
+  `morsel_pushdown` vs. `stock_default`, `stock_pushdown`, DuckDB 2.0.1, and
+  ClickHouse `clickhouse-local` 26.11.1.2942 (`#232`).
 - See [sf5_22q_wave6_scorecard.md](sf5_22q_wave6_scorecard.md) for the Wave-6
   post-`#228` Materialized CTE / Stage CSE idle-`dduck2` **22/22 SF5 3-way
   warm-cache scorecard** comparing single-config `morsel_pushdown` vs.
@@ -177,8 +183,8 @@ Additional admitted standard queries (`q5`, `q10`, `q14`, `q19`) and slices:
 Each timed arm runs in a **fresh process** per query repetition, inheriting the
 same CPU affinity (`taskset -c 0-7`) and 8-thread budget (`target_partitions=8`,
 Tokio `worker_threads=8` and `max_blocking_threads=8` for DataFusion;
-`SET threads = 8` for DuckDB). Arm execution order alternates between odd and
-even rounds.
+`SET threads = 8` for DuckDB; `--max_threads 8` for ClickHouse). Arm execution
+order alternates between odd and even rounds.
 
 ### Scan Profiles and Arm Labels
 
@@ -192,6 +198,7 @@ even rounds.
 | `stock_pushdown`                | DataFusion | `off`         | DataFusion defaults + `pushdown_filters=true`, `reorder_filters=true`                                                                                                             |
 | `stock_pushdown_no_repartition` | DataFusion | `off`         | Same as `morsel_pushdown` (`pushdown_filters=true`, `reorder_filters=true`, `repartition_file_scans=false`) for apples-to-apples pushdown comparison                              |
 | `duckdb_default`                | DuckDB     | —             | DuckDB defaults (`SET threads = 8`, `read_parquet(...)` with built-in pruning and filter pushdown)                                                                                |
+| `clickhouse_default`            | ClickHouse | —             | ClickHouse `clickhouse local` defaults (`--max_threads 8`, `file('...', Parquet)` views with native Parquet v3 reader and filter pushdown)                                        |
 
 Note on `repartition_file_scans`: `morsel_mode=required` currently rejects
 byte-range split Parquet files (`file.range.is_some()`), which `stock_default`
@@ -220,6 +227,21 @@ defaults.
   statically linked DataFusion), registers lazy `CREATE VIEW ... AS SELECT *
 FROM read_parquet(...)` views for the queried tables, and starts the clock
   immediately before draining `con.sql(sql).to_arrow_reader(batch_size=8192)`.
+- **ClickHouse (`harness.py ClickHouseRunner`)**: Spawns a fresh
+  `clickhouse local --path <fresh temp dir> --max_threads <N>` process per
+  invocation (binary auto-discovered from `--clickhouse-bin`, `CLICKHOUSE_BIN`,
+  `PATH`, or `~/.cache/clickhouse/clickhouse`; each call uses a freshly created
+  empty `--path` directory removed in `finally` so `ClickHouse#116042`+ builds
+  do not persist views in `~/.local/share/clickhouse-local`), registers lazy
+  `CREATE VIEW ... AS SELECT * FROM file('.../part-*.parquet', Parquet)` views
+  for the queried tables, executes `<sql> FORMAT ArrowStream` with
+  `--time --print-profile-events --profile-events-delay-ms -1`, and drains all
+  Arrow IPC batches via `pyarrow.ipc.open_stream`. Records ClickHouse's
+  in-process SELECT duration (`--time`, excluding process startup and view
+  creation), CPU time (`UserTimeMicroseconds + SystemTimeMicroseconds`), and
+  `ParquetPrefetcherReadBytes`. `render_clickhouse_sql` casts TPC-H `q6`'s
+  `0.06 ± 0.01` literals to `DECIMAL(15, 2)` so IEEE-754 float literal parsing
+  does not drop `l_discount = 0.07`; all other 21 queries run unmodified.
 - **Warm page cache (`--cache warm`)**: Reads all referenced Parquet files into
   the Linux page cache once before timing and checks via `mincore` that 100% of
   4 KiB pages of the queried tables are resident **before and after** every
