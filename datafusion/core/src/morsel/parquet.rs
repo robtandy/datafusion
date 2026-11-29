@@ -26,7 +26,7 @@ use datafusion_datasource::morsel::Morselizer;
 use datafusion_datasource::source::{DataSource, DataSourceExec};
 use datafusion_datasource_parquet::{
     AdaptiveRowFilterConfig, AdaptiveRowFilterContext, AdaptiveRowFilterMode,
-    DefaultParquetFileReaderFactory, ParquetFileReaderFactory, RowFilterSkipPredicate,
+    ParquetFileMetrics, ParquetFileReader, RowFilterSkipPredicate,
     file_format::ParquetFormat, metadata::DFParquetMetadata, source::ParquetSource,
 };
 use datafusion_execution::TaskContext;
@@ -690,7 +690,6 @@ impl ParquetScan {
             None
         };
 
-        let reader_factory = DefaultParquetFileReaderFactory::new(Arc::clone(&store));
         let scratch_metrics = ExecutionPlanMetricsSet::new();
         for file in self.files.iter() {
             let metadata = DFParquetMetadata::new(&store, &file.object_meta)
@@ -704,9 +703,13 @@ impl ParquetScan {
                 reader_meta.parquet_schema(),
                 key_col_indices.iter().copied(),
             );
-            let reader = reader_factory
-                .create_reader(0, file.clone(), None, &scratch_metrics)
-                .ok()?;
+            let file_metrics = ParquetFileMetrics::new(
+                0,
+                file.object_meta.location.as_ref(),
+                &scratch_metrics,
+            );
+            let reader =
+                ParquetFileReader::new(file_metrics, Arc::clone(&store), file.clone());
             let mut stream =
                 ParquetRecordBatchStreamBuilder::new_with_metadata(reader, reader_meta)
                     .with_projection(mask)
