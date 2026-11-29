@@ -7733,6 +7733,16 @@ impl LimitedDistinctSink {
         &self.schema
     }
 
+    pub(super) fn partial_schema(&self) -> SchemaRef {
+        let fields: Vec<Arc<Field>> = self
+            .schema
+            .fields()
+            .iter()
+            .map(|f| Arc::new((**f).clone().with_nullable(true)))
+            .collect();
+        Arc::new(Schema::new(fields))
+    }
+
     pub(super) fn fetch(&self) -> usize {
         self.fetch
     }
@@ -7744,18 +7754,26 @@ impl LimitedDistinctSink {
     pub(super) fn new_shared(
         &self,
         reservation: MemoryReservation,
+        spill: Option<SpillContext>,
     ) -> Result<Arc<SharedLimitedDistinct>> {
         let group_values =
             new_group_values(Arc::clone(&self.schema), &GroupClustering::None)?;
         Ok(Arc::new(SharedLimitedDistinct {
             target: self.target(),
             stopped: AtomicBool::new(self.fetch == 0),
+            spilled: AtomicBool::new(false),
             seed_released: AtomicBool::new(self.fetch == 0 || self.target() > 64),
             seed_notify: Notify::new(),
             global: Mutex::new(SharedDistinctGlobal {
+                schema: Arc::clone(&self.schema),
+                partial_schema: self.partial_schema(),
+                has_float_keys: has_float_group_type(&self.schema),
                 group_values,
                 scratch_ids: Vec::new(),
-                tracked_bytes: 0,
+                hash_buf: Vec::new(),
+                table_tracked_bytes: 0,
+                radix: None,
+                spill,
                 reservation,
             }),
             #[cfg(feature = "parquet")]
@@ -7793,9 +7811,11 @@ impl LimitedDistinctSink {
             .collect();
         let micro_chunk = shared.target <= 512;
         Ok(LimitedDistinctWorkerState {
+            schema: Arc::clone(&self.schema),
             shared,
             direct_int,
             local_values,
+            local_cache_disabled: false,
             group_exprs,
             rebound_group_exprs,
             needed_columns: self.needed_columns.clone(),
@@ -7808,28 +7828,126 @@ impl LimitedDistinctSink {
         })
     }
 
-    pub(super) fn finalize(
+    #[expect(clippy::too_many_arguments)]
+    pub(super) async fn finalize_and_emit(
         &self,
         shared: &SharedLimitedDistinct,
-    ) -> Result<Option<RecordBatch>> {
-        if self.fetch == 0 {
-            return Ok(None);
+        result_operators: &[Operator],
+        workers: usize,
+        batch_size: usize,
+        memory_pool: &Arc<dyn MemoryPool>,
+        tx: mpsc::Sender<RecordBatch>,
+        measurement: Option<Arc<RunMetrics>>,
+    ) -> Result<()> {
+        if self.fetch == 0 || tx.is_closed() {
+            return Ok(());
         }
-        let mut global = shared.global.lock();
-        if global.group_values.is_empty() {
-            return Ok(None);
+        let spilled_handoff = {
+            let mut global = shared.global.lock();
+            if global.radix.is_some() {
+                global.flush_to_radix(&tx)?;
+                let store = global.radix.take().expect("radix store");
+                let spill = global.spill.take();
+                let partial_schema = Arc::clone(&global.partial_schema);
+                let has_float_keys = global.has_float_keys;
+                let mut input_res = global.reservation.new_empty();
+                std::mem::swap(&mut input_res, &mut global.reservation);
+                global.table_tracked_bytes = 0;
+                Some((store, spill, partial_schema, has_float_keys, input_res))
+            } else {
+                None
+            }
+        };
+
+        if let Some((store, spill, partial_schema, has_float_keys, input_res)) =
+            spilled_handoff
+        {
+            let (lim_tx, mut lim_rx) = mpsc::channel(4);
+            let merger = Arc::new(DistinctRadixMerger {
+                schema: Arc::clone(&self.schema),
+                partial_schema,
+                has_float_keys,
+            });
+            let pool = Arc::clone(memory_pool);
+            let meas_clone = measurement.clone();
+            let emit_task = SpawnedTask::spawn(async move {
+                finalize_and_emit_radix(
+                    merger,
+                    store,
+                    input_res,
+                    RadixFinalizeConfig {
+                        workers,
+                        batch_size,
+                        memory_pool: &pool,
+                        spill,
+                        consumer_name: "MorselLimitedDistinctFinalize",
+                        result_operators: ResultOpsRef::Empty,
+                        measurement: meas_clone,
+                    },
+                    lim_tx,
+                )
+                .await
+            });
+            let mut remaining_skip = self.skip;
+            let mut remaining_fetch = self.fetch;
+            while let Some(mut batch) = lim_rx.recv().await {
+                let n = batch.num_rows();
+                if n == 0 {
+                    continue;
+                }
+                if remaining_skip >= n {
+                    remaining_skip -= n;
+                    continue;
+                }
+                if remaining_skip > 0 {
+                    batch = batch.slice(remaining_skip, n - remaining_skip);
+                    remaining_skip = 0;
+                }
+                if batch.num_rows() > remaining_fetch {
+                    batch = batch.slice(0, remaining_fetch);
+                }
+                remaining_fetch -= batch.num_rows();
+                emit_finalized_batch(
+                    batch,
+                    result_operators,
+                    batch_size,
+                    &tx,
+                    measurement.as_deref(),
+                )
+                .await?;
+                if remaining_fetch == 0 {
+                    break;
+                }
+            }
+            drop(lim_rx);
+            emit_task.join().await.map_err(|e| {
+                datafusion_common::exec_datafusion_err!(
+                    "LimitedDistinct radix task failed: {e}"
+                )
+            })??;
+            return Ok(());
         }
-        let cols = global.group_values.emit(EmitTo::All)?;
-        global.sync_reservation();
-        drop(global);
-        let batch = RecordBatch::try_new(Arc::clone(&self.schema), cols)?;
+
+        let batch_opt = {
+            let mut global = shared.global.lock();
+            if global.group_values.is_empty() {
+                None
+            } else {
+                let cols = global.group_values.emit(EmitTo::All)?;
+                global.sync_reservation();
+                Some(RecordBatch::try_new(Arc::clone(&self.schema), cols)?)
+            }
+        };
+        let Some(batch) = batch_opt else {
+            return Ok(());
+        };
         let total = batch.num_rows();
         if self.skip >= total {
-            return Ok(None);
+            return Ok(());
         }
         let take_len = (total - self.skip).min(self.fetch);
         if take_len == 0 {
-            return Ok(None);
+            return Ok(());
         }
         let mut out = batch.slice(self.skip, take_len);
         if out.num_columns() > 0
@@ -7840,7 +7958,14 @@ impl LimitedDistinctSink {
             let compacted = take_record_batch(&out, &indices)?;
             out = gc_view_batch(&compacted)?;
         }
-        Ok(Some(out))
+        emit_finalized_batch(
+            out,
+            result_operators,
+            batch_size,
+            &tx,
+            measurement.as_deref(),
+        )
+        .await
     }
 
     pub(super) fn apply_expressions(
@@ -7861,14 +7986,14 @@ impl LimitedDistinctSink {
     }
 }
 
-struct SharedDistinctGlobal {
+struct DistinctPartitionTable {
     group_values: Box<dyn GroupValues>,
     scratch_ids: Vec<usize>,
     tracked_bytes: usize,
     reservation: MemoryReservation,
 }
 
-impl SharedDistinctGlobal {
+impl DistinctPartitionTable {
     fn update_reservation(&mut self) -> Result<()> {
         let bytes = self.group_values.size();
         if bytes > self.tracked_bytes {
@@ -7879,21 +8004,193 @@ impl SharedDistinctGlobal {
         self.tracked_bytes = bytes;
         Ok(())
     }
+}
+
+struct DistinctRadixMerger {
+    schema: SchemaRef,
+    partial_schema: SchemaRef,
+    has_float_keys: bool,
+}
+
+impl RadixGroupMerger for DistinctRadixMerger {
+    type Table = DistinctPartitionTable;
+
+    fn partial_schema(&self) -> &SchemaRef {
+        &self.partial_schema
+    }
+
+    fn num_group_cols(&self) -> usize {
+        self.schema.fields().len()
+    }
+
+    fn new_table(&self, reservation: MemoryReservation) -> Result<Self::Table> {
+        Ok(DistinctPartitionTable {
+            group_values: new_group_values(
+                Arc::clone(&self.schema),
+                &GroupClustering::None,
+            )?,
+            scratch_ids: Vec::new(),
+            tracked_bytes: 0,
+            reservation,
+        })
+    }
+
+    fn merge_partial_batch(
+        &self,
+        table: &mut Self::Table,
+        batch: &RecordBatch,
+    ) -> Result<()> {
+        if batch.num_rows() == 0 {
+            return Ok(());
+        }
+        table
+            .group_values
+            .intern(batch.columns(), &mut table.scratch_ids)?;
+        table.update_reservation()
+    }
+
+    fn merge_partial_slice(
+        &self,
+        table: &mut Self::Table,
+        batch: &RecordBatch,
+        offset: usize,
+        len: usize,
+    ) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let slice = batch.slice(offset, len);
+        self.merge_partial_batch(table, &slice)
+    }
+
+    fn hash_partial_batch(
+        &self,
+        batch: &RecordBatch,
+        hashes: &mut Vec<u64>,
+    ) -> Result<()> {
+        hash_group_columns(batch.columns(), self.has_float_keys, hashes)
+    }
+
+    fn table_is_empty(&self, table: &Self::Table) -> bool {
+        table.group_values.is_empty()
+    }
+
+    fn emit_table<'a>(
+        &'a self,
+        mut table: Self::Table,
+        result_operators: &'a [Operator],
+        batch_size: usize,
+        tx: &'a mpsc::Sender<RecordBatch>,
+        measurement: Option<&'a RunMetrics>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            if table.group_values.is_empty() || tx.is_closed() {
+                return Ok(());
+            }
+            let cols = table.group_values.emit(EmitTo::All)?;
+            let batch = RecordBatch::try_new(Arc::clone(&self.schema), cols)?;
+            let batch_bytes = batch.get_array_memory_size();
+            let batch_res = table.reservation.new_empty();
+            drop(table);
+            batch_res.try_grow(batch_bytes)?;
+            emit_finalized_batch(batch, result_operators, batch_size, tx, measurement)
+                .await?;
+            drop(batch_res);
+            Ok(())
+        })
+    }
+}
+
+struct SharedDistinctGlobal {
+    schema: SchemaRef,
+    partial_schema: SchemaRef,
+    has_float_keys: bool,
+    group_values: Box<dyn GroupValues>,
+    scratch_ids: Vec<usize>,
+    hash_buf: Vec<u64>,
+    table_tracked_bytes: usize,
+    radix: Option<RadixPartitionStore>,
+    spill: Option<SpillContext>,
+    reservation: MemoryReservation,
+}
+
+impl SharedDistinctGlobal {
+    fn update_reservation(&mut self) -> Result<()> {
+        let bytes = self.group_values.size();
+        if bytes > self.table_tracked_bytes {
+            self.reservation
+                .try_grow(bytes - self.table_tracked_bytes)?;
+        } else if bytes < self.table_tracked_bytes {
+            self.reservation.shrink(self.table_tracked_bytes - bytes);
+        }
+        self.table_tracked_bytes = bytes;
+        Ok(())
+    }
 
     fn sync_reservation(&mut self) {
         let bytes = self.group_values.size();
-        if bytes > self.tracked_bytes {
-            self.reservation.grow(bytes - self.tracked_bytes);
-        } else if bytes < self.tracked_bytes {
-            self.reservation.shrink(self.tracked_bytes - bytes);
+        if bytes > self.table_tracked_bytes {
+            self.reservation.grow(bytes - self.table_tracked_bytes);
+        } else if bytes < self.table_tracked_bytes {
+            self.reservation.shrink(self.table_tracked_bytes - bytes);
         }
-        self.tracked_bytes = bytes;
+        self.table_tracked_bytes = bytes;
+    }
+
+    fn check_batch_headroom(&self, est_bytes: usize) -> bool {
+        if est_bytes == 0 {
+            return true;
+        }
+        let probe = self.reservation.new_empty();
+        probe.try_grow(est_bytes).is_ok()
+    }
+
+    fn flush_to_radix(&mut self, tx: &mpsc::Sender<RecordBatch>) -> Result<()> {
+        if self.group_values.is_empty() {
+            return Ok(());
+        }
+        let cols = self.group_values.emit(EmitTo::All)?;
+        self.group_values =
+            new_group_values(Arc::clone(&self.schema), &GroupClustering::None)?;
+        hash_group_columns(&cols, self.has_float_keys, &mut self.hash_buf)?;
+        let batch = RecordBatch::try_new(Arc::clone(&self.partial_schema), cols)?;
+        let radix_bytes = self.radix.as_ref().map_or(0, |r| r.total_mem_bytes);
+        self.table_tracked_bytes = 0;
+        self.reservation.resize(radix_bytes);
+        let radix = self
+            .radix
+            .get_or_insert_with(RadixPartitionStore::new_default);
+        radix.push_partial_batch(
+            batch,
+            &self.hash_buf,
+            0,
+            &self.reservation,
+            self.spill.as_ref(),
+            tx,
+        )
+    }
+
+    fn spill_on_oom(&mut self, tx: &mpsc::Sender<RecordBatch>) -> Result<()> {
+        let Some(spill_ctx) = self.spill.clone() else {
+            return Err(DataFusionError::ResourcesExhausted(
+                "LimitedDistinct spilling is disabled".into(),
+            ));
+        };
+        spill_ctx.mark_spilled();
+        if !self.group_values.is_empty() {
+            self.flush_to_radix(tx)?;
+        }
+        let radix = self
+            .radix
+            .get_or_insert_with(RadixPartitionStore::new_default);
+        radix.spill_all_mem(0, &self.reservation, &spill_ctx, tx)
     }
 }
 
 pub(super) struct SharedLimitedDistinct {
     target: usize,
     stopped: AtomicBool,
+    spilled: AtomicBool,
     seed_released: AtomicBool,
     seed_notify: Notify,
     global: Mutex<SharedDistinctGlobal>,
@@ -7938,6 +8235,10 @@ impl SharedLimitedDistinct {
         self.stopped.load(Ordering::Acquire)
     }
 
+    fn is_spilled(&self) -> bool {
+        self.spilled.load(Ordering::Acquire)
+    }
+
     pub(super) fn trigger_stop(&self) {
         if !self.stopped.swap(true, Ordering::AcqRel) {
             self.release_seed();
@@ -7948,7 +8249,11 @@ impl SharedLimitedDistinct {
         }
     }
 
-    fn insert_new_keys(&self, new_key_cols: &[ArrayRef]) -> Result<bool> {
+    fn insert_new_keys(
+        &self,
+        new_key_cols: &[ArrayRef],
+        tx: &mpsc::Sender<RecordBatch>,
+    ) -> Result<bool> {
         if self.is_stopped() {
             return Ok(true);
         }
@@ -7956,17 +8261,50 @@ impl SharedLimitedDistinct {
         if self.is_stopped() {
             return Ok(true);
         }
+        let num_rows = new_key_cols.first().map_or(0, |a| a.len());
+        if num_rows == 0 {
+            return Ok(false);
+        }
+        if g.spill.is_some() && !g.group_values.is_empty() {
+            let est = arrays_memory_size(new_key_cols)
+                .saturating_add(num_rows.saturating_mul(24));
+            if !g.check_batch_headroom(est) {
+                g.spill_on_oom(tx)?;
+                self.spilled.store(true, Ordering::Release);
+            }
+        }
         let SharedDistinctGlobal {
             group_values,
             scratch_ids,
             ..
         } = &mut *g;
         group_values.intern(new_key_cols, scratch_ids)?;
-        g.update_reservation()?;
-        if g.group_values.len() >= self.target {
+        if let Err(err) = g.update_reservation() {
+            if matches!(err, DataFusionError::ResourcesExhausted(_)) && g.spill.is_some()
+            {
+                let reached_target_before_spill =
+                    g.radix.is_none() && g.group_values.len() >= self.target;
+                g.spill_on_oom(tx)?;
+                self.spilled.store(true, Ordering::Release);
+                if reached_target_before_spill {
+                    drop(g);
+                    self.trigger_stop();
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
+            return Err(err);
+        }
+        if g.radix.is_none() && g.group_values.len() >= self.target {
             drop(g);
             self.trigger_stop();
             return Ok(true);
+        }
+        if g.radix.is_some()
+            && (g.group_values.len() >= PREAGG_FLUSH_GROUPS
+                || g.table_tracked_bytes >= PREAGG_FLUSH_BYTES)
+        {
+            g.spill_on_oom(tx)?;
         }
         Ok(false)
     }
@@ -8250,9 +8588,11 @@ impl DirectIntDistinctLocal {
 }
 
 pub(super) struct LimitedDistinctWorkerState {
+    schema: SchemaRef,
     shared: Arc<SharedLimitedDistinct>,
     direct_int: Option<DirectIntDistinctLocal>,
     local_values: Box<dyn GroupValues>,
+    local_cache_disabled: bool,
     group_exprs: Vec<ArgEvaluator>,
     rebound_group_exprs: Vec<ArgEvaluator>,
     needed_columns: Vec<usize>,
@@ -8305,11 +8645,24 @@ impl LimitedDistinctWorkerState {
         self.shared.release_seed();
     }
 
+    fn evict_local_cache(&mut self) -> Result<()> {
+        self.direct_int = None;
+        self.local_values =
+            new_group_values(Arc::clone(&self.schema), &GroupClustering::None)?;
+        self.local_cache_disabled = true;
+        self.reservation.free();
+        self.tracked_bytes = 0;
+        Ok(())
+    }
+
     fn update_reservation(&mut self) -> Result<()> {
-        let bytes = self
-            .direct_int
-            .as_ref()
-            .map_or_else(|| self.local_values.size(), DirectIntDistinctLocal::size);
+        let bytes = if self.local_cache_disabled {
+            0
+        } else {
+            self.direct_int
+                .as_ref()
+                .map_or_else(|| self.local_values.size(), DirectIntDistinctLocal::size)
+        };
         if bytes > self.tracked_bytes {
             self.reservation.try_grow(bytes - self.tracked_bytes)?;
         } else if bytes < self.tracked_bytes {
@@ -8321,17 +8674,26 @@ impl LimitedDistinctWorkerState {
 
     /// Consume a batch view, returning `Ok(true)` to continue scanning or
     /// `Ok(false)` once `skip + fetch` distinct groups have been collected.
-    pub(super) fn add_view(&mut self, view: &BatchView) -> Result<bool> {
+    pub(super) fn add_view(
+        &mut self,
+        view: &BatchView,
+        tx: &mpsc::Sender<RecordBatch>,
+    ) -> Result<bool> {
         if self.shared.is_stopped() {
             return Ok(false);
         }
         if view.is_empty() {
             return Ok(true);
         }
+        if !self.local_cache_disabled && self.shared.is_spilled() {
+            self.evict_local_cache()?;
+        }
 
         // Fast path for single-column integer DISTINCT: direct dense/hash set
         // scan with zero `GroupValuesPrimitive` or `ArgEvaluator` overhead.
-        if let Some(direct) = self.direct_int.as_mut() {
+        if !self.local_cache_disabled
+            && let Some(direct) = self.direct_int.as_mut()
+        {
             let col_idx = direct.col_idx;
             let arr = if view.is_all() {
                 Arc::clone(view.batch().column(col_idx))
@@ -8340,9 +8702,20 @@ impl LimitedDistinctWorkerState {
                 Arc::clone(compact.column(0))
             };
             if let Some(new_keys) = direct.scan_array(&arr, self.shared.target)? {
-                self.update_reservation()?;
-                if self.shared.insert_new_keys(&[new_keys])? {
-                    return Ok(false);
+                match self.update_reservation() {
+                    Ok(()) => {
+                        if self.shared.insert_new_keys(&[new_keys], tx)? {
+                            return Ok(false);
+                        }
+                    }
+                    Err(DataFusionError::ResourcesExhausted(_)) => {
+                        // Local cache hit memory ceiling: evict it and let global dedupe.
+                        self.evict_local_cache()?;
+                        if self.shared.insert_new_keys(&[arr], tx)? {
+                            return Ok(false);
+                        }
+                    }
+                    Err(err) => return Err(err),
                 }
             }
             // Release any 1-RG seed gate after the first batch does not stop
@@ -8371,8 +8744,10 @@ impl LimitedDistinctWorkerState {
                 .target
                 .saturating_sub(self.local_values.len())
                 .max(1);
-            let near_target = remaining <= 256;
-            let chunk_len = if self.micro_chunk || (near_target && offset == 0) {
+            let near_target = !self.local_cache_disabled && remaining <= 256;
+            let chunk_len = if !self.shared.is_spilled()
+                && (self.micro_chunk || (near_target && offset == 0))
+            {
                 remaining
                     .saturating_mul(2)
                     .clamp(64, 1024)
@@ -8395,30 +8770,51 @@ impl LimitedDistinctWorkerState {
                 group_cols.push(eval.evaluate(&chunk)?);
             }
 
+            if self.local_cache_disabled {
+                if self.shared.insert_new_keys(&group_cols, tx)? {
+                    return Ok(false);
+                }
+                offset += chunk_len;
+                continue;
+            }
+
             let prev_len = self.local_values.len();
             self.local_values
                 .intern(&group_cols, &mut self.group_indices)?;
             let new_len = self.local_values.len();
             let added = new_len - prev_len;
             if added > 0 {
-                self.update_reservation()?;
-                collect_new_group_row_indices(
-                    &self.group_indices,
-                    prev_len,
-                    new_len,
-                    self.shared.target,
-                    &mut self.seen_new_ids,
-                    &mut self.new_row_indices,
-                );
-                if !self.new_row_indices.is_empty() {
-                    let take_idx = UInt32Array::from(self.new_row_indices.clone());
-                    let new_key_cols: Vec<ArrayRef> = group_cols
-                        .iter()
-                        .map(|c| Ok(take(c.as_ref(), &take_idx, None)?))
-                        .collect::<Result<Vec<_>>>()?;
-                    if self.shared.insert_new_keys(&new_key_cols)? {
-                        return Ok(false);
+                match self.update_reservation() {
+                    Ok(()) => {
+                        collect_new_group_row_indices(
+                            &self.group_indices,
+                            prev_len,
+                            new_len,
+                            self.shared.target,
+                            &mut self.seen_new_ids,
+                            &mut self.new_row_indices,
+                        );
+                        if !self.new_row_indices.is_empty() {
+                            let take_idx =
+                                UInt32Array::from(self.new_row_indices.clone());
+                            let new_key_cols: Vec<ArrayRef> = group_cols
+                                .iter()
+                                .map(|c| Ok(take(c.as_ref(), &take_idx, None)?))
+                                .collect::<Result<Vec<_>>>()?;
+                            if self.shared.insert_new_keys(&new_key_cols, tx)? {
+                                return Ok(false);
+                            }
+                        }
                     }
+                    Err(DataFusionError::ResourcesExhausted(_)) => {
+                        // Treat worker-local table as an evictable cache: drop it
+                        // to free half of peak memory and let `shared.global` dedupe.
+                        self.evict_local_cache()?;
+                        if self.shared.insert_new_keys(&group_cols, tx)? {
+                            return Ok(false);
+                        }
+                    }
+                    Err(err) => return Err(err),
                 }
             }
             // If a small probe chunk produced very few new keys, switch to

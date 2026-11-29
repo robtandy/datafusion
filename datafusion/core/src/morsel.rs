@@ -107,7 +107,7 @@ pub use metrics::MorselMetrics;
 use metrics::{RunMetrics, WorkerMetrics};
 #[cfg(feature = "parquet")]
 use parquet::{ClaimedWork, ParquetScan, ReadyReaders};
-use radix_agg::{ResultOpsRef, emit_finalized_batch};
+use radix_agg::ResultOpsRef;
 use radix_join::{LocalProbeSpill, ProbeSpillEnv, unpack_build_spill_batch};
 use sort::{
     SharedSortMemory, SharedTopNThreshold, SortSink, SortState, SortedRun, TopNSink,
@@ -2607,7 +2607,7 @@ impl Pipeline {
                 Ok(true)
             }),
             WorkerSink::LimitedDistinct(local) => {
-                worker.process(|| local.add_view(&view))
+                worker.process(|| local.add_view(&view, tx))
             }
             WorkerSink::LimitedAggregate(local) => worker.process(|| {
                 local.add_view_spillable(&view, tx)?;
@@ -2842,7 +2842,7 @@ impl Pipeline {
                 if view.is_empty() {
                     return Ok(!local.is_stopped());
                 }
-                local.add_view(&view)
+                local.add_view(&view, tx)
             }),
             WorkerSink::LimitedAggregate(local) => worker.process(|| {
                 let view =
@@ -3441,7 +3441,8 @@ impl Pipeline {
         } else if let (Sink::LimitedDistinct { .. }, Some(shared)) =
             (&self.sink, targets.shared_limited_distinct)
         {
-            let res = MemoryConsumer::new("MorselLimitedDistinct")
+            let res = MemoryConsumer::new("MorselLimitedDistinctWorker")
+                .with_can_spill(targets.sink_spill.is_some())
                 .register(context.memory_pool());
             Some(WorkerSinkMemory::LimitedDistinct(Arc::clone(shared), res))
         } else if let (Sink::LimitedAggregate { .. }, Some(shared)) =
@@ -5481,6 +5482,9 @@ impl Pipeline {
             Sink::Aggregate { sink, .. } => sink
                 .partial_schema()
                 .and_then(|s| SpillContext::try_new(context, metrics, Arc::clone(s))),
+            Sink::LimitedDistinct { sink, .. } => {
+                SpillContext::try_new(context, metrics, sink.partial_schema())
+            }
             Sink::LimitedAggregate { sink, .. } => sink
                 .partial_schema()
                 .and_then(|s| SpillContext::try_new(context, metrics, s)),
@@ -5547,8 +5551,9 @@ impl Pipeline {
         let shared_limited_distinct = match &self.sink {
             Sink::LimitedDistinct { sink, .. } if sink.fetch() > 0 => {
                 let res = MemoryConsumer::new("MorselLimitedDistinct")
+                    .with_can_spill(sink_spill.is_some())
                     .register(context.memory_pool());
-                Some(sink.new_shared(res)?)
+                Some(sink.new_shared(res, sink_spill.clone())?)
             }
             _ => None,
         };
@@ -5640,7 +5645,8 @@ impl Pipeline {
                         sort_spill.clone(),
                     ))
                 } else if let Some(shared) = &shared_limited_distinct {
-                    let res = MemoryConsumer::new("MorselLimitedDistinct")
+                    let res = MemoryConsumer::new("MorselLimitedDistinctWorker")
+                        .with_can_spill(sink_spill.is_some())
                         .register(context.memory_pool());
                     Some(WorkerSinkMemory::LimitedDistinct(Arc::clone(shared), res))
                 } else if let Some(shared) = &shared_frozen_groups {
@@ -6225,16 +6231,16 @@ impl Pipeline {
                     MetricBuilder::new(metrics)
                         .counter("limited_distinct_finalizations", 0)
                         .add(1);
-                    if let Some(batch) = sink.finalize(shared)? {
-                        emit_finalized_batch(
-                            batch,
-                            result_operators,
-                            output.batch_size,
-                            &tx,
-                            measurement.map(Arc::as_ref),
-                        )
-                        .await?;
-                    }
+                    sink.finalize_and_emit(
+                        shared,
+                        result_operators,
+                        self.workers.get(),
+                        output.batch_size,
+                        context.memory_pool(),
+                        tx,
+                        measurement.cloned(),
+                    )
+                    .await?;
                 }
             }
             Sink::LimitedAggregate { .. } => {

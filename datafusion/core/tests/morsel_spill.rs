@@ -2048,3 +2048,196 @@ async fn limited_aggregate_enforces_memory_limit_without_disk_manager() -> Resul
 
     Ok(())
 }
+
+/// Regression test for `LimitedDistinctSink` under tight memory limits with the
+/// disk manager enabled (covering worker-local cache eviction and global radix
+/// spill fallback for both 1 and 4 workers):
+/// - Repro 1: 3,000 distinct 2-4 KB Utf8 keys under `GreedyMemoryPool(16 MiB)` /
+///   `GreedyMemoryPool(6 MiB)` (1 worker) and `FairSpillPool(16/24 MiB)` (4
+///   workers) for `SELECT DISTINCT k LIMIT 2000` and `GROUP BY k LIMIT 4000`.
+/// - Repro 2: 250,000 distinct ~40-byte keys under `GreedyMemoryPool(32 MiB)`
+///   (1 and 4 workers) for `SELECT DISTINCT k LIMIT 200000`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn limited_distinct_spill_and_cache_eviction_parity() -> Result<()> {
+    use std::collections::HashSet;
+
+    // --- Repro 1: 3,000 distinct 2-4 KB Utf8 keys (duplicated across batches) ---
+    {
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Utf8, false)]));
+        let make_key = |id: usize| -> String {
+            let pad_len = 2048 + (id % 2048);
+            let prefix = format!("dkey_{id:05}_");
+            let mut s = String::with_capacity(prefix.len() + pad_len);
+            s.push_str(&prefix);
+            let ch = (b'a' + (id % 26) as u8) as char;
+            for _ in 0..pad_len {
+                s.push(ch);
+            }
+            s
+        };
+        let mut keys: Vec<String> = Vec::with_capacity(5000);
+        let mut oracle: HashSet<String> = HashSet::with_capacity(3000);
+        for id in 0..3000 {
+            let k = make_key(id);
+            oracle.insert(k.clone());
+            keys.push(k);
+        }
+        // Repeat first 2,000 keys to verify cross-spill deduplication.
+        for id in 0..2000 {
+            keys.push(make_key(id));
+        }
+        let mut batches: Vec<RecordBatch> = Vec::new();
+        for chunk in keys.chunks(200) {
+            batches.push(RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(StringArray::from(chunk.to_vec()))],
+            )?);
+        }
+        let mem_1 = Arc::new(MemTable::try_new(
+            Arc::clone(&schema),
+            vec![batches.clone()],
+        )?);
+        let mut parts_4: Vec<Vec<RecordBatch>> = vec![Vec::new(); 4];
+        for (idx, b) in batches.into_iter().enumerate() {
+            parts_4[idx % 4].push(b);
+        }
+        let mem_4 = Arc::new(MemTable::try_new(Arc::clone(&schema), parts_4)?);
+
+        let verify_distinct =
+            |batches: &[RecordBatch], expected_rows: usize, label: &str| {
+                let mut seen: HashSet<String> = HashSet::with_capacity(expected_rows);
+                let mut total = 0usize;
+                for b in batches {
+                    let ks = b.column(0).as_any().downcast_ref::<StringArray>().unwrap();
+                    for i in 0..b.num_rows() {
+                        total += 1;
+                        let k = ks.value(i).to_owned();
+                        assert!(seen.insert(k.clone()), "{label}: duplicate key emitted");
+                        assert!(oracle.contains(&k), "{label}: key missing from oracle");
+                    }
+                }
+                assert_eq!(total, expected_rows, "{label}: row count mismatch");
+            };
+
+        // 1 worker: GreedyMemoryPool(16 MiB) and tighter GreedyMemoryPool(6 MiB)
+        for (pool_mb, must_spill) in [(16usize, false), (6usize, true)] {
+            for (sql, expected) in [
+                ("SELECT DISTINCT k FROM t LIMIT 2000", 2000usize),
+                ("SELECT k FROM t GROUP BY k LIMIT 4000", 3000usize),
+            ] {
+                let label = format!("ld_repro1_greedy_{pool_mb}m_1w_{expected}");
+                let pool: Arc<dyn MemoryPool> =
+                    Arc::new(GreedyMemoryPool::new(pool_mb * 1024 * 1024));
+                let runtime = runtime_with_pool(pool, None)?;
+                let ctx = morsel_context(1, 256, Arc::clone(&runtime))?;
+                ctx.register_table("t", mem_1.clone())?;
+                let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+                let plan_str = datafusion_physical_plan::displayable(plan.as_ref())
+                    .indent(false)
+                    .to_string();
+                assert!(plan_str.contains("LimitedDistinctSink"), "{plan_str}");
+                let actual = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+                verify_distinct(&actual, expected, &label);
+                if must_spill {
+                    assert!(
+                        spill_count(plan.as_ref()) > 0,
+                        "{label}: expected spill_count > 0 under {pool_mb} MiB pool"
+                    );
+                }
+                drop(plan);
+                wait_zero_leaks(&runtime, &label).await;
+            }
+        }
+
+        // 4 workers: FairSpillPool(16 MiB) and FairSpillPool(24 MiB)
+        for pool_mb in [16usize, 24usize] {
+            for (sql, expected) in [
+                ("SELECT DISTINCT k FROM t LIMIT 2000", 2000usize),
+                ("SELECT k FROM t GROUP BY k LIMIT 4000", 3000usize),
+                ("SELECT DISTINCT k FROM t LIMIT 2000 OFFSET 100", 2000usize),
+                (
+                    "SELECT k FROM t GROUP BY k LIMIT 4000 OFFSET 100",
+                    2900usize,
+                ),
+            ] {
+                let label = format!("ld_repro1_fair_{pool_mb}m_4w_{expected}");
+                let pool: Arc<dyn MemoryPool> =
+                    Arc::new(FairSpillPool::new(pool_mb * 1024 * 1024));
+                let runtime = runtime_with_pool(pool, None)?;
+                let ctx = morsel_context(4, 256, Arc::clone(&runtime))?;
+                ctx.register_table("t", mem_4.clone())?;
+                let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+                let plan_str = datafusion_physical_plan::displayable(plan.as_ref())
+                    .indent(false)
+                    .to_string();
+                assert!(plan_str.contains("LimitedDistinctSink"), "{plan_str}");
+                let actual = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+                verify_distinct(&actual, expected, &label);
+                drop(plan);
+                wait_zero_leaks(&runtime, &label).await;
+            }
+        }
+    }
+
+    // --- Repro 2: 250,000 distinct ~40-byte keys under GreedyMemoryPool(32 MiB) ---
+    {
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Utf8, false)]));
+        let total_distinct = 250_000usize;
+        let chunk_size = 8192usize;
+        let mut batches: Vec<RecordBatch> = Vec::new();
+        for start in (0..total_distinct).step_by(chunk_size) {
+            let end = (start + chunk_size).min(total_distinct);
+            let ks: Vec<String> = (start..end)
+                .map(|i| format!("distinct_key_payload_value_{i:013}"))
+                .collect();
+            batches.push(RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(StringArray::from(ks))],
+            )?);
+        }
+        let mem_1 = Arc::new(MemTable::try_new(
+            Arc::clone(&schema),
+            vec![batches.clone()],
+        )?);
+        let mut parts_4: Vec<Vec<RecordBatch>> = vec![Vec::new(); 4];
+        for (idx, b) in batches.into_iter().enumerate() {
+            parts_4[idx % 4].push(b);
+        }
+        let mem_4 = Arc::new(MemTable::try_new(Arc::clone(&schema), parts_4)?);
+
+        for (workers, mem) in [(1usize, mem_1), (4usize, mem_4)] {
+            let label = format!("ld_repro2_250k_greedy_32m_{workers}w");
+            let pool: Arc<dyn MemoryPool> =
+                Arc::new(GreedyMemoryPool::new(32 * 1024 * 1024));
+            let runtime = runtime_with_pool(pool, None)?;
+            let ctx = morsel_context(workers, 8192, Arc::clone(&runtime))?;
+            ctx.register_table("t", mem)?;
+            let sql = "SELECT DISTINCT k FROM t LIMIT 200000";
+            let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+            let plan_str = datafusion_physical_plan::displayable(plan.as_ref())
+                .indent(false)
+                .to_string();
+            assert!(plan_str.contains("LimitedDistinctSink"), "{plan_str}");
+            let actual = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+            let mut seen: HashSet<String> = HashSet::with_capacity(200_000);
+            let mut count = 0usize;
+            for b in &actual {
+                let ks = b.column(0).as_any().downcast_ref::<StringArray>().unwrap();
+                for i in 0..b.num_rows() {
+                    count += 1;
+                    let s = ks.value(i);
+                    assert!(
+                        s.starts_with("distinct_key_payload_value_"),
+                        "{label}: unexpected key {s}"
+                    );
+                    assert!(seen.insert(s.to_owned()), "{label}: duplicate key {s}");
+                }
+            }
+            assert_eq!(count, 200_000, "{label}: row count mismatch");
+            drop(plan);
+            wait_zero_leaks(&runtime, &label).await;
+        }
+    }
+
+    Ok(())
+}
