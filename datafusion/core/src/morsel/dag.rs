@@ -163,16 +163,20 @@ async fn extract_scalar_value(
     data_type: &DataType,
 ) -> Result<ScalarValue> {
     let mut value: Option<ScalarValue> = None;
-    if let (Some(sf), Some(mgr)) = (&stage.spill_file, &stage.spill_manager) {
-        let mut stream = mgr.read_spill_as_stream_unbuffered(Arc::clone(sf), None)?;
-        while let Some(batch) = stream.next().await.transpose()? {
-            if batch.num_rows() == 0 {
-                continue;
+    if !stage.spill_files.is_empty()
+        && let Some(mgr) = &stage.spill_manager
+    {
+        for sf in &stage.spill_files {
+            let mut stream = mgr.read_spill_as_stream_unbuffered(Arc::clone(sf), None)?;
+            while let Some(batch) = stream.next().await.transpose()? {
+                if batch.num_rows() == 0 {
+                    continue;
+                }
+                if value.is_some() || batch.num_rows() > 1 {
+                    return exec_err!("Scalar subquery returned more than one row");
+                }
+                value = Some(ScalarValue::try_from_array(batch.column(0), 0)?);
             }
-            if value.is_some() || batch.num_rows() > 1 {
-                return exec_err!("Scalar subquery returned more than one row");
-            }
-            value = Some(ScalarValue::try_from_array(batch.column(0), 0)?);
         }
     } else {
         for batch in &stage.batches {
@@ -360,11 +364,16 @@ impl SharedStageMemory {
     }
 }
 
+/// Target uncompressed batch bytes per rotated spill shard so unordered
+/// downstream consumers can read spilled stages across all workers in parallel
+/// while keeping at most 1 open write FD during stage materialization.
+const STAGE_SPILL_SHARD_BYTES: usize = 2 * 1024 * 1024;
+
 /// Finalized, pool-accounted (or spill-backed) output batches of an
 /// intermediate DAG stage.
 pub(super) struct MaterializedStage {
     pub(super) batches: Vec<RecordBatch>,
-    pub(super) spill_file: Option<Arc<dyn SpillFile>>,
+    pub(super) spill_files: Vec<Arc<dyn SpillFile>>,
     pub(super) spill_manager: Option<SpillManager>,
     memory: Arc<SharedStageMemory>,
 }
@@ -373,7 +382,7 @@ impl std::fmt::Debug for MaterializedStage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MaterializedStage")
             .field("batches", &self.batches.len())
-            .field("spilled", &self.spill_file.is_some())
+            .field("spill_shards", &self.spill_files.len())
             .finish()
     }
 }
@@ -382,7 +391,7 @@ impl MaterializedStage {
     fn new(memory: Arc<SharedStageMemory>) -> Self {
         Self {
             batches: Vec::new(),
-            spill_file: None,
+            spill_files: Vec::new(),
             spill_manager: None,
             memory,
         }
@@ -824,16 +833,20 @@ pub(super) fn ensure_stage<'a>(
         let is_shared = dag.is_shared_stage(stage_id);
         let stage_output_schema = Arc::clone(&dag.stages[stage_id.0].output_schema);
         let spill_ctx = SpillContext::try_new(context, plan_metrics, stage_output_schema);
-        // Apply proactive spilling ONLY to shared stages (single-consumer
+        // Apply proactive spilling ONLY to shared Open-join CSE stages carrying
+        // an explicit `spill_budget_bytes` (single-consumer and shared blocking
         // stages keep reactive spill on `ResourcesExhausted` so stages that fit
-        // in the pool stay in memory with parallel readers):
-        // 1. Under finite pools, spill at 25% of pool limit to retain headroom
-        //    for producer operators and downstream consumers.
-        // 2. Under any pool (including unbounded default pools), spill shared
-        //    Open-join CSE stages once buffered bytes exceed their admitted
-        //    CSE byte budget multiplier so underestimated fan-out cannot grow
-        //    unboundedly in RAM.
-        let pool_spill_limit = if is_shared && spill_ctx.is_some() {
+        // in the pool stay in memory with parallel lock-free readers):
+        // 1. Under finite pools, spill Open-join CSE stages at 25% of pool limit
+        //    to retain headroom for producer operators and downstream consumers.
+        // 2. Under any pool (including unbounded default pools), spill Open-join
+        //    CSE stages once buffered bytes exceed their admitted budget.
+        let budget_spill_limit = if is_shared && spill_ctx.is_some() {
+            dag.stages[stage_id.0].spill_budget_bytes
+        } else {
+            None
+        };
+        let pool_spill_limit = if budget_spill_limit.is_some() {
             match context.memory_pool().memory_limit() {
                 MemoryLimit::Finite(limit) => Some((limit / 4).max(256 * 1024)),
                 MemoryLimit::Infinite | MemoryLimit::Unknown => None,
@@ -841,24 +854,49 @@ pub(super) fn ensure_stage<'a>(
         } else {
             None
         };
-        let budget_spill_limit = if is_shared && spill_ctx.is_some() {
-            dag.stages[stage_id.0].spill_budget_bytes
-        } else {
-            None
-        };
         let mut stage = MaterializedStage::new(memory);
         let mut stage_buffered_bytes = 0usize;
-        let mut spill_writer: Option<SyncSpillWriter> = None;
+        let mut spill_writer: Option<(SyncSpillWriter, usize)> = None;
         let mut task_done = false;
+
+        let write_spilled_batch =
+            |batch: &RecordBatch,
+             stage: &mut MaterializedStage,
+             spill_writer: &mut Option<(SyncSpillWriter, usize)>,
+             sc: &SpillContext|
+             -> Result<()> {
+                let batch_bytes = get_record_batch_memory_size(batch);
+                let rotate = spill_writer.as_ref().is_some_and(|(_, written)| {
+                    *written > 0
+                        && written.saturating_add(batch_bytes) > STAGE_SPILL_SHARD_BYTES
+                });
+                if rotate && let Some((mut prev, _)) = spill_writer.take() {
+                    if let Some((f, _)) = prev.finish()? {
+                        stage.spill_files.push(f);
+                    }
+                }
+                if spill_writer.is_none() {
+                    *spill_writer = Some((
+                        SyncSpillWriter::try_new(&sc.manager, "morsel_stage_output")?,
+                        0,
+                    ));
+                }
+                let (writer, written) = spill_writer.as_mut().unwrap();
+                writer.append_batch(batch)?;
+                *written = written.saturating_add(batch_bytes);
+                Ok(())
+            };
 
         let ingest_batch = |batch: RecordBatch,
                             stage: &mut MaterializedStage,
                             stage_buffered_bytes: &mut usize,
-                            spill_writer: &mut Option<SyncSpillWriter>|
+                            spill_writer: &mut Option<(SyncSpillWriter, usize)>|
          -> Result<()> {
-            if let Some(writer) = spill_writer.as_mut() {
-                writer.append_batch(&batch)?;
-                return Ok(());
+            if spill_writer.is_some() {
+                let sc = spill_ctx
+                    .as_ref()
+                    .expect("SpillContext present when spill_writer is active");
+                return write_spilled_batch(&batch, stage, spill_writer, sc);
             }
             let batch_bytes = get_record_batch_memory_size(&batch);
             let proactive = pool_spill_limit.is_some_and(|lim| {
@@ -867,14 +905,13 @@ pub(super) fn ensure_stage<'a>(
                 stage_buffered_bytes.saturating_add(batch_bytes) > lim
             });
             if proactive && let Some(sc) = spill_ctx.as_ref() {
-                let mut writer =
-                    SyncSpillWriter::try_new(&sc.manager, "morsel_stage_output")?;
                 let drained = stage.drain_for_spill();
                 *stage_buffered_bytes = 0;
-                writer.append_batches(&drained)?;
-                writer.append_batch(&batch)?;
+                for b in &drained {
+                    write_spilled_batch(b, stage, spill_writer, sc)?;
+                }
+                write_spilled_batch(&batch, stage, spill_writer, sc)?;
                 sc.mark_spilled();
-                *spill_writer = Some(writer);
                 return Ok(());
             }
             match stage.try_reserve_batch(&batch) {
@@ -886,14 +923,13 @@ pub(super) fn ensure_stage<'a>(
                 }
                 Err(DataFusionError::ResourcesExhausted(_)) if spill_ctx.is_some() => {
                     let sc = spill_ctx.as_ref().unwrap();
-                    let mut writer =
-                        SyncSpillWriter::try_new(&sc.manager, "morsel_stage_output")?;
                     let drained = stage.drain_for_spill();
                     *stage_buffered_bytes = 0;
-                    writer.append_batches(&drained)?;
-                    writer.append_batch(&batch)?;
+                    for b in &drained {
+                        write_spilled_batch(b, stage, spill_writer, sc)?;
+                    }
+                    write_spilled_batch(&batch, stage, spill_writer, sc)?;
                     sc.mark_spilled();
-                    *spill_writer = Some(writer);
                     Ok(())
                 }
                 Err(err) => Err(err),
@@ -1018,10 +1054,13 @@ pub(super) fn ensure_stage<'a>(
             return Ok(None);
         }
 
-        if let Some(mut writer) = spill_writer {
-            let finished = writer.finish()?.map(|(f, _)| f);
-            stage.spill_file = finished;
-            stage.spill_manager = spill_ctx.as_ref().map(|sc| sc.manager.clone());
+        if let Some((mut writer, _)) = spill_writer {
+            if let Some((f, _)) = writer.finish()? {
+                stage.spill_files.push(f);
+            }
+            if !stage.spill_files.is_empty() {
+                stage.spill_manager = spill_ctx.as_ref().map(|sc| sc.manager.clone());
+            }
         }
 
         let artifact = Arc::new(stage);

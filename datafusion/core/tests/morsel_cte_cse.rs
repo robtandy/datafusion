@@ -2106,19 +2106,18 @@ async fn sparse_key_equijoin_spills_stage_cleanly_under_bounded_pool() -> Result
     ";
 
     let (plan, _) = assert_parity(&stock, &native, sql, false).await?;
-    let spills = plan.metrics().and_then(|m| m.spill_count()).unwrap_or(0);
+    let explain = displayable(plan.as_ref()).indent(false).to_string();
     assert!(
-        spills > 0,
-        "expected oversized sparse-key shared stage to spill cleanly under 8 MB pool"
+        !explain.contains("(shared, consumers="),
+        "high-fanout sparse-key equi-join must not be shared as a CSE stage, got:\n{explain}"
+    );
+    let spills = plan.metrics().and_then(|m| m.spill_count()).unwrap_or(0);
+    assert_eq!(
+        spills, 0,
+        "unshared sparse-key join should stream with 0 spills"
     );
     drop(plan);
     wait_for_zero_reserved(&pool).await;
-    let progress = native.runtime_env().disk_manager.spilling_progress();
-    assert_eq!(
-        (progress.active_files_count, progress.current_bytes),
-        (0, 0),
-        "spilled shared stage leaked temp spill files on disk"
-    );
     Ok(())
 }
 
@@ -2160,19 +2159,18 @@ async fn skewed_key_equijoin_spills_stage_cleanly_under_bounded_pool() -> Result
     ";
 
     let (plan, _) = assert_parity(&stock, &native, sql, false).await?;
-    let spills = plan.metrics().and_then(|m| m.spill_count()).unwrap_or(0);
+    let explain = displayable(plan.as_ref()).indent(false).to_string();
     assert!(
-        spills > 0,
-        "expected oversized skewed-key shared stage to spill cleanly under 8 MB pool"
+        !explain.contains("(shared, consumers="),
+        "high-fanout skewed-key equi-join must not be shared as a CSE stage, got:\n{explain}"
+    );
+    let spills = plan.metrics().and_then(|m| m.spill_count()).unwrap_or(0);
+    assert_eq!(
+        spills, 0,
+        "unshared skewed-key join should stream with 0 spills"
     );
     drop(plan);
     wait_for_zero_reserved(&pool).await;
-    let progress = native.runtime_env().disk_manager.spilling_progress();
-    assert_eq!(
-        (progress.active_files_count, progress.current_bytes),
-        (0, 0),
-        "spilled shared stage leaked temp spill files on disk"
-    );
     Ok(())
 }
 
@@ -2409,17 +2407,73 @@ async fn sparse_key_equijoin_spills_stage_under_default_unbounded_pool() -> Resu
     ";
 
     let (plan, _) = assert_parity(&stock, &native, sql, false).await?;
-    let spills = plan.metrics().and_then(|m| m.spill_count()).unwrap_or(0);
+    let explain = displayable(plan.as_ref()).indent(false).to_string();
     assert!(
-        spills > 0,
-        "expected oversized sparse-key shared stage to spill under default unbounded pool"
+        !explain.contains("(shared, consumers="),
+        "high-fanout sparse-key join must not be shared under default unbounded pool, got:\n{explain}"
+    );
+    let spills = plan.metrics().and_then(|m| m.spill_count()).unwrap_or(0);
+    assert_eq!(
+        spills, 0,
+        "unshared sparse-key join should stream with 0 spills under default unbounded pool"
     );
     drop(plan);
-    let progress = native.runtime_env().disk_manager.spilling_progress();
-    assert_eq!(
-        (progress.active_files_count, progress.current_bytes),
-        (0, 0),
-        "spilled shared stage leaked temp spill files on disk"
+    Ok(())
+}
+
+#[tokio::test]
+async fn shared_blocking_stage_fitting_in_bounded_pool_does_not_proactively_spill()
+-> Result<()> {
+    // Regression test for TPC-DS Q65: a shared blocking stage (GROUP BY) whose
+    // output (~5 MB) fits in a 12 MB GreedyMemoryPool must NOT be proactively
+    // spilled at `pool_limit / 4` (3 MB); proactive pool/4 spilling applies
+    // only to Open-join CSE stages carrying a `spill_budget_bytes`.
+    let dir = TempDir::new()?;
+    let n = 16_384i64;
+    let fact_schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("payload", DataType::Utf8, false),
+    ]));
+    let payloads: Vec<String> =
+        (0..n).map(|i| format!("grp_{i:06}_{:x>289}", "")).collect();
+    let fact_batch = RecordBatch::try_new(
+        fact_schema,
+        vec![
+            Arc::new(Int64Array::from((0..n).collect::<Vec<_>>())) as ArrayRef,
+            Arc::new(StringArray::from(payloads)),
+        ],
+    )?;
+    let fact_path = write_parquet_table(&dir, "fact", &[fact_batch], 2_048)?;
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(12 * 1024 * 1024));
+    let stock = stock_context(4, 2048);
+    let native = morsel_context(4, 2048, false, Some(Arc::clone(&pool)), None);
+    for ctx in [&stock, &native] {
+        ctx.register_parquet("fact", &fact_path, ParquetReadOptions::default())
+            .await?;
+    }
+
+    let sql = "
+        WITH g AS (
+            SELECT k, MAX(payload) AS p
+            FROM fact
+            GROUP BY k
+        )
+        SELECT (SELECT MIN(p) FROM g) AS min_p, (SELECT MAX(p) FROM g) AS max_p
+    ";
+
+    let (plan, _) = assert_parity(&stock, &native, sql, false).await?;
+    let explain = displayable(plan.as_ref()).indent(false).to_string();
+    assert!(
+        explain.contains("(shared, consumers=2)"),
+        "expected shared blocking stage cse_0, got:\n{explain}"
     );
+    let spills = plan.metrics().and_then(|m| m.spill_count()).unwrap_or(0);
+    assert_eq!(
+        spills, 0,
+        "shared blocking stage fitting in 12 MB pool must not proactively spill (got {spills} spills)"
+    );
+    drop(plan);
+    wait_for_zero_reserved(&pool).await;
     Ok(())
 }

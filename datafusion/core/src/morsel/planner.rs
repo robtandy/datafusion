@@ -296,7 +296,11 @@ const CSE_MAX_OPEN_NO_OUTER_FILTER_BYTES: u64 = 64 * 1024 * 1024;
 /// an unbounded memory pool, underestimated fan-out spills to disk instead of
 /// growing unboundedly in RAM).
 const CSE_OPEN_SPILL_BUDGET_MULTIPLIER: u64 = 4;
-const CSE_OPEN_MIN_SPILL_BUDGET_BYTES: u64 = 4 * 1024 * 1024;
+const CSE_OPEN_MIN_SPILL_BUDGET_BYTES: u64 = 32 * 1024 * 1024;
+/// Maximum allowed exact per-key multiplicity on an equi-join build side for
+/// Open-join CSE (rejects high-fanout many-to-many / skewed / sparse-key joins
+/// instead of materializing or spilling exploded join outputs).
+const CSE_MAX_OPEN_JOIN_KEY_MULTIPLICITY: usize = 8;
 /// Maximum internal selectivity (<= 30%) required to materialize a CSE
 /// candidate when consumers sit under filtered outer joins.
 const CSE_MAX_SELECTIVITY_UNDER_FILTERED_JOIN: f64 = 0.30;
@@ -430,14 +434,15 @@ fn map_build_keys_to_source_cols(
     map_key_indices_through_ops(indices, operators)
 }
 
-fn memory_distinct_key_count(
+fn memory_max_key_multiplicity(
     mem: &MemorySource,
     source_key_indices: &[usize],
-) -> Option<f64> {
+    max_allowed: usize,
+) -> Option<usize> {
     const MAX_INSPECT_ROWS: usize = 16_384;
     let total_rows: usize = mem.batches.iter().map(RecordBatch::num_rows).sum();
     if total_rows == 0 {
-        return Some(1.0);
+        return Some(0);
     }
     if total_rows > MAX_INSPECT_ROWS || source_key_indices.is_empty() {
         return None;
@@ -454,7 +459,8 @@ fn memory_distinct_key_count(
         .map(|&idx| SortField::new(mem.schema.field(idx).data_type().clone()))
         .collect();
     let converter = RowConverter::new(sort_fields).ok()?;
-    let mut distinct: HashSet<OwnedRow> = HashSet::new();
+    let mut counts: HashMap<OwnedRow, usize> = HashMap::new();
+    let mut max_mult = 0usize;
     for batch in &mem.batches {
         if batch.num_rows() == 0 {
             continue;
@@ -465,10 +471,17 @@ fn memory_distinct_key_count(
             .collect();
         let rows = converter.convert_columns(&cols).ok()?;
         for row in rows.iter() {
-            distinct.insert(row.owned());
+            let c = counts.entry(row.owned()).or_insert(0);
+            *c += 1;
+            if *c > max_mult {
+                max_mult = *c;
+                if max_mult > max_allowed {
+                    return None;
+                }
+            }
         }
     }
-    Some(distinct.len().max(1) as f64)
+    Some(max_mult.max(1))
 }
 
 fn stage_keys_are_unique(stage: &StageSpec, source_key_indices: &[usize]) -> bool {
@@ -587,8 +600,12 @@ async fn estimate_equijoin_build_fanout(
             if raw_rows == 0.0 {
                 return Some((0.0, 0.0, 0.0));
             }
-            let distinct = memory_distinct_key_count(mem, &source_key_indices)?;
-            let per_key_fanout = (raw_rows / distinct).max(1.0);
+            let max_mult = memory_max_key_multiplicity(
+                mem,
+                &source_key_indices,
+                CSE_MAX_OPEN_JOIN_KEY_MULTIPLICITY,
+            )?;
+            let per_key_fanout = (max_mult as f64).max(1.0);
             Some((raw_rows * sel, sel, per_key_fanout))
         }
         #[cfg(feature = "parquet")]
@@ -617,8 +634,15 @@ async fn estimate_equijoin_build_fanout(
                 .iter()
                 .map(|&idx| pq.schema.field(idx).name().as_str())
                 .collect();
-            let distinct = pq.bound_key_distinct_count(&stats, &key_names)?;
-            let per_key_fanout = (raw_rows / distinct).max(1.0);
+            let max_mult = pq
+                .bound_key_max_multiplicity(
+                    session,
+                    &stats,
+                    &key_names,
+                    CSE_MAX_OPEN_JOIN_KEY_MULTIPLICITY,
+                )
+                .await?;
+            let per_key_fanout = (max_mult as f64).max(1.0);
             Some((raw_rows * sel, sel, per_key_fanout))
         }
         Source::Stage(stage_src) => {
