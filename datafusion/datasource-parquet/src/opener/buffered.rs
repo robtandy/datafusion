@@ -56,6 +56,9 @@ const DEFAULT_ADAPTIVE_PROBE_RGS_PER_MODE: usize = 2;
 const DEFAULT_ADAPTIVE_REPROBE_INTERVAL: usize = 64;
 const ADAPTIVE_REPROBE_RGS_PER_MODE: usize = 1;
 const MIN_RGS_FOR_ADAPTIVE_PROBE: usize = 12;
+const WIDE_NON_PRED_LEAF_THRESHOLD: usize = 8;
+const WIDE_BYTE_RATIO_MIN_NON_PRED_LEAVES: usize = 4;
+const WIDE_NON_PRED_BYTE_MULTIPLIER: u64 = 9;
 const RF_BANDIT_WARMUP: usize = 2;
 const RF_BANDIT_EXECUTE_INTERVAL: usize = 16;
 const RF_BANDIT_OBSERVE_INTERVAL: usize = 2;
@@ -548,9 +551,14 @@ impl AdaptiveRowFilterContext {
         self.has_dynamic_join_filter
     }
 
+    pub(crate) fn is_force_bulk(&self) -> bool {
+        self.config.mode == AdaptiveRowFilterMode::ForceBulk
+    }
+
     fn assign_rg(
         self: &Arc<Self>,
         can_skip_columns: bool,
+        skip_bulk_probe_rg: bool,
         file_surviving_rgs: usize,
         input_rows: u64,
     ) -> RgProbeHandle {
@@ -591,7 +599,7 @@ impl AdaptiveRowFilterContext {
                     self.metrics.fast_path_bulk_rgs.add(1);
                     self.metrics.bulk_decode_rgs.add(1);
                     (RgFilterMode::BulkDecode, None)
-                } else if self.skip_bulk_probe
+                } else if (self.skip_bulk_probe || skip_bulk_probe_rg)
                     && self.config.test_mode_costs_ns_per_row.is_none()
                 {
                     self.metrics.row_filter_rgs.add(1);
@@ -4529,6 +4537,52 @@ impl FilteredBufferedReaders {
         })
     }
 
+    fn is_wide_non_pred_payload(&self, rg_index: usize) -> bool {
+        let proj_mask = self.projection.projection_mask();
+        let rg_meta = self.reader_metadata.metadata().row_group(rg_index);
+        let num_leaves = self.reader_metadata.parquet_schema().num_columns();
+        let mut pred_leaves = 0usize;
+        let mut non_pred_leaves = 0usize;
+        let mut pred_compressed_bytes = 0u64;
+        let mut non_pred_compressed_bytes = 0u64;
+        let mut pred_uncompressed_bytes = 0u64;
+        let mut non_pred_uncompressed_bytes = 0u64;
+        for leaf_idx in 0..num_leaves {
+            let is_pred = self.row_filter_context.reads_leaf(leaf_idx);
+            let is_proj = proj_mask.leaf_included(leaf_idx);
+            if !is_pred && !is_proj {
+                continue;
+            }
+            let col_meta = rg_meta.column(leaf_idx);
+            let comp = col_meta.compressed_size().max(0) as u64;
+            let uncomp = col_meta.uncompressed_size().max(0) as u64;
+            if is_pred {
+                pred_leaves += 1;
+                pred_compressed_bytes = pred_compressed_bytes.saturating_add(comp);
+                pred_uncompressed_bytes = pred_uncompressed_bytes.saturating_add(uncomp);
+            } else {
+                non_pred_leaves += 1;
+                non_pred_compressed_bytes =
+                    non_pred_compressed_bytes.saturating_add(comp);
+                non_pred_uncompressed_bytes =
+                    non_pred_uncompressed_bytes.saturating_add(uncomp);
+            }
+        }
+        if pred_leaves == 0 || non_pred_leaves == 0 {
+            return false;
+        }
+        let wide_column_count = non_pred_leaves >= WIDE_NON_PRED_LEAF_THRESHOLD
+            && non_pred_leaves >= pred_leaves.saturating_mul(2);
+        let dominant_payload_bytes = non_pred_leaves
+            >= WIDE_BYTE_RATIO_MIN_NON_PRED_LEAVES
+            && (non_pred_compressed_bytes
+                >= pred_compressed_bytes.saturating_mul(WIDE_NON_PRED_BYTE_MULTIPLIER)
+                || non_pred_uncompressed_bytes
+                    >= pred_uncompressed_bytes
+                        .saturating_mul(WIDE_NON_PRED_BYTE_MULTIPLIER));
+        wide_column_count || dominant_payload_bytes
+    }
+
     fn build_rg_decoder(
         &self,
         selection: RowGroupSelection,
@@ -5225,8 +5279,11 @@ impl FilteredBufferedReaders {
                                 .num_rows()
                                 .max(0) as u64;
                             let can_skip = self.can_row_filter_skip_columns();
+                            let skip_bulk_probe_rg =
+                                self.is_wide_non_pred_payload(entry.rg_index);
                             let handle = adaptive.assign_rg(
                                 can_skip,
+                                skip_bulk_probe_rg,
                                 self.file_surviving_rgs,
                                 rg_rows,
                             );
@@ -7235,7 +7292,7 @@ mod tests {
         ));
 
         // 1. Fast-path metadata gate (can_skip_columns = false) -> BulkDecode immediately.
-        let fast = ctx.assign_rg(false, 20, 1000);
+        let fast = ctx.assign_rg(false, false, 20, 1000);
         assert_eq!(fast.mode(), RgFilterMode::BulkDecode);
         assert!(!fast.needs_worker_timing());
         fast.finish(500);
@@ -7249,16 +7306,16 @@ mod tests {
         );
 
         // 2. Small-scan bypass (< MIN_RGS_FOR_ADAPTIVE_PROBE) -> RowFilter directly.
-        let small = ctx.assign_rg(true, 4, 1000);
+        let small = ctx.assign_rg(true, false, 4, 1000);
         assert_eq!(small.mode(), RgFilterMode::RowFilter);
         assert!(!small.needs_worker_timing());
         small.finish(500);
 
         // 3. Initial probe dispatches exactly 2 RowFilter + 2 BulkDecode tracked handles.
-        let p0 = ctx.assign_rg(true, 40, 1000);
-        let p1 = ctx.assign_rg(true, 40, 1000);
-        let p2 = ctx.assign_rg(true, 40, 1000);
-        let p3 = ctx.assign_rg(true, 40, 1000);
+        let p0 = ctx.assign_rg(true, false, 40, 1000);
+        let p1 = ctx.assign_rg(true, false, 40, 1000);
+        let p2 = ctx.assign_rg(true, false, 40, 1000);
+        let p3 = ctx.assign_rg(true, false, 40, 1000);
         assert_eq!(p0.mode(), RgFilterMode::RowFilter);
         assert_eq!(p1.mode(), RgFilterMode::BulkDecode);
         assert_eq!(p2.mode(), RgFilterMode::RowFilter);
@@ -7267,7 +7324,7 @@ mod tests {
         assert!(p1.needs_worker_timing());
 
         // Extra concurrent RG while probes are in flight is NOT tracked (bounded probes).
-        let in_flight_extra = ctx.assign_rg(true, 40, 1000);
+        let in_flight_extra = ctx.assign_rg(true, false, 40, 1000);
         assert!(!in_flight_extra.needs_worker_timing());
         assert_eq!(in_flight_extra.mode(), RgFilterMode::BulkDecode);
 
@@ -7287,15 +7344,15 @@ mod tests {
 
         // Next 4 committed RGs run BulkDecode untracked.
         for _ in 0..4 {
-            let h = ctx.assign_rg(true, 40, 1000);
+            let h = ctx.assign_rg(true, false, 40, 1000);
             assert_eq!(h.mode(), RgFilterMode::BulkDecode);
             assert!(!h.needs_worker_timing());
             h.finish(100_000);
         }
 
         // 4. Reprobe triggers after 4 committed RGs: 1 challenger (RowFilter) + 1 incumbent (BulkDecode).
-        let r0 = ctx.assign_rg(true, 40, 1000);
-        let r1 = ctx.assign_rg(true, 40, 1000);
+        let r0 = ctx.assign_rg(true, false, 40, 1000);
+        let r1 = ctx.assign_rg(true, false, 40, 1000);
         assert_eq!(r0.mode(), RgFilterMode::RowFilter);
         assert_eq!(r1.mode(), RgFilterMode::BulkDecode);
         assert!(r0.needs_worker_timing());
@@ -7316,15 +7373,15 @@ mod tests {
             1
         );
         for _ in 0..4 {
-            let h = ctx.assign_rg(true, 40, 1000);
+            let h = ctx.assign_rg(true, false, 40, 1000);
             assert_eq!(h.mode(), RgFilterMode::BulkDecode);
             h.finish(100_000);
         }
 
         // 5. Reprobe where RowFilter wins by > 2.0x (including bytes_fetched credit):
         // switches to RowFilter and triggers 4x exponential backoff (4 * 4 = 16 RGs).
-        let mut r2 = ctx.assign_rg(true, 40, 1000);
-        let mut r3 = ctx.assign_rg(true, 40, 1000);
+        let mut r2 = ctx.assign_rg(true, false, 40, 1000);
+        let mut r3 = ctx.assign_rg(true, false, 40, 1000);
         assert_eq!(r2.mode(), RgFilterMode::RowFilter);
         assert_eq!(r3.mode(), RgFilterMode::BulkDecode);
         r2.add_bytes_fetched(10_000); // +5_000 ns
@@ -7340,12 +7397,12 @@ mod tests {
             2
         );
         for _ in 0..16 {
-            let h = ctx.assign_rg(true, 40, 1000);
+            let h = ctx.assign_rg(true, false, 40, 1000);
             assert_eq!(h.mode(), RgFilterMode::RowFilter);
             assert!(!h.needs_worker_timing());
         }
         // 17th RG starts the next reprobe (challenger = BulkDecode).
-        let next_reprobe = ctx.assign_rg(true, 40, 1000);
+        let next_reprobe = ctx.assign_rg(true, false, 40, 1000);
         assert_eq!(next_reprobe.mode(), RgFilterMode::BulkDecode);
         assert!(next_reprobe.needs_worker_timing());
     }
@@ -7384,7 +7441,7 @@ mod tests {
                 &metrics,
             ));
             let actual: Vec<_> = (0..4)
-                .map(|_| ctx.assign_rg(false, 2, 100).mode())
+                .map(|_| ctx.assign_rg(false, false, 2, 100).mode())
                 .collect();
             assert_eq!(actual, expected, "mode={mode:?}");
         }
@@ -7523,7 +7580,7 @@ mod tests {
                 None,
                 &metrics,
             ));
-            let handle = ctx.assign_rg(true, 1, 4);
+            let handle = ctx.assign_rg(true, false, 1, 4);
             let reader =
                 parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
                     data.clone(),
@@ -7598,11 +7655,34 @@ mod tests {
         ));
         let mut inflight = Vec::new();
         for _ in 0..4 {
-            inflight.push(ctx_default.assign_rg(true, 10, 1000));
+            inflight.push(ctx_default.assign_rg(true, false, 10, 1000));
         }
-        let wave1_default = ctx_default.assign_rg(true, 10, 1000);
+        let wave1_default = ctx_default.assign_rg(true, false, 10, 1000);
         assert!(wave1_default.is_bulk());
         drop(inflight);
+
+        // Per-RG `skip_bulk_probe_rg = true` bypasses BulkDecode probing even on
+        // a default static AdaptiveRowFilterContext (wide non-predicate payload).
+        let m_wide = ExecutionPlanMetricsSet::new();
+        let ctx_wide = Arc::new(AdaptiveRowFilterContext::new(
+            AdaptiveRowFilterConfig::default(),
+            4,
+            false,
+            None,
+            None,
+            &m_wide,
+        ));
+        for _ in 0..10 {
+            let h = ctx_wide.assign_rg(true, true, 10, 1000);
+            assert!(!h.is_bulk());
+        }
+        assert_eq!(
+            m_wide
+                .clone_inner()
+                .sum_by_name("adaptive_bulk_decode_rgs")
+                .map_or(0, |v| v.as_usize()),
+            0
+        );
 
         // 2. Scoped `prefer_rf_wave1 = true`: wave-1 overflow defaults to RowFilter
         // while still dispatching the initial 2+2 probes.
@@ -7621,14 +7701,14 @@ mod tests {
         let mut inflight = Vec::new();
         let mut probe_bulk = 0usize;
         for _ in 0..4 {
-            let h = ctx_rf.assign_rg(true, 10, 1000);
+            let h = ctx_rf.assign_rg(true, false, 10, 1000);
             if h.is_bulk() {
                 probe_bulk += 1;
             }
             inflight.push(h);
         }
         assert_eq!(probe_bulk, 2);
-        let wave1_rf = ctx_rf.assign_rg(true, 10, 1000);
+        let wave1_rf = ctx_rf.assign_rg(true, false, 10, 1000);
         assert!(!wave1_rf.is_bulk());
         drop(inflight);
 
@@ -7647,7 +7727,7 @@ mod tests {
             .with_skip_bulk_probe(true),
         );
         for _ in 0..10 {
-            let h = ctx_skip.assign_rg(true, 10, 1000);
+            let h = ctx_skip.assign_rg(true, false, 10, 1000);
             assert!(!h.is_bulk());
         }
         assert_eq!(
@@ -7673,7 +7753,7 @@ mod tests {
             )
             .with_skip_bulk_probe(true),
         );
-        assert!(ctx_force.assign_rg(true, 10, 1000).is_bulk());
+        assert!(ctx_force.assign_rg(true, true, 10, 1000).is_bulk());
 
         let m_det = ExecutionPlanMetricsSet::new();
         let ctx_det = Arc::new(
@@ -7693,7 +7773,7 @@ mod tests {
         );
         let mut saw_bulk_probe = false;
         for _ in 0..4 {
-            if ctx_det.assign_rg(true, 10, 1000).is_bulk() {
+            if ctx_det.assign_rg(true, true, 10, 1000).is_bulk() {
                 saw_bulk_probe = true;
             }
         }
