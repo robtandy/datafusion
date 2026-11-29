@@ -286,11 +286,17 @@ const CSE_TINY_BLOCKING_BYTES: u64 = 64 * 1024;
 /// at 128 MiB) for CSE candidates under filtered outer joins.
 const CSE_PER_SAVED_CONSUMER_BYTES: u64 = 16 * 1024 * 1024;
 const CSE_MAX_UNDER_FILTERED_JOIN_BYTES: u64 = 128 * 1024 * 1024;
-/// Maximum materialized output budget (64 MiB) for non-blocking `Open` join CSE
-/// candidates even when no consumer sits under a filtered outer join (covers
-/// TPC-H Q11's ~11–18 MiB SF5 stage while preventing unbounded non-spillable
-/// `MorselStageOutput` materialization).
+/// Maximum estimated materialized output budget (64 MiB) for non-blocking `Open`
+/// join CSE candidates when no consumer sits under a filtered outer join
+/// (covers TPC-H Q11's ~11–18 MiB SF5 stage while keeping shared join stage
+/// outputs bounded before spilling `MorselStageOutput` to disk).
 const CSE_MAX_OPEN_NO_OUTER_FILTER_BYTES: u64 = 64 * 1024 * 1024;
+/// Multiplier and floor applied to an admitted Open-join CSE stage's estimated
+/// byte budget to compute its runtime proactive spill threshold (so even under
+/// an unbounded memory pool, underestimated fan-out spills to disk instead of
+/// growing unboundedly in RAM).
+const CSE_OPEN_SPILL_BUDGET_MULTIPLIER: u64 = 4;
+const CSE_OPEN_MIN_SPILL_BUDGET_BYTES: u64 = 4 * 1024 * 1024;
 /// Maximum internal selectivity (<= 30%) required to materialize a CSE
 /// candidate when consumers sit under filtered outer joins.
 const CSE_MAX_SELECTIVITY_UNDER_FILTERED_JOIN: f64 = 0.30;
@@ -804,11 +810,14 @@ impl DagBuilder<'_, '_> {
         }
     }
 
+    /// Decide whether to share `node` as a CSE stage. Returns `None` to reject
+    /// sharing, or `Some(spill_budget_bytes)` to admit sharing (with an optional
+    /// runtime spill threshold applied regardless of memory pool type).
     async fn should_share_cse_node(
         &self,
         node: &LoweredNode,
         occ: &CseOccurrence<'_>,
-    ) -> bool {
+    ) -> Option<Option<usize>> {
         let finite_pool_cap = match self.session.runtime_env().memory_pool.memory_limit()
         {
             MemoryLimit::Finite(limit) => Some((limit as u64) / 4),
@@ -817,52 +826,60 @@ impl DagBuilder<'_, '_> {
 
         match node {
             LoweredNode::Open(_) => {
-                // Non-blocking joins materialize into non-spillable
-                // `MorselStageOutput`; require a known, fan-out-bounded output
-                // size and respect finite pool limits even without outer filters.
-                let Some((est_bytes, sel)) =
-                    self.estimate_cse_materialization(node).await
-                else {
-                    return false;
-                };
+                // Non-blocking joins materialize into `MorselStageOutput`
+                // (spill-backed when tmp files are enabled); require a known
+                // estimated size, respect finite pool limits, and attach a
+                // runtime spill budget based on the admitted estimate so
+                // underestimated fan-out spills even under an unbounded pool.
+                let (est_bytes, sel) = self.estimate_cse_materialization(node).await?;
                 if let Some(pool_cap) = finite_pool_cap
                     && est_bytes > pool_cap
                 {
-                    return false;
+                    return None;
                 }
-                if !occ.any_under_filtered_outer_join {
-                    return est_bytes <= CSE_MAX_OPEN_NO_OUTER_FILTER_BYTES;
-                }
-                if sel > CSE_MAX_SELECTIVITY_UNDER_FILTERED_JOIN {
-                    return false;
-                }
-                let saved = occ.consumer_count.saturating_sub(1).max(1) as u64;
-                let max_bytes = CSE_PER_SAVED_CONSUMER_BYTES
-                    .saturating_mul(saved)
-                    .min(CSE_MAX_UNDER_FILTERED_JOIN_BYTES);
-                est_bytes <= max_bytes
+                let admitted_cap = if !occ.any_under_filtered_outer_join {
+                    if est_bytes > CSE_MAX_OPEN_NO_OUTER_FILTER_BYTES {
+                        return None;
+                    }
+                    CSE_MAX_OPEN_NO_OUTER_FILTER_BYTES
+                } else {
+                    if sel > CSE_MAX_SELECTIVITY_UNDER_FILTERED_JOIN {
+                        return None;
+                    }
+                    let saved = occ.consumer_count.saturating_sub(1).max(1) as u64;
+                    let max_bytes = CSE_PER_SAVED_CONSUMER_BYTES
+                        .saturating_mul(saved)
+                        .min(CSE_MAX_UNDER_FILTERED_JOIN_BYTES);
+                    if est_bytes > max_bytes {
+                        return None;
+                    }
+                    max_bytes
+                };
+                let budget_u64 = est_bytes
+                    .saturating_mul(CSE_OPEN_SPILL_BUDGET_MULTIPLIER)
+                    .max(CSE_OPEN_MIN_SPILL_BUDGET_BYTES)
+                    .min(admitted_cap.saturating_mul(CSE_OPEN_SPILL_BUDGET_MULTIPLIER));
+                let spill_budget = usize::try_from(budget_u64).unwrap_or(usize::MAX);
+                Some(Some(spill_budget))
             }
             LoweredNode::Blocking(_) => {
                 if !occ.any_under_filtered_outer_join {
-                    return true;
+                    return Some(None);
                 }
                 // When at least one consumer of a blocking stage is unfiltered
                 // (e.g. TPC-DS Q1/Q30/Q81 `AVG` subquery), that consumer already
                 // scans and materializes 100% of the blocking result, so sharing
                 // never increases bytes scanned or peak memory.
                 if !occ.all_under_filtered_outer_join {
-                    return true;
+                    return Some(None);
                 }
-                let Some((est_bytes, sel)) =
-                    self.estimate_cse_materialization(node).await
-                else {
-                    return false;
-                };
+                let (est_bytes, sel) = self.estimate_cse_materialization(node).await?;
                 if est_bytes <= CSE_TINY_BLOCKING_BYTES {
-                    return true;
+                    return Some(None);
                 }
-                sel <= CSE_MAX_SELECTIVITY_UNDER_FILTERED_JOIN
-                    && est_bytes <= CSE_PER_SAVED_CONSUMER_BYTES
+                (sel <= CSE_MAX_SELECTIVITY_UNDER_FILTERED_JOIN
+                    && est_bytes <= CSE_PER_SAVED_CONSUMER_BYTES)
+                    .then_some(None)
             }
         }
     }
@@ -962,10 +979,12 @@ impl DagBuilder<'_, '_> {
                             Err(reason) => return Ok(Err(reason)),
                         };
 
-                        if !self.should_share_cse_node(&lowered_node, &occ).await {
+                        let Some(mut spill_budget) =
+                            self.should_share_cse_node(&lowered_node, &occ).await
+                        else {
                             self.rejected_cse_groups.insert(occ.group_id);
                             return self.apply_post_nodes(lowered_node, post_nodes).await;
-                        }
+                        };
 
                         let rep_node = if std::ptr::eq(node, occ.representative) {
                             lowered_node
@@ -982,20 +1001,24 @@ impl DagBuilder<'_, '_> {
                                 Ok(n) => n,
                                 Err(reason) => return Ok(Err(reason)),
                             };
-                            if !self.should_share_cse_node(&candidate, &occ).await {
+                            let Some(rep_budget) =
+                                self.should_share_cse_node(&candidate, &occ).await
+                            else {
                                 self.rejected_cse_groups.insert(occ.group_id);
                                 return self
                                     .apply_post_nodes(lowered_node, post_nodes)
                                     .await;
-                            }
+                            };
+                            spill_budget = rep_budget;
                             candidate
                         } else {
                             self.rejected_cse_groups.insert(occ.group_id);
                             return self.apply_post_nodes(lowered_node, post_nodes).await;
                         };
-                        let sealed = self.seal_into_stage(
+                        let sealed = self.seal_into_stage_with_budget(
                             rep_node,
                             Some(format!("cse_{}", occ.group_id)),
+                            spill_budget,
                         )?;
                         self.cse_stages.insert(occ.group_id, sealed.clone());
                         sealed
@@ -1386,6 +1409,15 @@ impl DagBuilder<'_, '_> {
         node: LoweredNode,
         label_hint: Option<String>,
     ) -> Result<StageBinding> {
+        self.seal_into_stage_with_budget(node, label_hint, None)
+    }
+
+    fn seal_into_stage_with_budget(
+        &mut self,
+        node: LoweredNode,
+        label_hint: Option<String>,
+        spill_budget_bytes: Option<usize>,
+    ) -> Result<StageBinding> {
         let (pipeline, output_schema, ordering, estimate) = match node {
             LoweredNode::Open(mut open) => {
                 self.optimize_open_pipeline(&mut open, OpenOptimizeHint::default())?;
@@ -1434,6 +1466,7 @@ impl DagBuilder<'_, '_> {
             output_schema: Arc::clone(&output_schema),
             estimate,
             dependencies,
+            spill_budget_bytes,
         });
         Ok(StageBinding {
             stage_id: id,

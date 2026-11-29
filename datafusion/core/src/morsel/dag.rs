@@ -58,6 +58,10 @@ pub(super) struct StageSpec {
     /// Deduplicated direct upstream stages referenced by `pipeline` (including
     /// its nested hash join build pipelines).
     pub(super) dependencies: Vec<StageId>,
+    /// Optional per-stage in-memory spill budget for shared Open-join CSE
+    /// stages (applied regardless of memory pool type when tmp files are
+    /// enabled, so underestimated fan-out spills instead of growing unboundedly).
+    pub(super) spill_budget_bytes: Option<usize>,
 }
 
 /// Binding between an uncorrelated scalar subquery stage and its result slot.
@@ -817,24 +821,39 @@ pub(super) fn ensure_stage<'a>(
                 .as_ref()
                 .expect("SharedStageMemory present when stages are non-empty"),
         );
+        let is_shared = dag.is_shared_stage(stage_id);
         let stage_output_schema = Arc::clone(&dag.stages[stage_id.0].output_schema);
         let spill_ctx = SpillContext::try_new(context, plan_metrics, stage_output_schema);
-        // Proactively transition a stage output to disk at 25% of a finite pool
-        // so producer operators (e.g. HashJoinProbe) and downstream consumers
-        // retain headroom instead of hitting OOM before MorselStageOutput spills.
-        let proactive_spill_limit =
-            spill_ctx
-                .as_ref()
-                .and_then(|_| match context.memory_pool().memory_limit() {
-                    MemoryLimit::Finite(limit) => Some((limit / 4).max(256 * 1024)),
-                    MemoryLimit::Infinite | MemoryLimit::Unknown => None,
-                });
+        // Apply proactive spilling ONLY to shared stages (single-consumer
+        // stages keep reactive spill on `ResourcesExhausted` so stages that fit
+        // in the pool stay in memory with parallel readers):
+        // 1. Under finite pools, spill at 25% of pool limit to retain headroom
+        //    for producer operators and downstream consumers.
+        // 2. Under any pool (including unbounded default pools), spill shared
+        //    Open-join CSE stages once buffered bytes exceed their admitted
+        //    CSE byte budget multiplier so underestimated fan-out cannot grow
+        //    unboundedly in RAM.
+        let pool_spill_limit = if is_shared && spill_ctx.is_some() {
+            match context.memory_pool().memory_limit() {
+                MemoryLimit::Finite(limit) => Some((limit / 4).max(256 * 1024)),
+                MemoryLimit::Infinite | MemoryLimit::Unknown => None,
+            }
+        } else {
+            None
+        };
+        let budget_spill_limit = if is_shared && spill_ctx.is_some() {
+            dag.stages[stage_id.0].spill_budget_bytes
+        } else {
+            None
+        };
         let mut stage = MaterializedStage::new(memory);
+        let mut stage_buffered_bytes = 0usize;
         let mut spill_writer: Option<SyncSpillWriter> = None;
         let mut task_done = false;
 
         let ingest_batch = |batch: RecordBatch,
                             stage: &mut MaterializedStage,
+                            stage_buffered_bytes: &mut usize,
                             spill_writer: &mut Option<SyncSpillWriter>|
          -> Result<()> {
             if let Some(writer) = spill_writer.as_mut() {
@@ -842,13 +861,16 @@ pub(super) fn ensure_stage<'a>(
                 return Ok(());
             }
             let batch_bytes = get_record_batch_memory_size(&batch);
-            let proactive = proactive_spill_limit.is_some_and(|lim| {
+            let proactive = pool_spill_limit.is_some_and(|lim| {
                 stage.memory_reserved().saturating_add(batch_bytes) > lim
+            }) || budget_spill_limit.is_some_and(|lim| {
+                stage_buffered_bytes.saturating_add(batch_bytes) > lim
             });
             if proactive && let Some(sc) = spill_ctx.as_ref() {
                 let mut writer =
                     SyncSpillWriter::try_new(&sc.manager, "morsel_stage_output")?;
                 let drained = stage.drain_for_spill();
+                *stage_buffered_bytes = 0;
                 writer.append_batches(&drained)?;
                 writer.append_batch(&batch)?;
                 sc.mark_spilled();
@@ -857,6 +879,8 @@ pub(super) fn ensure_stage<'a>(
             }
             match stage.try_reserve_batch(&batch) {
                 Ok(()) => {
+                    *stage_buffered_bytes =
+                        stage_buffered_bytes.saturating_add(batch_bytes);
                     stage.push_reserved(batch);
                     Ok(())
                 }
@@ -865,6 +889,7 @@ pub(super) fn ensure_stage<'a>(
                     let mut writer =
                         SyncSpillWriter::try_new(&sc.manager, "morsel_stage_output")?;
                     let drained = stage.drain_for_spill();
+                    *stage_buffered_bytes = 0;
                     writer.append_batches(&drained)?;
                     writer.append_batch(&batch)?;
                     sc.mark_spilled();
@@ -919,7 +944,12 @@ pub(super) fn ensure_stage<'a>(
                         if batch.num_rows() == 0 {
                             continue;
                         }
-                        if let Err(err) = ingest_batch(batch, &mut stage, &mut spill_writer) {
+                        if let Err(err) = ingest_batch(
+                            batch,
+                            &mut stage,
+                            &mut stage_buffered_bytes,
+                            &mut spill_writer,
+                        ) {
                             drop(stage_rx);
                             abort_and_drain(&mut stage_tasks).await;
                             drop(spill_writer);
@@ -940,9 +970,12 @@ pub(super) fn ensure_stage<'a>(
                             drop(stage);
                             return Ok(None);
                         }
-                        if let Err(err) =
-                            ingest_batch(batch, &mut stage, &mut spill_writer)
-                        {
+                        if let Err(err) = ingest_batch(
+                            batch,
+                            &mut stage,
+                            &mut stage_buffered_bytes,
+                            &mut spill_writer,
+                        ) {
                             drop(stage_rx);
                             drop(spill_writer);
                             drop(stage);

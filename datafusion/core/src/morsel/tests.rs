@@ -3228,6 +3228,7 @@ async fn multi_stage_dag_topological_barrier_mid_dag_drop_and_validator() -> Res
             approx_bytes: 0,
         },
         dependencies: vec![StageId(0)],
+        spill_budget_bytes: None,
     };
     let root_dummy = Pipeline {
         source: Source::Stage(StageSource {
@@ -3268,6 +3269,7 @@ async fn multi_stage_dag_topological_barrier_mid_dag_drop_and_validator() -> Res
             approx_bytes: 0,
         },
         dependencies: vec![],
+        spill_budget_bytes: None,
     };
     let mismatched_root = Pipeline {
         source: Source::Stage(StageSource {

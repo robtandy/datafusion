@@ -1158,6 +1158,7 @@ fn validate_dag_rejects_external_dynamic_join_filter_on_shared_stage() {
         output_schema: Arc::clone(&schema),
         estimate: est,
         dependencies: vec![],
+        spill_budget_bytes: None,
     };
     let consumer_stage = StageSpec {
         id: StageId(1),
@@ -1176,6 +1177,7 @@ fn validate_dag_rejects_external_dynamic_join_filter_on_shared_stage() {
         output_schema: Arc::clone(&schema),
         estimate: est,
         dependencies: vec![StageId(0)],
+        spill_budget_bytes: None,
     };
     let root = Pipeline {
         source: Source::Stage(StageSource {
