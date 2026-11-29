@@ -12,10 +12,10 @@ use arrow::array::types::{
     Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
 use arrow::array::{
-    Array, ArrayRef, BooleanArray, Int32Array, Int64Array, LargeStringArray,
-    NullBufferBuilder, PrimitiveArray, RecordBatch, RecordBatchOptions, StringArray,
-    StringViewArray, StringViewBuilder, UInt32Array, UInt64Array, new_empty_array,
-    new_null_array,
+    Array, ArrayRef, BooleanArray, BooleanBuilder, Int32Array, Int64Array,
+    LargeStringArray, NullBufferBuilder, PrimitiveArray, RecordBatch, RecordBatchOptions,
+    StringArray, StringViewArray, StringViewBuilder, UInt32Array, UInt64Array,
+    new_empty_array, new_null_array,
 };
 use arrow::buffer::{BooleanBuffer, NullBuffer, ScalarBuffer};
 use arrow::compute::{
@@ -201,6 +201,8 @@ pub(super) enum ProbeJoinKind {
     BuildSemi,
     ProbeAnti { null_aware: bool },
     BuildAnti,
+    ProbeMark { null_aware: bool },
+    BuildMark,
     Cross,
 }
 
@@ -241,8 +243,16 @@ impl ProbeJoinKind {
                 }
                 Self::BuildAnti
             }
-            (JoinType::LeftMark | JoinType::RightMark, _) => {
-                return internal_err!("Mark join is not supported in morsel hash join");
+            (JoinType::LeftMark, BuildSide::Right)
+            | (JoinType::RightMark, BuildSide::Left) => Self::ProbeMark { null_aware },
+            (JoinType::LeftMark, BuildSide::Left)
+            | (JoinType::RightMark, BuildSide::Right) => {
+                if null_aware {
+                    return internal_err!(
+                        "null-aware mark join must place subquery side on build"
+                    );
+                }
+                Self::BuildMark
             }
         })
     }
@@ -250,7 +260,11 @@ impl ProbeJoinKind {
     pub(super) fn needs_matched_bitset(self) -> bool {
         matches!(
             self,
-            Self::BuildOuter | Self::FullOuter | Self::BuildSemi | Self::BuildAnti
+            Self::BuildOuter
+                | Self::FullOuter
+                | Self::BuildSemi
+                | Self::BuildAnti
+                | Self::BuildMark
         )
     }
 
@@ -263,7 +277,10 @@ impl ProbeJoinKind {
     }
 
     pub(super) fn keep_null_key_build_rows(self) -> bool {
-        matches!(self, Self::BuildOuter | Self::FullOuter | Self::BuildAnti)
+        matches!(
+            self,
+            Self::BuildOuter | Self::FullOuter | Self::BuildAnti | Self::BuildMark
+        )
     }
 
     pub(super) fn empty_build_short_circuits(self) -> bool {
@@ -274,6 +291,7 @@ impl ProbeJoinKind {
                 | Self::ProbeSemi
                 | Self::BuildSemi
                 | Self::BuildAnti
+                | Self::BuildMark
                 | Self::Cross
         )
     }
@@ -281,19 +299,32 @@ impl ProbeJoinKind {
     pub(super) fn emits_unmatched_probe(self) -> bool {
         matches!(
             self,
-            Self::ProbeOuter | Self::FullOuter | Self::ProbeAnti { .. }
+            Self::ProbeOuter
+                | Self::FullOuter
+                | Self::ProbeAnti { .. }
+                | Self::ProbeMark { .. }
         )
     }
 
     pub(super) fn keeps_null_probe_keys(self) -> bool {
         matches!(
             self,
-            Self::ProbeOuter | Self::FullOuter | Self::ProbeAnti { null_aware: false }
+            Self::ProbeOuter
+                | Self::FullOuter
+                | Self::ProbeAnti { null_aware: false }
+                | Self::ProbeMark { .. }
         )
     }
 
     pub(super) fn is_null_aware_anti(self) -> bool {
         matches!(self, Self::ProbeAnti { null_aware: true })
+    }
+
+    pub(super) fn is_null_aware(self) -> bool {
+        matches!(
+            self,
+            Self::ProbeAnti { null_aware: true } | Self::ProbeMark { null_aware: true }
+        )
     }
 
     #[cfg(any(feature = "parquet", test))]
@@ -305,6 +336,7 @@ impl ProbeJoinKind {
                 | Self::ProbeSemi
                 | Self::BuildSemi
                 | Self::BuildAnti
+                | Self::BuildMark
         )
     }
 }
@@ -341,6 +373,11 @@ impl CompiledJoinFilter {
                     JoinOutputCol::Probe(idx) => {
                         take(probe_batch.column(*idx).as_ref(), probe_idx, None)?
                     }
+                    JoinOutputCol::Mark => {
+                        return internal_err!(
+                            "Morsel join filter cannot reference mark column"
+                        );
+                    }
                 };
                 cols.push(taken);
             }
@@ -362,6 +399,7 @@ impl CompiledJoinFilter {
 pub(super) enum JoinOutputCol {
     Build(usize),
     Probe(usize),
+    Mark,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -663,7 +701,7 @@ impl HashJoinBuildSink {
     }
 
     pub(super) fn can_radix_spill(&self) -> bool {
-        self.key_kind != KeyKind::Cross && !self.track_null_keys
+        self.key_kind != KeyKind::Cross
     }
 
     #[cfg_attr(not(test), expect(dead_code))]
@@ -1320,6 +1358,7 @@ impl HashJoinBuildSink {
             key_kind: self.key_kind,
             key_types: self.key_types.clone(),
             needs_matched_bitset: self.needs_matched_bitset,
+            has_null_key,
             num_payload_cols: self.payload_columns.len(),
             payload_schema: Arc::clone(&self.payload_schema),
             row_converter: if self.key_kind == KeyKind::Rows {
@@ -3455,6 +3494,7 @@ pub(super) struct RadixBuildMetadata {
     pub(super) key_kind: KeyKind,
     pub(super) key_types: Vec<DataType>,
     pub(super) needs_matched_bitset: bool,
+    pub(super) has_null_key: bool,
     pub(super) num_payload_cols: usize,
     pub(super) payload_schema: SchemaRef,
     pub(super) row_converter: Option<RowConverter>,
@@ -3717,7 +3757,7 @@ fn build_single_table_from_radix_chunks(
         reservation.resize(0);
         return Ok(SingleHashTable::empty(
             Arc::clone(&meta.payload_schema),
-            false,
+            meta.has_null_key,
             reservation,
         ));
     }
@@ -4165,7 +4205,7 @@ fn build_single_table_from_radix_chunks(
     Ok(SingleHashTable {
         num_rows,
         hash_entries: num_rows,
-        has_null_key: false,
+        has_null_key: meta.has_null_key,
         payload,
         keys: build_keys,
         buckets,
@@ -4189,7 +4229,7 @@ pub(super) fn build_single_table_from_packed_batches(
         reservation.resize(0);
         return Ok(SingleHashTable::empty(
             Arc::clone(&meta.payload_schema),
-            false,
+            meta.has_null_key,
             reservation,
         ));
     }
@@ -4540,7 +4580,7 @@ pub(super) fn build_single_table_from_packed_batches(
     Ok(SingleHashTable {
         num_rows,
         hash_entries: num_rows,
-        has_null_key: false,
+        has_null_key: meta.has_null_key,
         payload,
         keys: build_keys,
         buckets,
@@ -4747,6 +4787,7 @@ pub(super) struct RadixProbeCursor {
     radix_bits: u32,
     resident_mask: u64,
     spilled_build_mask: u64,
+    build_has_null_key: bool,
     pos: usize,
     next_entry: u32,
     row_matched: bool,
@@ -4962,7 +5003,7 @@ impl HashJoinProbe {
                 self.probe_key_names.join(", "),
                 self.build_side
             )?;
-            if self.kind.is_null_aware_anti() {
+            if self.kind.is_null_aware() {
                 write!(f, ", null_aware")?;
             }
             if self.null_equality == NullEquality::NullEqualsNull {
@@ -4998,6 +5039,57 @@ impl HashJoinProbe {
                 JoinOutputCol::Probe(_) => {
                     new_null_array(self.output_schema.field(out_idx).data_type(), len)
                 }
+                JoinOutputCol::Mark => {
+                    return internal_err!(
+                        "materialize_single_build_emission_batch called for BuildMark"
+                    );
+                }
+            };
+            columns.push(arr);
+        }
+        Ok(RecordBatch::try_new(
+            Arc::clone(&self.output_schema),
+            columns,
+        )?)
+    }
+
+    /// Materialize build rows `start..end` for `BuildMark`, setting the `Mark`
+    /// column from each row's matched bit.
+    pub(super) fn materialize_single_build_mark_batch(
+        &self,
+        table: &SingleHashTable,
+        start: usize,
+        end: usize,
+    ) -> Result<RecordBatch> {
+        let end = end.min(table.num_rows);
+        let len = end.saturating_sub(start);
+        if self.output_projection.is_empty() {
+            return Ok(RecordBatch::try_new_with_options(
+                Arc::clone(&self.output_schema),
+                vec![],
+                &RecordBatchOptions::new().with_row_count(Some(len)),
+            )?);
+        }
+        let marks: Option<ArrayRef> = self
+            .output_projection
+            .contains(&JoinOutputCol::Mark)
+            .then(|| {
+                let mut builder = BooleanBuilder::with_capacity(len);
+                for row in start..end {
+                    builder.append_value(table.is_matched(row as u32));
+                }
+                Arc::new(builder.finish()) as ArrayRef
+            });
+        let mut columns = Vec::with_capacity(self.output_projection.len());
+        for col in &self.output_projection {
+            let arr = match col {
+                JoinOutputCol::Build(b_idx) => {
+                    table.payload.column(*b_idx).slice(start, len)
+                }
+                JoinOutputCol::Mark => Arc::clone(marks.as_ref().unwrap()),
+                JoinOutputCol::Probe(_) => {
+                    return internal_err!("BuildMark cannot project probe columns");
+                }
             };
             columns.push(arr);
         }
@@ -5009,7 +5101,7 @@ impl HashJoinProbe {
 
     /// Materialize an entire payload batch as unmatched build rows (used for
     /// NULL-key build rows and probe-empty spilled partitions in `BuildOuter` /
-    /// `FullOuter` / `BuildAnti`).
+    /// `FullOuter` / `BuildAnti` / `BuildMark`).
     pub(super) fn materialize_unmatched_build_payload_batch(
         &self,
         payload: &RecordBatch,
@@ -5029,6 +5121,9 @@ impl HashJoinProbe {
                 JoinOutputCol::Probe(_) => {
                     new_null_array(self.output_schema.field(out_idx).data_type(), len)
                 }
+                JoinOutputCol::Mark => {
+                    Arc::new(BooleanArray::from(vec![false; len])) as ArrayRef
+                }
             };
             columns.push(arr);
         }
@@ -5039,11 +5134,13 @@ impl HashJoinProbe {
     }
 
     /// Materialize unmatched probe rows at `probe_indices` (NULL-padded build
-    /// columns for `ProbeOuter`/`FullOuter`, probe-only for `ProbeAnti`).
+    /// columns for `ProbeOuter`/`FullOuter`, probe-only for `ProbeAnti`,
+    /// `false`/`NULL` mark for `ProbeMark`).
     pub(super) fn materialize_unmatched_probe_indices_batch(
         &self,
         probe_batch: &RecordBatch,
         probe_indices: &[u32],
+        build_has_null_key: bool,
     ) -> Result<RecordBatch> {
         let len = probe_indices.len();
         if self.output_projection.is_empty() {
@@ -5054,6 +5151,9 @@ impl HashJoinProbe {
             )?);
         }
         let idx_arr = UInt32Array::from(probe_indices.to_vec());
+        let mark_is_null =
+            matches!(self.kind, ProbeJoinKind::ProbeMark { null_aware: true })
+                && build_has_null_key;
         let mut columns = Vec::with_capacity(self.output_projection.len());
         for (out_idx, col) in self.output_projection.iter().enumerate() {
             let arr = match col {
@@ -5062,6 +5162,13 @@ impl HashJoinProbe {
                 }
                 JoinOutputCol::Probe(p_idx) => {
                     take(probe_batch.column(*p_idx).as_ref(), &idx_arr, None)?
+                }
+                JoinOutputCol::Mark => {
+                    if mark_is_null {
+                        Arc::new(BooleanArray::new_null(len)) as ArrayRef
+                    } else {
+                        Arc::new(BooleanArray::from(vec![false; len])) as ArrayRef
+                    }
                 }
             };
             columns.push(arr);
@@ -5461,6 +5568,7 @@ impl HashJoinProbe {
                 radix_bits,
                 resident_mask,
                 spilled_build_mask,
+                build_has_null_key: radix.meta.has_null_key,
                 pos: 0,
                 next_entry: 0,
                 row_matched: false,
@@ -5516,6 +5624,7 @@ impl HashJoinProbe {
             radix_bits,
             resident_mask,
             spilled_build_mask,
+            build_has_null_key: radix.meta.has_null_key,
             pos: 0,
             next_entry: 0,
             row_matched: false,
@@ -5907,7 +6016,7 @@ impl HashJoinProbe {
             return self.next_chunk_cross(cursor, table, limit, scratch);
         }
         if matches!(cursor.keys, ProbeKeys::EmptyBuild) {
-            return self.next_chunk_empty_build(cursor, limit, scratch);
+            return self.next_chunk_empty_build(cursor, table, limit, scratch);
         }
 
         if let Some(filter) = &self.filter {
@@ -5925,7 +6034,12 @@ impl HashJoinProbe {
                 .next_chunk_probe_or_full_outer_no_filter(cursor, table, limit, scratch),
             ProbeJoinKind::ProbeSemi | ProbeJoinKind::ProbeAnti { .. } => self
                 .next_chunk_probe_semi_or_anti_no_filter(cursor, table, limit, scratch),
-            ProbeJoinKind::BuildSemi | ProbeJoinKind::BuildAnti => {
+            ProbeJoinKind::ProbeMark { .. } => {
+                self.next_chunk_probe_mark_no_filter(cursor, table, limit, scratch)
+            }
+            ProbeJoinKind::BuildSemi
+            | ProbeJoinKind::BuildAnti
+            | ProbeJoinKind::BuildMark => {
                 self.next_chunk_build_semi_or_anti_no_filter(cursor, table)
             }
             ProbeJoinKind::Cross => unreachable!(),
@@ -5954,11 +6068,13 @@ impl HashJoinProbe {
         let keep_null_probe = self.kind.keeps_null_probe_keys();
         let emit_unmatched_probe = self.kind.emits_unmatched_probe();
 
-        // BuildSemi / BuildAnti: mark build-side matched bits directly with
-        // ZERO bucket allocations and ZERO output during P1.
+        // BuildSemi / BuildAnti / BuildMark: mark build-side matched bits directly
+        // with ZERO bucket allocations and ZERO output during P1.
         if matches!(
             self.kind,
-            ProbeJoinKind::BuildSemi | ProbeJoinKind::BuildAnti
+            ProbeJoinKind::BuildSemi
+                | ProbeJoinKind::BuildAnti
+                | ProbeJoinKind::BuildMark
         ) {
             if matches!(
                 cursor.keys,
@@ -6069,6 +6185,119 @@ impl HashJoinProbe {
                     )?);
                 }
                 if let Ok(mut v) = probe_idx.into_parts().1.into_inner().into_vec::<u32>()
+                {
+                    v.clear();
+                    scratch.probe_indices = v;
+                }
+                RecordBatch::try_new(Arc::clone(&self.output_schema), cols)?
+            };
+            return Ok(if cursor.is_exhausted() {
+                OperatorStep::NeedMoreInput(Some(out))
+            } else {
+                OperatorStep::HaveMoreOutput(out)
+            });
+        }
+
+        // ProbeMark: direct radix lookup, emitting every resident/null probe row
+        // with its Boolean mark column (`true` / `false` / `NULL` if null-aware).
+        if let ProbeJoinKind::ProbeMark { null_aware } = self.kind {
+            let build_has_null = cursor.build_has_null_key;
+            scratch.probe_indices.clear();
+            reserve_indices(&mut scratch.probe_indices, limit)?;
+            let mut mark_builder = BooleanBuilder::with_capacity(limit);
+
+            while !cursor.is_exhausted() && scratch.probe_indices.len() < limit {
+                let Some((key_idx, backing_row)) = probe_row_at(&cursor.rows, cursor.pos)
+                else {
+                    cursor.pos += 1;
+                    continue;
+                };
+                cursor.pos += 1;
+                if cursor
+                    .valid_mask
+                    .as_ref()
+                    .is_some_and(|v| !v.value(key_idx))
+                {
+                    scratch.probe_indices.push(backing_row);
+                    if null_aware {
+                        mark_builder.append_null();
+                    } else {
+                        mark_builder.append_value(false);
+                    }
+                    continue;
+                }
+                let h = cursor.keys.hash_at(key_idx);
+                let p = radix_partition(h, shift, radix_bits);
+                if ((spilled_build_mask >> p) & 1) != 0 {
+                    continue;
+                }
+                let matched = if ((resident_mask >> p) & 1) != 0
+                    && let Some(part_table) = cursor.resident.partitions[p].as_ref()
+                {
+                    probe_has_any_match(&cursor.keys, part_table, key_idx)?
+                } else {
+                    false
+                };
+                scratch.probe_indices.push(backing_row);
+                if matched {
+                    mark_builder.append_value(true);
+                } else if null_aware && build_has_null {
+                    mark_builder.append_null();
+                } else {
+                    mark_builder.append_value(false);
+                }
+            }
+
+            let len = scratch.probe_indices.len();
+            if len == 0 {
+                return Ok(OperatorStep::NeedMoreInput(None));
+            }
+            let out = if self.output_projection.is_empty() {
+                scratch.probe_indices.clear();
+                RecordBatch::try_new_with_options(
+                    Arc::clone(&self.output_schema),
+                    vec![],
+                    &RecordBatchOptions::new().with_row_count(Some(len)),
+                )?
+            } else {
+                let marks: ArrayRef = Arc::new(mark_builder.finish());
+                let probe_contig = contiguous_range(&scratch.probe_indices);
+                let probe_idx = if probe_contig.is_none() {
+                    Some(UInt32Array::new(
+                        ScalarBuffer::from(std::mem::take(&mut scratch.probe_indices)),
+                        None,
+                    ))
+                } else {
+                    scratch.probe_indices.clear();
+                    None
+                };
+                let mut cols = Vec::with_capacity(self.output_projection.len());
+                for col in &self.output_projection {
+                    let arr = match col {
+                        JoinOutputCol::Probe(idx) => {
+                            let src = cursor.batch.column(*idx);
+                            if let Some(start) = probe_contig {
+                                if start == 0 && len == cursor.batch.num_rows() {
+                                    Arc::clone(src)
+                                } else {
+                                    src.slice(start, len)
+                                }
+                            } else {
+                                take(src.as_ref(), probe_idx.as_ref().unwrap(), None)?
+                            }
+                        }
+                        JoinOutputCol::Mark => Arc::clone(&marks),
+                        JoinOutputCol::Build(_) => {
+                            return internal_err!(
+                                "ProbeMark cannot project build columns"
+                            );
+                        }
+                    };
+                    cols.push(arr);
+                }
+                if let Some(probe_idx) = probe_idx
+                    && let Ok(mut v) =
+                        probe_idx.into_parts().1.into_inner().into_vec::<u32>()
                 {
                     v.clear();
                     scratch.probe_indices = v;
@@ -6287,6 +6516,11 @@ impl HashJoinProbe {
                             }
                         }
                     }
+                    JoinOutputCol::Mark => {
+                        return internal_err!(
+                            "Inner/Outer radix join cannot project mark column"
+                        );
+                    }
                 };
                 cols.push(arr);
             }
@@ -6326,8 +6560,11 @@ impl HashJoinProbe {
             let slice = &cursor.filtered_unmatched
                 [cursor.filtered_unmatched_pos..cursor.filtered_unmatched_pos + take_n];
             cursor.filtered_unmatched_pos += take_n;
-            let b =
-                self.materialize_unmatched_probe_indices_batch(&cursor.batch, slice)?;
+            let b = self.materialize_unmatched_probe_indices_batch(
+                &cursor.batch,
+                slice,
+                cursor.build_has_null_key,
+            )?;
             total_rows += b.num_rows();
             chunks.push(b);
         } else {
@@ -6649,10 +6886,12 @@ impl HashJoinProbe {
 
         let mut out_batches = Vec::new();
 
-        // BuildSemi / BuildAnti: mark build-side matched bits only.
+        // BuildSemi / BuildAnti / BuildMark: mark build-side matched bits only.
         if matches!(
             self.kind,
-            ProbeJoinKind::BuildSemi | ProbeJoinKind::BuildAnti
+            ProbeJoinKind::BuildSemi
+                | ProbeJoinKind::BuildAnti
+                | ProbeJoinKind::BuildMark
         ) {
             if let Some(mut sc) = self.start_single_table_probe(
                 BatchView::all(probe_batch.clone()),
@@ -6669,14 +6908,21 @@ impl HashJoinProbe {
             return Ok(out_batches);
         }
 
-        // ProbeSemi / ProbeAnti: determine matching probe rows (applying residual
-        // filter if present), update `probe_matched`, emit `ProbeSemi` ONLY on
-        // first `0 -> 1` bit transition.
+        // ProbeSemi / ProbeAnti / ProbeMark: determine matching probe rows
+        // (applying residual filter if present), update `probe_matched`, emit
+        // `ProbeSemi` and `ProbeMark` (with `mark = true`) ONLY on first
+        // `0 -> 1` bit transition. Unmatched `ProbeMark` rows are emitted once
+        // after all build slices complete.
         if matches!(
             self.kind,
-            ProbeJoinKind::ProbeSemi | ProbeJoinKind::ProbeAnti { .. }
+            ProbeJoinKind::ProbeSemi
+                | ProbeJoinKind::ProbeAnti { .. }
+                | ProbeJoinKind::ProbeMark { .. }
         ) {
-            let is_semi = matches!(self.kind, ProbeJoinKind::ProbeSemi);
+            let emit_on_first_match = matches!(
+                self.kind,
+                ProbeJoinKind::ProbeSemi | ProbeJoinKind::ProbeMark { .. }
+            );
             let mut emit_rows = Vec::new();
             for r in 0..n {
                 if valid_mask.as_ref().is_some_and(|v| !v.value(r)) {
@@ -6723,22 +6969,44 @@ impl HashJoinProbe {
                 };
                 if matched {
                     let was_set = set_probe_bit(probe_matched, r);
-                    if is_semi && !was_set {
+                    if emit_on_first_match && !was_set {
                         emit_rows.push(r as u32);
                     }
                 }
             }
             if !emit_rows.is_empty() {
-                let idx_arr = UInt32Array::from(emit_rows);
-                let mut cols = Vec::with_capacity(self.output_projection.len());
-                for col in &self.output_projection {
-                    let JoinOutputCol::Probe(idx) = col else {
-                        return internal_err!("ProbeSemi cannot project build columns");
-                    };
-                    cols.push(take(probe_batch.column(*idx).as_ref(), &idx_arr, None)?);
+                let emit_len = emit_rows.len();
+                if self.output_projection.is_empty() {
+                    out_batches.push(RecordBatch::try_new_with_options(
+                        Arc::clone(&self.output_schema),
+                        vec![],
+                        &RecordBatchOptions::new().with_row_count(Some(emit_len)),
+                    )?);
+                } else {
+                    let idx_arr = UInt32Array::from(emit_rows);
+                    let mut cols = Vec::with_capacity(self.output_projection.len());
+                    for col in &self.output_projection {
+                        let arr = match col {
+                            JoinOutputCol::Probe(idx) => {
+                                take(probe_batch.column(*idx).as_ref(), &idx_arr, None)?
+                            }
+                            JoinOutputCol::Mark => {
+                                Arc::new(BooleanArray::from(vec![true; emit_len]))
+                                    as ArrayRef
+                            }
+                            JoinOutputCol::Build(_) => {
+                                return internal_err!(
+                                    "ProbeSemi/ProbeMark cannot project build columns"
+                                );
+                            }
+                        };
+                        cols.push(arr);
+                    }
+                    out_batches.push(RecordBatch::try_new(
+                        Arc::clone(&self.output_schema),
+                        cols,
+                    )?);
                 }
-                out_batches
-                    .push(RecordBatch::try_new(Arc::clone(&self.output_schema), cols)?);
             }
             return Ok(out_batches);
         }
@@ -6856,6 +7124,11 @@ impl HashJoinProbe {
                 }
                 JoinOutputCol::Probe(idx) => {
                     take(probe_batch.column(*idx).as_ref(), &p_idx, None)?
+                }
+                JoinOutputCol::Mark => {
+                    return internal_err!(
+                        "materialize_pair_batch cannot project mark column"
+                    );
                 }
             };
             cols.push(arr);
@@ -7032,6 +7305,53 @@ impl HashJoinProbe {
         self.finish_probe_only_output(cursor, scratch)
     }
 
+    fn next_chunk_probe_mark_no_filter(
+        &self,
+        cursor: &mut SingleProbeCursor,
+        table: &SingleHashTable,
+        limit: usize,
+        scratch: &mut ProbeScratch,
+    ) -> Result<OperatorStep> {
+        let null_aware =
+            matches!(self.kind, ProbeJoinKind::ProbeMark { null_aware: true });
+        let build_has_null = table.has_null_key;
+        scratch.probe_indices.clear();
+        reserve_indices(&mut scratch.probe_indices, limit)?;
+        let mut mark_builder = BooleanBuilder::with_capacity(limit);
+
+        while !cursor.is_exhausted() && scratch.probe_indices.len() < limit {
+            let Some((key_idx, backing_row)) = probe_row_at(&cursor.rows, cursor.pos)
+            else {
+                cursor.pos += 1;
+                continue;
+            };
+            cursor.pos += 1;
+            scratch.probe_indices.push(backing_row);
+            if cursor
+                .valid_mask
+                .as_ref()
+                .is_some_and(|v| !v.value(key_idx))
+            {
+                if null_aware {
+                    mark_builder.append_null();
+                } else {
+                    mark_builder.append_value(false);
+                }
+                continue;
+            }
+            let matched = probe_has_any_match(&cursor.keys, table, key_idx)?;
+            if matched {
+                mark_builder.append_value(true);
+            } else if null_aware && build_has_null {
+                mark_builder.append_null();
+            } else {
+                mark_builder.append_value(false);
+            }
+        }
+
+        self.finish_probe_mark_output(cursor, scratch, mark_builder.finish())
+    }
+
     fn next_chunk_build_semi_or_anti_no_filter(
         &self,
         cursor: &mut SingleProbeCursor,
@@ -7058,6 +7378,7 @@ impl HashJoinProbe {
     fn next_chunk_empty_build(
         &self,
         cursor: &mut SingleProbeCursor,
+        table: &SingleHashTable,
         limit: usize,
         scratch: &mut ProbeScratch,
     ) -> Result<OperatorStep> {
@@ -7091,10 +7412,19 @@ impl HashJoinProbe {
             });
         }
 
-        let probe_idx = UInt32Array::new(
-            ScalarBuffer::from(std::mem::take(&mut scratch.probe_indices)),
-            None,
-        );
+        let probe_contig = contiguous_range(&scratch.probe_indices);
+        let probe_idx = if probe_contig.is_none() {
+            Some(UInt32Array::new(
+                ScalarBuffer::from(std::mem::take(&mut scratch.probe_indices)),
+                None,
+            ))
+        } else {
+            scratch.probe_indices.clear();
+            None
+        };
+        let mark_is_null =
+            matches!(self.kind, ProbeJoinKind::ProbeMark { null_aware: true })
+                && table.has_null_key;
         let mut columns = Vec::with_capacity(self.output_projection.len());
         for (out_idx, col) in self.output_projection.iter().enumerate() {
             let arr = match col {
@@ -7102,12 +7432,30 @@ impl HashJoinProbe {
                     new_null_array(self.output_schema.field(out_idx).data_type(), len)
                 }
                 JoinOutputCol::Probe(idx) => {
-                    take(cursor.batch.column(*idx).as_ref(), &probe_idx, None)?
+                    let src = cursor.batch.column(*idx);
+                    if let Some(start) = probe_contig {
+                        if start == 0 && len == cursor.batch.num_rows() {
+                            Arc::clone(src)
+                        } else {
+                            src.slice(start, len)
+                        }
+                    } else {
+                        take(src.as_ref(), probe_idx.as_ref().unwrap(), None)?
+                    }
+                }
+                JoinOutputCol::Mark => {
+                    if mark_is_null {
+                        Arc::new(BooleanArray::new_null(len)) as ArrayRef
+                    } else {
+                        Arc::new(BooleanArray::from(vec![false; len])) as ArrayRef
+                    }
                 }
             };
             columns.push(arr);
         }
-        if let Ok(mut v) = probe_idx.into_parts().1.into_inner().into_vec::<u32>() {
+        if let Some(probe_idx) = probe_idx
+            && let Ok(mut v) = probe_idx.into_parts().1.into_inner().into_vec::<u32>()
+        {
             v.clear();
             scratch.probe_indices = v;
         }
@@ -7158,6 +7506,9 @@ impl HashJoinProbe {
                             0,
                         )?;
                         scalar.to_array_of_size(num_rows)?
+                    }
+                    JoinOutputCol::Mark => {
+                        return internal_err!("CrossJoin cannot project mark column");
                     }
                 };
                 columns.push(arr);
@@ -7242,11 +7593,15 @@ impl HashJoinProbe {
         );
         let is_probe_only = matches!(
             self.kind,
-            ProbeJoinKind::ProbeSemi | ProbeJoinKind::ProbeAnti { .. }
+            ProbeJoinKind::ProbeSemi
+                | ProbeJoinKind::ProbeAnti { .. }
+                | ProbeJoinKind::ProbeMark { .. }
         );
         let is_build_mark_only = matches!(
             self.kind,
-            ProbeJoinKind::BuildSemi | ProbeJoinKind::BuildAnti
+            ProbeJoinKind::BuildSemi
+                | ProbeJoinKind::BuildAnti
+                | ProbeJoinKind::BuildMark
         );
         let emit_unmatched_probe = self.kind.emits_unmatched_probe();
         let keep_null_probe = self.kind.keeps_null_probe_keys();
@@ -7260,6 +7615,8 @@ impl HashJoinProbe {
             }
         }
         let mut build_nulls = is_outer.then(|| NullBufferBuilder::new(limit));
+        let mut mark_builder = matches!(self.kind, ProbeJoinKind::ProbeMark { .. })
+            .then(|| BooleanBuilder::with_capacity(limit));
 
         while !cursor.is_exhausted() && scratch.probe_indices.len() < limit {
             let budget = if is_build_mark_only {
@@ -7484,7 +7841,34 @@ impl HashJoinProbe {
                         }
                         cursor.row_matched = false;
                     }
-                    ProbeJoinKind::BuildSemi | ProbeJoinKind::BuildAnti => {
+                    ProbeJoinKind::ProbeMark { .. } => {
+                        let mut matched_now = false;
+                        for i in g.cand_start..g.cand_end {
+                            if pass(i) {
+                                matched_now = true;
+                                break;
+                            }
+                        }
+                        if !g.chain_done {
+                            if was_matched || matched_now {
+                                scratch.probe_indices.push(g.backing_row);
+                                mark_builder.as_mut().unwrap().append_value(true);
+                                // Fast-skip the rest of this probe row's hash chain.
+                                cursor.next_entry = 0;
+                                cursor.pos += 1;
+                            }
+                        } else {
+                            scratch.probe_indices.push(g.backing_row);
+                            mark_builder
+                                .as_mut()
+                                .unwrap()
+                                .append_value(was_matched || matched_now);
+                        }
+                        cursor.row_matched = false;
+                    }
+                    ProbeJoinKind::BuildSemi
+                    | ProbeJoinKind::BuildAnti
+                    | ProbeJoinKind::BuildMark => {
                         let b_slice = b_vals.unwrap();
                         for (i, &b) in b_slice
                             .iter()
@@ -7517,6 +7901,8 @@ impl HashJoinProbe {
 
         if is_build_mark_only {
             Ok(OperatorStep::NeedMoreInput(None))
+        } else if let Some(mut mb) = mark_builder {
+            self.finish_probe_mark_output(cursor, scratch, mb.finish())
         } else if is_probe_only {
             self.finish_probe_only_output(cursor, scratch)
         } else if let Some(mut nulls) = build_nulls {
@@ -7606,6 +7992,11 @@ impl HashJoinProbe {
                     }
                 }
                 JoinOutputCol::Probe(idx) => take_probe_col(*idx)?,
+                JoinOutputCol::Mark => {
+                    return internal_err!(
+                        "finish_non_null_output cannot project mark column"
+                    );
+                }
             };
             columns.push(taken);
         }
@@ -7690,6 +8081,11 @@ impl HashJoinProbe {
                 JoinOutputCol::Probe(idx) => {
                     take(cursor.batch.column(*idx).as_ref(), &probe_idx, None)?
                 }
+                JoinOutputCol::Mark => {
+                    return internal_err!(
+                        "finish_nullable_build_output cannot project mark column"
+                    );
+                }
             };
             columns.push(taken);
         }
@@ -7750,6 +8146,78 @@ impl HashJoinProbe {
             columns.push(take(cursor.batch.column(*idx).as_ref(), &probe_idx, None)?);
         }
         if let Ok(mut v) = probe_idx.into_parts().1.into_inner().into_vec::<u32>() {
+            v.clear();
+            scratch.probe_indices = v;
+        }
+
+        let out = RecordBatch::try_new(Arc::clone(&self.output_schema), columns)?;
+        Ok(if cursor.is_exhausted() {
+            OperatorStep::NeedMoreInput(Some(out))
+        } else {
+            OperatorStep::HaveMoreOutput(out)
+        })
+    }
+
+    fn finish_probe_mark_output(
+        &self,
+        cursor: &SingleProbeCursor,
+        scratch: &mut ProbeScratch,
+        marks: BooleanArray,
+    ) -> Result<OperatorStep> {
+        let len = scratch.probe_indices.len();
+        if len == 0 {
+            return Ok(OperatorStep::NeedMoreInput(None));
+        }
+        if self.output_projection.is_empty() {
+            scratch.probe_indices.clear();
+            let out = RecordBatch::try_new_with_options(
+                Arc::clone(&self.output_schema),
+                vec![],
+                &RecordBatchOptions::new().with_row_count(Some(len)),
+            )?;
+            return Ok(if cursor.is_exhausted() {
+                OperatorStep::NeedMoreInput(Some(out))
+            } else {
+                OperatorStep::HaveMoreOutput(out)
+            });
+        }
+
+        let mark_arr: ArrayRef = Arc::new(marks);
+        let probe_contig = contiguous_range(&scratch.probe_indices);
+        let probe_idx = if probe_contig.is_none() {
+            Some(UInt32Array::new(
+                ScalarBuffer::from(std::mem::take(&mut scratch.probe_indices)),
+                None,
+            ))
+        } else {
+            scratch.probe_indices.clear();
+            None
+        };
+        let mut columns = Vec::with_capacity(self.output_projection.len());
+        for col in &self.output_projection {
+            let arr = match col {
+                JoinOutputCol::Probe(idx) => {
+                    let src = cursor.batch.column(*idx);
+                    if let Some(start) = probe_contig {
+                        if start == 0 && len == cursor.batch.num_rows() {
+                            Arc::clone(src)
+                        } else {
+                            src.slice(start, len)
+                        }
+                    } else {
+                        take(src.as_ref(), probe_idx.as_ref().unwrap(), None)?
+                    }
+                }
+                JoinOutputCol::Mark => Arc::clone(&mark_arr),
+                JoinOutputCol::Build(_) => {
+                    return internal_err!("ProbeMark cannot project build columns");
+                }
+            };
+            columns.push(arr);
+        }
+        if let Some(probe_idx) = probe_idx
+            && let Ok(mut v) = probe_idx.into_parts().1.into_inner().into_vec::<u32>()
+        {
             v.clear();
             scratch.probe_indices = v;
         }

@@ -11,10 +11,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arrow::array::{
-    ArrayRef, BooleanArray, Date32Array, Decimal128Array, DictionaryArray, Float32Array,
-    Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, LargeStringArray,
-    RecordBatch, StringArray, StringViewArray, TimestampMicrosecondArray, UInt8Array,
-    UInt16Array, UInt32Array, UInt64Array,
+    Array, ArrayRef, BooleanArray, Date32Array, Decimal128Array, DictionaryArray,
+    Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
+    LargeStringArray, RecordBatch, StringArray, StringViewArray,
+    TimestampMicrosecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 use arrow::datatypes::{DataType, Field, Int32Type, Schema, TimeUnit};
 use arrow::row::{OwnedRow, RowConverter, SortField};
@@ -1124,7 +1124,6 @@ async fn unsupported_aggregates_reject_in_required_and_fallback_in_prefer() -> R
         ("SELECT k, SUM(v) FROM t GROUP BY CUBE(k)", "GROUPING SETS"),
         ("SELECT MEDIAN(v) FROM t", "median"),
         ("SELECT k, ARRAY_AGG(v) FROM t GROUP BY k", "array_agg"),
-        ("SELECT k, STDDEV(v) FROM t GROUP BY k", "stddev"),
         ("SELECT custom_sum(v) FROM t", "custom_sum"),
         ("SELECT k, custom_sum(v) FROM t GROUP BY k", "custom_sum"),
     ] {
@@ -3156,5 +3155,415 @@ async fn limited_aggregate_and_distinct_primitive_fast_paths_parity() -> Result<
         }
     }
 
+    Ok(())
+}
+
+fn assert_float_batch_parity(
+    expected: &[RecordBatch],
+    actual: &[RecordBatch],
+    tol: f64,
+    label: &str,
+) -> Result<()> {
+    let sort_key_rows =
+        |batches: &[RecordBatch]| -> Result<Vec<(OwnedRow, Vec<ScalarValue>)>> {
+            let Some(first) = batches.first() else {
+                return Ok(Vec::new());
+            };
+            let schema = first.schema();
+            let fields: Vec<SortField> = schema
+                .fields()
+                .iter()
+                .map(|f| SortField::new(f.data_type().clone()))
+                .collect();
+            let converter = RowConverter::new(fields)?;
+            let mut out = Vec::new();
+            for batch in batches {
+                if batch.num_rows() == 0 {
+                    continue;
+                }
+                let converted = converter.convert_columns(batch.columns())?;
+                for r in 0..batch.num_rows() {
+                    let mut vals = Vec::with_capacity(batch.num_columns());
+                    for c in 0..batch.num_columns() {
+                        vals.push(ScalarValue::try_from_array(
+                            batch.column(c).as_ref(),
+                            r,
+                        )?);
+                    }
+                    out.push((converted.row(r).owned(), vals));
+                }
+            }
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            Ok(out)
+        };
+
+    let exp = sort_key_rows(expected)?;
+    let act = sort_key_rows(actual)?;
+    assert_eq!(exp.len(), act.len(), "{label}: row count mismatch");
+    for (row_idx, ((_, erow), (_, arow))) in exp.iter().zip(act.iter()).enumerate() {
+        assert_eq!(erow.len(), arow.len(), "{label}: col count mismatch");
+        for (col_idx, (ev, av)) in erow.iter().zip(arow.iter()).enumerate() {
+            match (ev, av) {
+                (ScalarValue::Float64(Some(e)), ScalarValue::Float64(Some(a))) => {
+                    let scale = e.abs().max(a.abs()).max(1.0);
+                    assert!(
+                        (e - a).abs() <= tol * scale,
+                        "{label}: row {row_idx} col {col_idx} float mismatch: expected={e:?}, actual={a:?}"
+                    );
+                }
+                _ => {
+                    assert_eq!(
+                        ev, av,
+                        "{label}: row {row_idx} col {col_idx} value mismatch"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stddev_and_variance_ungrouped_and_grouped_parity() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("g", DataType::Int32, true),
+        Field::new("g2", DataType::Utf8, true),
+        Field::new("v_f64", DataType::Float64, true),
+        Field::new("v_i32", DataType::Int32, true),
+        Field::new("v_dec", DataType::Decimal128(10, 2), true),
+    ]));
+
+    // Empty table (0 rows)
+    let empty_table = Arc::new(MemTable::try_new(Arc::clone(&schema), vec![vec![]])?);
+
+    // 1-row table
+    let one_row_batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(vec![Some(1)])),
+            Arc::new(StringArray::from(vec![Some("a")])),
+            Arc::new(Float64Array::from(vec![Some(42.5)])),
+            Arc::new(Int32Array::from(vec![Some(7)])),
+            Arc::new(
+                Decimal128Array::from(vec![Some(1234)])
+                    .with_precision_and_scale(10, 2)?,
+            ),
+        ],
+    )?;
+    let one_table = Arc::new(MemTable::try_new(
+        Arc::clone(&schema),
+        vec![vec![one_row_batch]],
+    )?);
+
+    // 2-row table
+    let two_row_batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(vec![Some(1), Some(1)])),
+            Arc::new(StringArray::from(vec![Some("a"), Some("a")])),
+            Arc::new(Float64Array::from(vec![Some(10.0), Some(20.0)])),
+            Arc::new(Int32Array::from(vec![Some(10), Some(20)])),
+            Arc::new(
+                Decimal128Array::from(vec![Some(1000), Some(2000)])
+                    .with_precision_and_scale(10, 2)?,
+            ),
+        ],
+    )?;
+    let two_table = Arc::new(MemTable::try_new(
+        Arc::clone(&schema),
+        vec![vec![two_row_batch]],
+    )?);
+
+    // All-NULL value table
+    let all_null_batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(vec![Some(1), Some(1), None])),
+            Arc::new(StringArray::from(vec![Some("a"), Some("a"), None])),
+            Arc::new(Float64Array::from(vec![None, None, None])),
+            Arc::new(Int32Array::from(vec![None, None, None])),
+            Arc::new(
+                Decimal128Array::from(vec![None, None, None])
+                    .with_precision_and_scale(10, 2)?,
+            ),
+        ],
+    )?;
+    let all_null_table = Arc::new(MemTable::try_new(
+        Arc::clone(&schema),
+        vec![vec![all_null_batch]],
+    )?);
+
+    // Rich multi-partition table covering:
+    // - group 0: 1 non-null row + NULLs -> sample NULL, pop 0.0
+    // - group 1: all NULL values -> NULL for all
+    // - group 2: constant values -> 0.0 for all
+    // - group 3: 2 non-null rows
+    // - group 4: many rows with negative + large shifted floats
+    // - group NULL: multiple rows with mixed NULLs
+    let mut parts = Vec::new();
+    for p in 0..4usize {
+        let mut gs = Vec::new();
+        let mut g2s = Vec::new();
+        let mut vf = Vec::new();
+        let mut vi = Vec::new();
+        let mut vd = Vec::new();
+        if p == 0 {
+            gs.push(Some(0));
+            g2s.push(Some("single"));
+            vf.push(Some(99.25));
+            vi.push(Some(99));
+            vd.push(Some(9925));
+        }
+        // NULL values for group 0 across other partitions
+        gs.push(Some(0));
+        g2s.push(Some("single"));
+        vf.push(None);
+        vi.push(None);
+        vd.push(None);
+
+        // Group 1: all NULL values
+        gs.push(Some(1));
+        g2s.push(Some("all_null"));
+        vf.push(None);
+        vi.push(None);
+        vd.push(None);
+
+        // Group 2: constant values
+        for _ in 0..5 {
+            gs.push(Some(2));
+            g2s.push(Some("const"));
+            vf.push(Some(7.5));
+            vi.push(Some(7));
+            vd.push(Some(750));
+        }
+
+        // Group 3: exactly 2 non-null rows across partitions 1 and 3
+        if p == 1 || p == 3 {
+            gs.push(Some(3));
+            g2s.push(Some("pair"));
+            let x = if p == 1 { -12.5 } else { 37.5 };
+            vf.push(Some(x));
+            vi.push(Some(x as i32));
+            vd.push(Some((x * 100.0) as i128));
+        }
+
+        // Group 4: many rows with negative and large shifted values
+        for i in 0..30i32 {
+            let idx = (p as i32) * 30 + i;
+            gs.push(Some(4));
+            g2s.push(Some("many"));
+            if idx % 7 == 0 {
+                vf.push(None);
+                vi.push(None);
+                vd.push(None);
+            } else {
+                let x = 1_000_000.0 + ((idx % 19) - 9) as f64 * 1.375;
+                vf.push(Some(x));
+                vi.push(Some((idx % 19) - 9));
+                vd.push(Some(((idx % 19) - 9) as i128 * 137));
+            }
+        }
+
+        // NULL group key
+        for i in 0..4i32 {
+            gs.push(None);
+            g2s.push(None);
+            let x = ((p as i32) * 4 + i) as f64 * 3.25 - 10.0;
+            vf.push(Some(x));
+            vi.push(Some(i * 3 - 5));
+            vd.push(Some((i as i128) * 325));
+        }
+
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(gs)),
+                Arc::new(StringArray::from(g2s)),
+                Arc::new(Float64Array::from(vf)),
+                Arc::new(Int32Array::from(vi)),
+                Arc::new(Decimal128Array::from(vd).with_precision_and_scale(10, 2)?),
+            ],
+        )?;
+        parts.push(vec![batch]);
+    }
+    let rich_table = Arc::new(MemTable::try_new(Arc::clone(&schema), parts)?);
+
+    let stock_cfg = SessionConfig::new()
+        .with_target_partitions(4)
+        .with_batch_size(16);
+    let stock = SessionContext::new_with_config(stock_cfg);
+
+    let mut native_cfg = SessionConfig::new()
+        .with_target_partitions(4)
+        .with_batch_size(16);
+    native_cfg.options_mut().execution.morsel_mode =
+        datafusion::config::MorselMode::Required;
+    let native = morsel_context_with_config(4, native_cfg);
+
+    for ctx in [&stock, &native] {
+        ctx.register_table("t_empty", Arc::clone(&empty_table) as _)?;
+        ctx.register_table("t_one", Arc::clone(&one_table) as _)?;
+        ctx.register_table("t_two", Arc::clone(&two_table) as _)?;
+        ctx.register_table("t_null", Arc::clone(&all_null_table) as _)?;
+        ctx.register_table("t", Arc::clone(&rich_table) as _)?;
+    }
+
+    let queries = [
+        // Ungrouped: 0, 1, 2, all-null, and rich rows across all aliases
+        "SELECT STDDEV(v_f64), STDDEV_SAMP(v_f64), STDDEV_POP(v_f64), VAR(v_f64), VAR_SAMP(v_f64), VAR_POP(v_f64) FROM t_empty",
+        "SELECT STDDEV(v_f64), STDDEV_SAMP(v_i32), STDDEV_POP(v_f64), VAR(v_f64), VAR_SAMP(v_dec), VAR_POP(v_i32) FROM t_one",
+        "SELECT STDDEV(v_f64), STDDEV_SAMP(v_i32), STDDEV_POP(v_f64), VAR(v_f64), VAR_SAMP(v_dec), VAR_POP(v_i32) FROM t_two",
+        "SELECT STDDEV(v_f64), STDDEV_SAMP(v_f64), STDDEV_POP(v_f64), VAR(v_f64), VAR_SAMP(v_f64), VAR_POP(v_f64) FROM t_null",
+        "SELECT STDDEV(v_f64), STDDEV_SAMP(v_i32), STDDEV_POP(v_f64), VAR(v_f64), VAR_SAMP(v_dec), VAR_POP(v_i32) FROM t",
+        // Grouped: 0/1/2/const/many/all-null/NULL-group + TPC-DS q17/q39 cov pattern
+        "SELECT g, COUNT(v_i32), AVG(v_i32), STDDEV(v_f64), STDDEV_SAMP(v_i32), STDDEV_POP(v_f64), VAR(v_f64), VAR_SAMP(v_dec), VAR_POP(v_i32), CASE WHEN AVG(v_i32) = 0 THEN NULL ELSE STDDEV_SAMP(v_i32) / AVG(v_i32) END AS cov FROM t GROUP BY g",
+        "SELECT g, g2, STDDEV_SAMP(v_f64), STDDEV_POP(v_f64), VAR_SAMP(v_f64), VAR_POP(v_f64), SUM(v_i32), MIN(v_i32), MAX(v_i32) FROM t GROUP BY g, g2",
+        "SELECT g, STDDEV(v_f64), VAR_POP(v_f64) FROM t_empty GROUP BY g",
+        "SELECT g, STDDEV_SAMP(v_f64), STDDEV_POP(v_f64), VAR_SAMP(v_f64), VAR_POP(v_f64) FROM t_null GROUP BY g",
+    ];
+
+    for sql in queries {
+        let stock_plan = physical(&stock, sql).await?;
+        let expected = collect(stock_plan, stock.task_ctx()).await?;
+
+        let native_plan = physical(&native, sql).await?;
+        assert_eq!(
+            native_plan.name(),
+            "MorselExec",
+            "expected MorselExec for `{sql}`, got:\n{}",
+            displayable(native_plan.as_ref()).indent(true)
+        );
+        let actual = collect(native_plan, native.task_ctx()).await?;
+        assert_float_batch_parity(&expected, &actual, 1e-10, sql)?;
+    }
+
+    // Also verify `GROUP BY ... LIMIT ...` (`LimitedAggregate` frozen-group path)
+    let limit_sql = "SELECT g, STDDEV_SAMP(v_f64), STDDEV_POP(v_f64), VAR_POP(v_i32) FROM t GROUP BY g LIMIT 3";
+    let full_oracle = stock
+        .sql("SELECT g, STDDEV_SAMP(v_f64), STDDEV_POP(v_f64), VAR_POP(v_i32) FROM t GROUP BY g")
+        .await?
+        .collect()
+        .await?;
+    let limited_plan = physical(&native, limit_sql).await?;
+    assert_eq!(limited_plan.name(), "MorselExec");
+    let limited_batches = collect(limited_plan, native.task_ctx()).await?;
+    let limited_rows: usize = limited_batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(limited_rows, 3);
+    // Verify each returned group matches the exact full oracle row.
+    let mut oracle_by_g: HashMap<Option<i32>, Vec<ScalarValue>> = HashMap::new();
+    for b in &full_oracle {
+        let g_arr = b.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+        for r in 0..b.num_rows() {
+            let key = (!g_arr.is_null(r)).then(|| g_arr.value(r));
+            let vals = (1..b.num_columns())
+                .map(|c| ScalarValue::try_from_array(b.column(c).as_ref(), r))
+                .collect::<Result<Vec<_>>>()?;
+            oracle_by_g.insert(key, vals);
+        }
+    }
+    for b in &limited_batches {
+        let g_arr = b.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+        for r in 0..b.num_rows() {
+            let key = (!g_arr.is_null(r)).then(|| g_arr.value(r));
+            let expected_vals = oracle_by_g
+                .get(&key)
+                .expect("limited group must exist in oracle");
+            for (i, exp_v) in expected_vals.iter().enumerate() {
+                let act_v = ScalarValue::try_from_array(b.column(i + 1).as_ref(), r)?;
+                match (exp_v, &act_v) {
+                    (ScalarValue::Float64(Some(e)), ScalarValue::Float64(Some(a))) => {
+                        let scale = e.abs().max(a.abs()).max(1.0);
+                        assert!((e - a).abs() <= 1e-12 * scale);
+                    }
+                    _ => assert_eq!(exp_v, &act_v),
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stddev_and_variance_radix_spill_parity() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Float64, true),
+    ]));
+
+    // 40_000 distinct groups (> RADIX_TRANSITION_GROUPS) across 4 partitions,
+    // with 1-row groups, 2-row groups, multi-row groups, and NULL values.
+    let mut partitions = Vec::new();
+    let total_rows = 100_000usize;
+    let num_parts = 4usize;
+    let rows_per_part = total_rows / num_parts;
+    for p in 0..num_parts {
+        let mut ks = Vec::with_capacity(rows_per_part);
+        let mut vs = Vec::with_capacity(rows_per_part);
+        for i in 0..rows_per_part {
+            let global = p * rows_per_part + i;
+            let k = (global % 40_000) as i64;
+            ks.push(k);
+            if global.is_multiple_of(11) {
+                vs.push(None);
+            } else {
+                vs.push(Some(((global % 97) as f64) * 1.25 - 20.0));
+            }
+        }
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(ks)),
+                Arc::new(Float64Array::from(vs)),
+            ],
+        )?;
+        partitions.push(vec![batch]);
+    }
+    let table = Arc::new(MemTable::try_new(Arc::clone(&schema), partitions)?);
+
+    let stock = SessionContext::new_with_config(
+        SessionConfig::new()
+            .with_target_partitions(4)
+            .with_batch_size(4096),
+    );
+    stock.register_table("t", Arc::clone(&table) as _)?;
+
+    let sql = "SELECT k, COUNT(v), AVG(v), STDDEV_SAMP(v), STDDEV_POP(v), VAR_SAMP(v), VAR_POP(v) FROM t GROUP BY k";
+    let expected = stock.sql(sql).await?.collect().await?;
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(512 * 1024));
+    let spill_dir = TempDir::new()?;
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&pool))
+        .with_temp_file_path(spill_dir.path())
+        .build_arc()?;
+    let mut cfg = SessionConfig::new()
+        .with_target_partitions(4)
+        .with_batch_size(4096);
+    cfg.options_mut().execution.morsel_mode = datafusion::config::MorselMode::Required;
+    let state = SessionStateBuilder::new_with_default_features()
+        .with_config(cfg)
+        .with_runtime_env(runtime)
+        .with_query_planner(Arc::new(MorselQueryPlanner::new(
+            NonZeroUsize::new(4).unwrap(),
+        )))
+        .build();
+    let native = SessionContext::new_with_state(state);
+    native.register_table("t", Arc::clone(&table) as _)?;
+
+    let plan = physical(&native, sql).await?;
+    assert_eq!(plan.name(), "MorselExec");
+    let actual = collect(Arc::clone(&plan), native.task_ctx()).await?;
+    let spills = plan.metrics().and_then(|m| m.spill_count()).unwrap_or(0);
+    assert!(
+        spills > 0,
+        "expected spill_count > 0 for stddev/variance spill"
+    );
+    assert_eq!(
+        pool.reserved(),
+        0,
+        "memory leak after stddev/variance spill"
+    );
+    assert_float_batch_parity(&expected, &actual, 1e-11, "stddev_variance_spill")?;
     Ok(())
 }

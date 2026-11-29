@@ -529,7 +529,9 @@ fn estimate_join_side_size(
         if let Operator::HashProbe(probe) = op
             && matches!(
                 probe.kind,
-                hash_join::ProbeJoinKind::BuildSemi | hash_join::ProbeJoinKind::BuildAnti
+                hash_join::ProbeJoinKind::BuildSemi
+                    | hash_join::ProbeJoinKind::BuildAnti
+                    | hash_join::ProbeJoinKind::BuildMark
             )
         {
             let build_est = estimate_join_side_size(
@@ -3623,21 +3625,32 @@ impl Pipeline {
             }
             let end = (start + chunk_rows).min(num_rows);
             worker.claim();
-            let batch_opt = worker.process(|| -> Result<_> {
-                single.collect_build_emission_indices(
-                    start,
-                    end,
-                    want_matched,
-                    &mut indices,
-                );
-                if indices.is_empty() {
-                    Ok(None)
-                } else {
-                    Ok(Some(probe.materialize_single_build_emission_batch(
-                        single, &indices,
-                    )?))
-                }
-            })?;
+            let batch_opt =
+                worker.process(|| -> Result<_> {
+                    if probe.kind == hash_join::ProbeJoinKind::BuildMark {
+                        if start >= end {
+                            Ok(None)
+                        } else {
+                            Ok(Some(probe.materialize_single_build_mark_batch(
+                                single, start, end,
+                            )?))
+                        }
+                    } else {
+                        single.collect_build_emission_indices(
+                            start,
+                            end,
+                            want_matched,
+                            &mut indices,
+                        );
+                        if indices.is_empty() {
+                            Ok(None)
+                        } else {
+                            Ok(Some(probe.materialize_single_build_emission_batch(
+                                single, &indices,
+                            )?))
+                        }
+                    }
+                })?;
             if let Some(batch) = batch_opt {
                 let cont = self
                     .consume_with_joins_from(
@@ -3795,11 +3808,26 @@ impl Pipeline {
                 return Ok(false);
             }
             let end = (start + chunk_rows).min(single.num_rows());
-            single.collect_build_emission_indices(start, end, want_matched, &mut indices);
+            let batch_opt = if probe.kind == hash_join::ProbeJoinKind::BuildMark {
+                Some(probe.materialize_single_build_mark_batch(single, start, end)?)
+            } else {
+                single.collect_build_emission_indices(
+                    start,
+                    end,
+                    want_matched,
+                    &mut indices,
+                );
+                if indices.is_empty() {
+                    None
+                } else {
+                    Some(
+                        probe
+                            .materialize_single_build_emission_batch(single, &indices)?,
+                    )
+                }
+            };
             start = end;
-            if !indices.is_empty() {
-                let batch =
-                    probe.materialize_single_build_emission_batch(single, &indices)?;
+            if let Some(batch) = batch_opt {
                 let cont = self
                     .consume_with_joins_from(
                         op_idx + 1,
@@ -4067,7 +4095,9 @@ impl Pipeline {
                                         (0..batch.num_rows() as u32).collect();
                                     let out = probe
                                         .materialize_unmatched_probe_indices_batch(
-                                            &batch, &idxs,
+                                            &batch,
+                                            &idxs,
+                                            meta.has_null_key,
                                         )?;
                                     let cont = self
                                         .consume_with_joins_from(
@@ -4303,6 +4333,7 @@ impl Pipeline {
                             let out = probe.materialize_unmatched_probe_indices_batch(
                                 &batch,
                                 &unmatched_idx,
+                                meta.has_null_key,
                             )?;
                             let cont = self
                                 .consume_with_joins_from(
