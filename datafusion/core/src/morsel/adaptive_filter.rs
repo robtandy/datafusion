@@ -15,7 +15,8 @@ use datafusion_common::tree_node::TreeNode;
 use datafusion_common::{Result, ScalarValue, internal_err};
 use datafusion_expr::{ColumnarValue, Operator as ExprOperator};
 use datafusion_physical_expr::expressions::{
-    BinaryExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr, LikeExpr, Literal, NotExpr,
+    BinaryExpr, Column, DynamicFilterPhysicalExpr, InListExpr, IsNotNullExpr, IsNullExpr,
+    LikeExpr, Literal, NotExpr,
 };
 use datafusion_physical_expr::scalar_subquery::ScalarSubqueryExpr;
 use datafusion_physical_expr::utils::split_conjunction;
@@ -249,6 +250,11 @@ fn is_infallible_node(expr: &Arc<dyn PhysicalExpr>) -> bool {
     if let Some(e) = expr.downcast_ref::<LikeExpr>() {
         return is_infallible_node(e.expr()) && is_infallible_node(e.pattern());
     }
+    if let Some(dyn_filter) = expr.downcast_ref::<DynamicFilterPhysicalExpr>() {
+        return dyn_filter
+            .current()
+            .is_ok_and(|cur| is_infallible_node(&cur));
+    }
     if let Some(e) = expr.downcast_ref::<BinaryExpr>() {
         return matches!(
             e.op(),
@@ -325,6 +331,14 @@ pub(super) fn estimate_conjunct_cost(
         } else {
             20
         };
+    }
+    if let Some(dyn_filter) = expr.downcast_ref::<DynamicFilterPhysicalExpr>() {
+        let weight = dyn_filter
+            .children()
+            .first()
+            .and_then(|c| c.data_type(schema).ok())
+            .map_or(2, |dt| data_type_comparison_weight(&dt).saturating_add(1));
+        return weight;
     }
     if let Some(not) = expr.downcast_ref::<NotExpr>() {
         return estimate_conjunct_cost(not.arg(), schema).saturating_add(1);

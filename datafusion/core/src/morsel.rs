@@ -105,7 +105,10 @@ use metrics::{RunMetrics, WorkerMetrics};
 use parquet::{ClaimedWork, ParquetScan, ReadyReaders};
 use radix_agg::ResultOpsRef;
 use radix_join::{LocalProbeSpill, ProbeSpillEnv, unpack_build_spill_batch};
-use sort::{SharedSortMemory, SortSink, SortState, SortedRun, TopNSink, TopNState};
+use sort::{
+    SharedSortMemory, SharedTopNThreshold, SortSink, SortState, SortedRun, TopNSink,
+    TopNState,
+};
 use spill::SpillContext;
 #[cfg(test)]
 mod tests;
@@ -1426,6 +1429,11 @@ impl Sink {
 enum WorkerSinkMemory {
     Reservation(MemoryReservation),
     SpillableReservation(MemoryReservation, Option<SpillContext>),
+    TopN(
+        MemoryReservation,
+        Option<SpillContext>,
+        Option<Arc<SharedTopNThreshold>>,
+    ),
     HashJoinBuild(
         MemoryReservation,
         Option<SpillContext>,
@@ -1439,8 +1447,25 @@ impl WorkerSinkMemory {
         match self {
             Self::SpillableReservation(r, spill) => (r, spill),
             Self::Reservation(r) => (r, None),
-            Self::HashJoinBuild(..) | Self::SharedSort(..) => {
+            Self::TopN(..) | Self::HashJoinBuild(..) | Self::SharedSort(..) => {
                 panic!("expected MemoryReservation")
+            }
+        }
+    }
+
+    fn into_topn(
+        self,
+    ) -> (
+        MemoryReservation,
+        Option<SpillContext>,
+        Option<Arc<SharedTopNThreshold>>,
+    ) {
+        match self {
+            Self::TopN(r, spill, threshold) => (r, spill, threshold),
+            Self::SpillableReservation(r, spill) => (r, spill, None),
+            Self::Reservation(r) => (r, None, None),
+            Self::HashJoinBuild(..) | Self::SharedSort(..) => {
+                panic!("expected TopN reservation")
             }
         }
     }
@@ -1455,7 +1480,7 @@ impl WorkerSinkMemory {
         match self {
             Self::HashJoinBuild(r, bs, nks) => (r, bs, nks),
             Self::Reservation(r) => (r, None, None),
-            Self::SpillableReservation(..) | Self::SharedSort(..) => {
+            Self::SpillableReservation(..) | Self::TopN(..) | Self::SharedSort(..) => {
                 panic!("expected HashJoinBuild reservation")
             }
         }
@@ -1466,6 +1491,7 @@ impl WorkerSinkMemory {
             Self::SharedSort(s, spill) => (s, spill),
             Self::Reservation(_)
             | Self::SpillableReservation(..)
+            | Self::TopN(..)
             | Self::HashJoinBuild(..) => {
                 panic!("expected SharedSortMemory")
             }
@@ -1894,12 +1920,11 @@ impl Pipeline {
                 WorkerSink::Aggregate(Box::new(sink.new_state_with_spill(res, spill)?))
             }
             Sink::TopN { sink, .. } => {
-                let (res, spill) = sink_memory
-                    .expect("topn reservation")
-                    .into_spillable_reservation();
-                WorkerSink::TopN(Box::new(
-                    sink.new_state_with_spill(res, spill, batch_size)?,
-                ))
+                let (res, spill, threshold) =
+                    sink_memory.expect("topn reservation").into_topn();
+                WorkerSink::TopN(Box::new(sink.new_state_with_spill_and_threshold(
+                    res, spill, batch_size, threshold,
+                )?))
             }
             Sink::Sort { sink, .. } => {
                 let (shared, spill) =
@@ -2180,6 +2205,9 @@ impl Pipeline {
                         drop(permit);
                         drop(filter_guard);
                         worker.complete();
+                        if let WorkerSink::TopN(local) = &sink {
+                            local.on_parquet_rg_completed();
+                        }
                         tokio::task::yield_now().await;
                         continue;
                     };
@@ -2282,6 +2310,9 @@ impl Pipeline {
                 handle.finish(rg_cpu_ns);
             }
             worker.complete();
+            if let WorkerSink::TopN(local) = &sink {
+                local.on_parquet_rg_completed();
+            }
             tokio::task::yield_now().await;
         }
         if let Some(js) = join_state.as_mut() {
@@ -4347,6 +4378,7 @@ impl Pipeline {
                         measurement,
                         published_filters,
                         true,
+                        None,
                     )?;
                     for id in 0..build_workers.get() {
                         let (pipeline, ready, output) = (
@@ -4730,19 +4762,19 @@ impl Pipeline {
                     unreachable!()
                 };
                 enum LocalPostState {
-                    TopN(TopNState),
-                    Sort(SortState),
+                    TopN(Box<TopNState>),
+                    Sort(Box<SortState>),
                 }
                 let mut local = match ps {
-                    PostSort::TopN { sink, .. } => LocalPostState::TopN(
+                    PostSort::TopN { sink, .. } => LocalPostState::TopN(Box::new(
                         sink.new_state_with_spill(reservation, spill_ctx, batch_size)?,
-                    ),
+                    )),
                     PostSort::Sort { sink, .. } => {
-                        LocalPostState::Sort(sink.new_state_with_spill(
+                        LocalPostState::Sort(Box::new(sink.new_state_with_spill(
                             shared_sort.expect("shared sort memory"),
                             spill_ctx,
                             batch_size,
-                        ))
+                        )))
                     }
                 };
                 loop {
@@ -5272,19 +5304,45 @@ impl Pipeline {
                 }
                 (None, false) => WorkerMetrics::new(measurement.cloned(), id),
             };
+            #[cfg(feature = "parquet")]
+            let shared_topn_threshold: Option<Arc<SharedTopNThreshold>> =
+                match (&self.source, &self.sink) {
+                    (Source::Parquet(pq), Sink::TopN { sink, .. })
+                        if sink.heap_limit() > 0 =>
+                    {
+                        pq.dynamic_topn_filter().map(|binding| {
+                            Arc::new(SharedTopNThreshold::new(
+                                sink.heap_limit(),
+                                binding.clone(),
+                            ))
+                        })
+                    }
+                    _ => None,
+                };
+            #[cfg(not(feature = "parquet"))]
+            let shared_topn_threshold: Option<Arc<SharedTopNThreshold>> = None;
+
             let make_sink_memory = || -> Option<WorkerSinkMemory> {
                 if let Some(shared) = &shared_sort_memory {
                     Some(WorkerSinkMemory::SharedSort(
                         Arc::clone(shared),
                         sort_spill.clone(),
                     ))
+                } else if matches!(self.sink, Sink::TopN { .. }) {
+                    let res = MemoryConsumer::new("MorselTopN")
+                        .with_can_spill(sink_spill.is_some())
+                        .register(context.memory_pool());
+                    Some(WorkerSinkMemory::TopN(
+                        res,
+                        sink_spill.clone(),
+                        shared_topn_threshold.clone(),
+                    ))
                 } else if matches!(
                     self.sink,
-                    Sink::Aggregate { .. } | Sink::GroupCount { .. } | Sink::TopN { .. }
+                    Sink::Aggregate { .. } | Sink::GroupCount { .. }
                 ) {
                     let consumer_name = match self.sink {
                         Sink::GroupCount { .. } => "MorselGroupCount",
-                        Sink::TopN { .. } => "MorselTopN",
                         _ => "MorselAggregate",
                     };
                     let res = MemoryConsumer::new(consumer_name)
@@ -5416,6 +5474,7 @@ impl Pipeline {
                         measurement,
                         &published_filters,
                         !self.has_join(),
+                        shared_topn_threshold.clone(),
                     )?;
                     for id in 0..self.workers.get() {
                         let (pipeline, ready, output) =
