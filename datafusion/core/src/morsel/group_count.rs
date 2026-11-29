@@ -319,6 +319,29 @@ where
         Ok((batch, hashes))
     }
 
+    fn export_keys(&self) -> ArrayRef {
+        let total = self.len();
+        let mut keys = Vec::with_capacity(total);
+        let mut nulls_builder = self
+            .null_count
+            .is_some()
+            .then(|| NullBufferBuilder::new(total));
+        if self.null_count.is_some() {
+            keys.push(T::Native::default());
+            if let Some(nb) = nulls_builder.as_mut() {
+                nb.append_null();
+            }
+        }
+        for &k in self.counts.keys() {
+            keys.push(k);
+            if let Some(nb) = nulls_builder.as_mut() {
+                nb.append_non_null();
+            }
+        }
+        let nulls = nulls_builder.and_then(|mut nb| nb.finish());
+        Arc::new(PrimitiveArray::<T>::new(keys.into(), nulls))
+    }
+
     fn merge_partial_batch(&mut self, batch: &RecordBatch) -> Result<()> {
         self.merge_partial_slice(batch, 0, batch.num_rows())
     }
@@ -830,8 +853,16 @@ impl GroupCountMapKind {
         dispatch_group_map!(self, m => &m.reservation)
     }
 
+    fn reservation_mut(&mut self) -> &mut MemoryReservation {
+        dispatch_group_map!(self, m => &mut m.reservation)
+    }
+
     fn into_reservation(self) -> MemoryReservation {
         dispatch_group_map!(self, m => m.reservation)
+    }
+
+    fn export_keys(&self) -> ArrayRef {
+        dispatch_group_map!(self, m => m.export_keys())
     }
 
     fn drain_to_partial_batch(
@@ -885,6 +916,168 @@ impl GroupCountState {
             radix: None,
             spill,
         }
+    }
+
+    pub(super) fn in_memory_len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub(super) fn is_empty_in_memory(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    pub(super) fn has_radix(&self) -> bool {
+        self.radix.is_some()
+    }
+
+    pub(super) fn export_keys(&self) -> ArrayRef {
+        self.map.export_keys()
+    }
+
+    pub(super) fn drain_to_partial_batch(&mut self) -> Result<(RecordBatch, Vec<u64>)> {
+        self.map.drain_to_partial_batch(&self.partial_schema)
+    }
+
+    pub(super) fn reservation_new_empty(&self) -> MemoryReservation {
+        self.map.reservation().new_empty()
+    }
+
+    pub(super) fn take_radix_and_reservation(
+        &mut self,
+    ) -> Option<(RadixPartitionStore, Option<SpillContext>, MemoryReservation)> {
+        let radix = self.radix.take()?;
+        let radix_bytes = radix.total_mem_bytes;
+        let res = self.map.reservation_mut();
+        let mut radix_res = res.new_empty();
+        res.resize(radix_bytes);
+        std::mem::swap(&mut radix_res, res);
+        Some((radix, self.spill.take(), radix_res))
+    }
+
+    pub(super) fn push_partial_to_radix(
+        &mut self,
+        partial: RecordBatch,
+        hashes: &[u64],
+        tx: &mpsc::Sender<RecordBatch>,
+    ) -> Result<()> {
+        let radix = self
+            .radix
+            .get_or_insert_with(RadixPartitionStore::new_default);
+        let extra = self.map.tracked_bytes();
+        let res = self.map.reservation();
+        radix.push_partial_batch(partial, hashes, extra, res, self.spill.as_ref(), tx)
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(super) async fn emit_limited(
+        mut self,
+        schema: &SchemaRef,
+        skip: usize,
+        fetch: usize,
+        result_operators: ResultOpsRef,
+        workers: usize,
+        batch_size: usize,
+        memory_pool: &Arc<dyn MemoryPool>,
+        tx: mpsc::Sender<RecordBatch>,
+        measurement: Option<Arc<RunMetrics>>,
+    ) -> Result<()> {
+        if fetch == 0 || tx.is_closed() {
+            return Ok(());
+        }
+        if self.radix.is_some() {
+            let (lim_tx, mut lim_rx) = mpsc::channel(4);
+            self.flush_map_to_radix(&lim_tx)?;
+            let store = self.radix.take().expect("radix store");
+            let spill = self.spill.take();
+            let key_type = self.key_type;
+            let partial_schema = self.partial_schema;
+            let input_res = self.map.into_reservation();
+            let merger = Arc::new(GroupCountRadixMerger {
+                schema: Arc::clone(schema),
+                partial_schema,
+                key_type,
+            });
+            let pool = Arc::clone(memory_pool);
+            let meas_clone = measurement.clone();
+            let emit_task = datafusion_common_runtime::SpawnedTask::spawn(async move {
+                finalize_and_emit_radix(
+                    merger,
+                    store,
+                    input_res,
+                    RadixFinalizeConfig {
+                        workers,
+                        batch_size,
+                        memory_pool: &pool,
+                        spill,
+                        consumer_name: "MorselLimitedGroupCountFinalize",
+                        result_operators: ResultOpsRef::Empty,
+                        measurement: meas_clone,
+                    },
+                    lim_tx,
+                )
+                .await
+            });
+            let mut remaining_skip = skip;
+            let mut remaining_fetch = fetch;
+            while let Some(mut batch) = lim_rx.recv().await {
+                let n = batch.num_rows();
+                if n == 0 {
+                    continue;
+                }
+                if remaining_skip >= n {
+                    remaining_skip -= n;
+                    continue;
+                }
+                if remaining_skip > 0 {
+                    batch = batch.slice(remaining_skip, n - remaining_skip);
+                    remaining_skip = 0;
+                }
+                if batch.num_rows() > remaining_fetch {
+                    batch = batch.slice(0, remaining_fetch);
+                }
+                remaining_fetch -= batch.num_rows();
+                super::radix_agg::emit_finalized_batch(
+                    batch,
+                    result_operators.ops(),
+                    batch_size,
+                    &tx,
+                    measurement.as_deref(),
+                )
+                .await?;
+                if remaining_fetch == 0 {
+                    break;
+                }
+            }
+            drop(lim_rx);
+            emit_task.join().await.map_err(|e| {
+                datafusion_common::exec_datafusion_err!(
+                    "LimitedGroupCount radix task failed: {e}"
+                )
+            })??;
+            return Ok(());
+        }
+        if self.map.is_empty() {
+            return Ok(());
+        }
+        let (partial, _) = self.map.drain_to_partial_batch(&self.partial_schema)?;
+        let total = partial.num_rows();
+        if skip >= total {
+            return Ok(());
+        }
+        let take_len = (total - skip).min(fetch);
+        if take_len == 0 {
+            return Ok(());
+        }
+        let sliced = partial.slice(skip, take_len);
+        let batch = RecordBatch::try_new(Arc::clone(schema), sliced.columns().to_vec())?;
+        super::radix_agg::emit_finalized_batch(
+            batch,
+            result_operators.ops(),
+            batch_size,
+            &tx,
+            measurement.as_deref(),
+        )
+        .await
     }
 
     fn flush_map_to_radix(&mut self, tx: &mpsc::Sender<RecordBatch>) -> Result<()> {

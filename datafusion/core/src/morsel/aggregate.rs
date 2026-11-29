@@ -8,18 +8,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use arrow::array::types::{
-    Decimal128Type, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type,
-    UInt32Type, UInt64Type,
+    Date32Type, Date64Type, Decimal128Type, DurationMicrosecondType,
+    DurationMillisecondType, DurationNanosecondType, DurationSecondType, Int8Type,
+    Int16Type, Int32Type, Int64Type, Time32MillisecondType, Time32SecondType,
+    Time64MicrosecondType, Time64NanosecondType, TimestampMicrosecondType,
+    TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType, UInt8Type,
+    UInt16Type, UInt32Type, UInt64Type,
 };
 use arrow::array::{
-    Array, ArrayRef, ArrowPrimitiveType, Decimal128Array, Float64Array, Int32Array,
-    Int64Array, NullBufferBuilder, PrimitiveArray, RecordBatch, StringViewArray,
-    UInt32Array, UInt64Array,
+    Array, ArrayRef, ArrowPrimitiveType, Decimal128Array, Float64Array, Int8Array,
+    Int16Array, Int32Array, Int64Array, NullBufferBuilder, PrimitiveArray, RecordBatch,
+    StringViewArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 use arrow::compute::{take, take_record_batch};
 use arrow::datatypes::{
     DECIMAL128_MAX_PRECISION, DECIMAL128_MAX_SCALE, DataType, DecimalType, Field, Schema,
-    SchemaRef,
+    SchemaRef, TimeUnit,
 };
 use arrow::error::ArrowError;
 use arrow::row::{RowConverter, SortField};
@@ -63,7 +67,7 @@ use super::batch::{
     BatchView, Selection, collect_expr_column_indices, remap_expr_columns,
 };
 use super::count::count_overflow;
-use super::group_count::{IntKeyHash, IntKeyType, hash_int_key_array};
+use super::group_count::{GroupCountState, IntKeyHash, IntKeyType, hash_int_key_array};
 use super::metrics::{self, RunMetrics};
 #[cfg(feature = "parquet")]
 use super::parquet::{FrozenGroupFilterBinding, ReadyReaders};
@@ -3117,6 +3121,149 @@ impl FastGroupsAccumulator {
                 }
             }
             Self::Generic(_) => {}
+        }
+    }
+
+    /// Direct indexed update for frozen-group Phase-2 matching, avoiding
+    /// `take_record_batch` and full-batch `CastExpr` allocations on dense
+    /// matches (e.g. `SELECT "RegionID", COUNT(*), SUM("ResolutionWidth") ...`).
+    /// Returns `Ok(true)` if handled in-place, or `Ok(false)` to fall back to
+    /// `take_record_batch` + `update_dense`.
+    fn try_update_indexed(
+        &mut self,
+        batch: &RecordBatch,
+        rebound: bool,
+        args: &[ArgEvaluator],
+        matched_rows: &[u32],
+        matched_groups: &[usize],
+    ) -> Result<bool> {
+        match self {
+            Self::CountStar { counts } => {
+                for &gid in matched_groups {
+                    // SAFETY: `gid < num_groups <= counts.len()`.
+                    let c = unsafe { counts.get_unchecked_mut(gid) };
+                    *c = c.checked_add(1).ok_or_else(count_overflow)?;
+                }
+                Ok(true)
+            }
+            Self::SumInt64 {
+                direct_col,
+                rebound_direct_col,
+                sums,
+                has_val,
+            } => {
+                let col_idx = if let Some((c, _)) = if rebound {
+                    *rebound_direct_col
+                } else {
+                    *direct_col
+                } {
+                    Some(c)
+                } else if let Some(arg) = args.first() {
+                    if let Some(c) = arg.expr.downcast_ref::<Column>() {
+                        Some(c.index())
+                    } else if let Some(cast) = arg.expr.downcast_ref::<CastExpr>()
+                        && matches!(cast.cast_type(), DataType::Int64)
+                        && let Some(c) = cast.expr().downcast_ref::<Column>()
+                    {
+                        Some(c.index())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let Some(c) = col_idx else {
+                    return Ok(false);
+                };
+                let arr = batch.column(c);
+                let hv = has_val.as_deref_mut().expect("sparse has_val initialized");
+                macro_rules! sum_int_indexed {
+                    ($arr_ty:ty) => {{
+                        let a = arr.as_any().downcast_ref::<$arr_ty>().unwrap();
+                        let vals = a.values().as_ref();
+                        if a.null_count() == 0 {
+                            for (&row, &gid) in
+                                matched_rows.iter().zip(matched_groups.iter())
+                            {
+                                let v =
+                                    unsafe { *vals.get_unchecked(row as usize) } as i64;
+                                unsafe {
+                                    *sums.get_unchecked_mut(gid) =
+                                        sums.get_unchecked(gid).wrapping_add(v);
+                                    *hv.get_unchecked_mut(gid) = true;
+                                }
+                            }
+                        } else {
+                            for (&row, &gid) in
+                                matched_rows.iter().zip(matched_groups.iter())
+                            {
+                                let r = row as usize;
+                                if !a.is_null(r) {
+                                    let v = unsafe { *vals.get_unchecked(r) } as i64;
+                                    unsafe {
+                                        *sums.get_unchecked_mut(gid) =
+                                            sums.get_unchecked(gid).wrapping_add(v);
+                                        *hv.get_unchecked_mut(gid) = true;
+                                    }
+                                }
+                            }
+                        }
+                        Ok(true)
+                    }};
+                }
+                match arr.data_type() {
+                    DataType::Int64 => sum_int_indexed!(Int64Array),
+                    DataType::Int32 => sum_int_indexed!(Int32Array),
+                    DataType::Int16 => sum_int_indexed!(Int16Array),
+                    DataType::Int8 => sum_int_indexed!(Int8Array),
+                    DataType::UInt32 => sum_int_indexed!(UInt32Array),
+                    DataType::UInt16 => sum_int_indexed!(UInt16Array),
+                    DataType::UInt8 => sum_int_indexed!(UInt8Array),
+                    _ => Ok(false),
+                }
+            }
+            Self::SumFloat64 {
+                direct_col,
+                rebound_direct_col,
+                sums,
+                has_val,
+            } => {
+                let Some(c) = (if rebound {
+                    *rebound_direct_col
+                } else {
+                    *direct_col
+                }) else {
+                    return Ok(false);
+                };
+                let Some(a) = batch.column(c).as_any().downcast_ref::<Float64Array>()
+                else {
+                    return Ok(false);
+                };
+                let hv = has_val.as_deref_mut().expect("sparse has_val initialized");
+                let vals = a.values().as_ref();
+                if a.null_count() == 0 {
+                    for (&row, &gid) in matched_rows.iter().zip(matched_groups.iter()) {
+                        let v = unsafe { *vals.get_unchecked(row as usize) };
+                        unsafe {
+                            *sums.get_unchecked_mut(gid) += v;
+                            *hv.get_unchecked_mut(gid) = true;
+                        }
+                    }
+                } else {
+                    for (&row, &gid) in matched_rows.iter().zip(matched_groups.iter()) {
+                        let r = row as usize;
+                        if !a.is_null(r) {
+                            let v = unsafe { *vals.get_unchecked(r) };
+                            unsafe {
+                                *sums.get_unchecked_mut(gid) += v;
+                                *hv.get_unchecked_mut(gid) = true;
+                            }
+                        }
+                    }
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
         }
     }
 
@@ -7603,7 +7750,7 @@ impl LimitedDistinctSink {
         Ok(Arc::new(SharedLimitedDistinct {
             target: self.target(),
             stopped: AtomicBool::new(self.fetch == 0),
-            seed_released: AtomicBool::new(self.fetch == 0),
+            seed_released: AtomicBool::new(self.fetch == 0 || self.target() > 64),
             seed_notify: Notify::new(),
             global: Mutex::new(SharedDistinctGlobal {
                 group_values,
@@ -7621,6 +7768,15 @@ impl LimitedDistinctSink {
         shared: Arc<SharedLimitedDistinct>,
         reservation: MemoryReservation,
     ) -> Result<LimitedDistinctWorkerState> {
+        let direct_int = if self.group_exprs.len() == 1
+            && let Some(col) = self.group_exprs[0].downcast_ref::<Column>()
+            && let Some(key_type) =
+                IntKeyType::from_data_type(self.schema.field(0).data_type())
+        {
+            Some(DirectIntDistinctLocal::new(col.index(), key_type))
+        } else {
+            None
+        };
         let local_values =
             new_group_values(Arc::clone(&self.schema), &GroupClustering::None)?;
         let group_exprs = self
@@ -7635,8 +7791,10 @@ impl LimitedDistinctSink {
             .cloned()
             .map(ArgEvaluator::new)
             .collect();
+        let micro_chunk = shared.target <= 512;
         Ok(LimitedDistinctWorkerState {
             shared,
+            direct_int,
             local_values,
             group_exprs,
             rebound_group_exprs,
@@ -7644,6 +7802,7 @@ impl LimitedDistinctSink {
             group_indices: Vec::new(),
             new_row_indices: Vec::new(),
             seen_new_ids: Vec::new(),
+            micro_chunk,
             tracked_bytes: 0,
             reservation,
         })
@@ -7753,6 +7912,11 @@ impl SharedLimitedDistinct {
         }
     }
 
+    #[cfg(feature = "parquet")]
+    pub(super) fn is_seed_released(&self) -> bool {
+        self.seed_released.load(Ordering::Acquire)
+    }
+
     pub(super) fn release_seed(&self) {
         if !self.seed_released.swap(true, Ordering::AcqRel) {
             self.seed_notify.notify_waiters();
@@ -7808,8 +7972,286 @@ impl SharedLimitedDistinct {
     }
 }
 
+/// Direct integer-key deduplicator for single-column integer `SELECT DISTINCT ... LIMIT K`,
+/// avoiding `GroupValuesPrimitive` / `ArgEvaluator` overhead on low-cardinality columns
+/// that never hit `K + O`.
+enum DirectIntDistinctState {
+    Int8 {
+        seen: Box<[bool; 256]>,
+        has_null: bool,
+        count: usize,
+    },
+    UInt8 {
+        seen: Box<[bool; 256]>,
+        has_null: bool,
+        count: usize,
+    },
+    Int16 {
+        seen: Vec<bool>,
+        has_null: bool,
+        count: usize,
+    },
+    UInt16 {
+        seen: Vec<bool>,
+        has_null: bool,
+        count: usize,
+    },
+    Int32 {
+        seen: datafusion_common::HashSet<i32>,
+        has_null: bool,
+    },
+    UInt32 {
+        seen: datafusion_common::HashSet<u32>,
+        has_null: bool,
+    },
+    Int64 {
+        seen: datafusion_common::HashSet<i64>,
+        has_null: bool,
+    },
+    UInt64 {
+        seen: datafusion_common::HashSet<u64>,
+        has_null: bool,
+    },
+}
+
+struct DirectIntDistinctLocal {
+    col_idx: usize,
+    state: DirectIntDistinctState,
+}
+
+impl DirectIntDistinctLocal {
+    fn new(col_idx: usize, key_type: IntKeyType) -> Self {
+        let state = match key_type {
+            IntKeyType::Int8 => DirectIntDistinctState::Int8 {
+                seen: Box::new([false; 256]),
+                has_null: false,
+                count: 0,
+            },
+            IntKeyType::UInt8 => DirectIntDistinctState::UInt8 {
+                seen: Box::new([false; 256]),
+                has_null: false,
+                count: 0,
+            },
+            IntKeyType::Int16 => DirectIntDistinctState::Int16 {
+                seen: vec![false; 65_536],
+                has_null: false,
+                count: 0,
+            },
+            IntKeyType::UInt16 => DirectIntDistinctState::UInt16 {
+                seen: vec![false; 65_536],
+                has_null: false,
+                count: 0,
+            },
+            IntKeyType::Int32 => DirectIntDistinctState::Int32 {
+                seen: datafusion_common::HashSet::new(),
+                has_null: false,
+            },
+            IntKeyType::UInt32 => DirectIntDistinctState::UInt32 {
+                seen: datafusion_common::HashSet::new(),
+                has_null: false,
+            },
+            IntKeyType::Int64 => DirectIntDistinctState::Int64 {
+                seen: datafusion_common::HashSet::new(),
+                has_null: false,
+            },
+            IntKeyType::UInt64 => DirectIntDistinctState::UInt64 {
+                seen: datafusion_common::HashSet::new(),
+                has_null: false,
+            },
+        };
+        Self { col_idx, state }
+    }
+
+    fn size(&self) -> usize {
+        match &self.state {
+            DirectIntDistinctState::Int8 { .. }
+            | DirectIntDistinctState::UInt8 { .. } => 256,
+            DirectIntDistinctState::Int16 { seen, .. }
+            | DirectIntDistinctState::UInt16 { seen, .. } => seen.capacity(),
+            DirectIntDistinctState::Int32 { seen, .. } => {
+                seen.capacity().saturating_mul(8)
+            }
+            DirectIntDistinctState::UInt32 { seen, .. } => {
+                seen.capacity().saturating_mul(8)
+            }
+            DirectIntDistinctState::Int64 { seen, .. } => {
+                seen.capacity().saturating_mul(16)
+            }
+            DirectIntDistinctState::UInt64 { seen, .. } => {
+                seen.capacity().saturating_mul(16)
+            }
+        }
+    }
+
+    /// Scan `arr`, recording newly-seen values and returning `Some(new_keys_array)`
+    /// (capped to `target` new keys) if at least one new value was discovered.
+    fn scan_array(&mut self, arr: &ArrayRef, target: usize) -> Result<Option<ArrayRef>> {
+        macro_rules! scan_dense_small {
+            ($arr_ty:ty, $seen:expr, $has_null:expr, $count:expr, $to_idx:expr) => {{
+                let a = arr.as_any().downcast_ref::<$arr_ty>().ok_or_else(|| {
+                    datafusion_common::internal_datafusion_err!(
+                        "DirectIntDistinct array type mismatch"
+                    )
+                })?;
+                let vals = a.values().as_ref();
+                let mut new_vals = Vec::new();
+                let mut saw_new_null = false;
+                if a.null_count() == 0 {
+                    for &v in vals {
+                        let idx = ($to_idx)(v);
+                        // SAFETY: `idx < $seen.len()` (256 or 65536).
+                        let slot = unsafe { $seen.get_unchecked_mut(idx) };
+                        if !*slot {
+                            *slot = true;
+                            *$count += 1;
+                            new_vals.push(v);
+                            if new_vals.len() >= target {
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    for (i, &v) in vals.iter().enumerate() {
+                        if a.is_null(i) {
+                            if !*$has_null {
+                                *$has_null = true;
+                                *$count += 1;
+                                saw_new_null = true;
+                                if new_vals.len() + usize::from(saw_new_null) >= target {
+                                    break;
+                                }
+                            }
+                        } else {
+                            let idx = ($to_idx)(v);
+                            let slot = unsafe { $seen.get_unchecked_mut(idx) };
+                            if !*slot {
+                                *slot = true;
+                                *$count += 1;
+                                new_vals.push(v);
+                                if new_vals.len() + usize::from(saw_new_null) >= target {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if new_vals.is_empty() && !saw_new_null {
+                    return Ok(None);
+                }
+                let total = new_vals.len() + usize::from(saw_new_null);
+                let mut nb = saw_new_null.then(|| NullBufferBuilder::new(total));
+                if let Some(b) = nb.as_mut() {
+                    b.append_n_non_nulls(new_vals.len());
+                    b.append_null();
+                    new_vals.push(Default::default());
+                }
+                let nulls = nb.and_then(|mut b| b.finish());
+                Ok(Some(
+                    Arc::new(<$arr_ty>::new(new_vals.into(), nulls)) as ArrayRef
+                ))
+            }};
+        }
+
+        macro_rules! scan_hash_int {
+            ($arr_ty:ty, $seen:expr, $has_null:expr) => {{
+                let a = arr.as_any().downcast_ref::<$arr_ty>().ok_or_else(|| {
+                    datafusion_common::internal_datafusion_err!(
+                        "DirectIntDistinct array type mismatch"
+                    )
+                })?;
+                let vals = a.values().as_ref();
+                let mut new_vals = Vec::new();
+                let mut saw_new_null = false;
+                if a.null_count() == 0 {
+                    for &v in vals {
+                        if $seen.insert(v) {
+                            new_vals.push(v);
+                            if new_vals.len() >= target {
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    for (i, &v) in vals.iter().enumerate() {
+                        if a.is_null(i) {
+                            if !*$has_null {
+                                *$has_null = true;
+                                saw_new_null = true;
+                                if new_vals.len() + usize::from(saw_new_null) >= target {
+                                    break;
+                                }
+                            }
+                        } else if $seen.insert(v) {
+                            new_vals.push(v);
+                            if new_vals.len() + usize::from(saw_new_null) >= target {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if new_vals.is_empty() && !saw_new_null {
+                    return Ok(None);
+                }
+                let total = new_vals.len() + usize::from(saw_new_null);
+                let mut nb = saw_new_null.then(|| NullBufferBuilder::new(total));
+                if let Some(b) = nb.as_mut() {
+                    b.append_n_non_nulls(new_vals.len());
+                    b.append_null();
+                    new_vals.push(Default::default());
+                }
+                let nulls = nb.and_then(|mut b| b.finish());
+                Ok(Some(
+                    Arc::new(<$arr_ty>::new(new_vals.into(), nulls)) as ArrayRef
+                ))
+            }};
+        }
+
+        match &mut self.state {
+            DirectIntDistinctState::Int8 {
+                seen,
+                has_null,
+                count,
+            } => scan_dense_small!(Int8Array, seen, has_null, count, |v: i8| (v as u8)
+                as usize),
+            DirectIntDistinctState::UInt8 {
+                seen,
+                has_null,
+                count,
+            } => scan_dense_small!(UInt8Array, seen, has_null, count, |v: u8| v as usize),
+            DirectIntDistinctState::Int16 {
+                seen,
+                has_null,
+                count,
+            } => {
+                scan_dense_small!(Int16Array, seen, has_null, count, |v: i16| (v as u16)
+                    as usize)
+            }
+            DirectIntDistinctState::UInt16 {
+                seen,
+                has_null,
+                count,
+            } => {
+                scan_dense_small!(UInt16Array, seen, has_null, count, |v: u16| v as usize)
+            }
+            DirectIntDistinctState::Int32 { seen, has_null } => {
+                scan_hash_int!(Int32Array, seen, has_null)
+            }
+            DirectIntDistinctState::UInt32 { seen, has_null } => {
+                scan_hash_int!(UInt32Array, seen, has_null)
+            }
+            DirectIntDistinctState::Int64 { seen, has_null } => {
+                scan_hash_int!(Int64Array, seen, has_null)
+            }
+            DirectIntDistinctState::UInt64 { seen, has_null } => {
+                scan_hash_int!(UInt64Array, seen, has_null)
+            }
+        }
+    }
+}
+
 pub(super) struct LimitedDistinctWorkerState {
     shared: Arc<SharedLimitedDistinct>,
+    direct_int: Option<DirectIntDistinctLocal>,
     local_values: Box<dyn GroupValues>,
     group_exprs: Vec<ArgEvaluator>,
     rebound_group_exprs: Vec<ArgEvaluator>,
@@ -7817,6 +8259,7 @@ pub(super) struct LimitedDistinctWorkerState {
     group_indices: Vec<usize>,
     new_row_indices: Vec<u32>,
     seen_new_ids: Vec<bool>,
+    micro_chunk: bool,
     tracked_bytes: usize,
     reservation: MemoryReservation,
 }
@@ -7863,7 +8306,10 @@ impl LimitedDistinctWorkerState {
     }
 
     fn update_reservation(&mut self) -> Result<()> {
-        let bytes = self.local_values.size();
+        let bytes = self
+            .direct_int
+            .as_ref()
+            .map_or_else(|| self.local_values.size(), DirectIntDistinctLocal::size);
         if bytes > self.tracked_bytes {
             self.reservation.try_grow(bytes - self.tracked_bytes)?;
         } else if bytes < self.tracked_bytes {
@@ -7882,6 +8328,29 @@ impl LimitedDistinctWorkerState {
         if view.is_empty() {
             return Ok(true);
         }
+
+        // Fast path for single-column integer DISTINCT: direct dense/hash set
+        // scan with zero `GroupValuesPrimitive` or `ArgEvaluator` overhead.
+        if let Some(direct) = self.direct_int.as_mut() {
+            let col_idx = direct.col_idx;
+            let arr = if view.is_all() {
+                Arc::clone(view.batch().column(col_idx))
+            } else {
+                let compact = view.materialize_columns(&[col_idx])?;
+                Arc::clone(compact.column(0))
+            };
+            if let Some(new_keys) = direct.scan_array(&arr, self.shared.target)? {
+                self.update_reservation()?;
+                if self.shared.insert_new_keys(&[new_keys])? {
+                    return Ok(false);
+                }
+            }
+            // Release any 1-RG seed gate after the first batch does not stop
+            // so low-cardinality scans immediately engage all parallel lanes.
+            self.shared.release_seed();
+            return Ok(!self.shared.is_stopped());
+        }
+
         let (batch, rebound) = if view.is_all() {
             (view.batch().clone(), false)
         } else {
@@ -7902,10 +8371,15 @@ impl LimitedDistinctWorkerState {
                 .target
                 .saturating_sub(self.local_values.len())
                 .max(1);
-            let chunk_len = remaining
-                .saturating_mul(2)
-                .clamp(64, 1024)
-                .min(num_rows - offset);
+            let near_target = remaining <= 256;
+            let chunk_len = if self.micro_chunk || (near_target && offset == 0) {
+                remaining
+                    .saturating_mul(2)
+                    .clamp(64, 1024)
+                    .min(num_rows - offset)
+            } else {
+                num_rows - offset
+            };
             let chunk = if offset == 0 && chunk_len == num_rows {
                 batch.clone()
             } else {
@@ -7925,7 +8399,8 @@ impl LimitedDistinctWorkerState {
             self.local_values
                 .intern(&group_cols, &mut self.group_indices)?;
             let new_len = self.local_values.len();
-            if new_len > prev_len {
+            let added = new_len - prev_len;
+            if added > 0 {
                 self.update_reservation()?;
                 collect_new_group_row_indices(
                     &self.group_indices,
@@ -7946,8 +8421,15 @@ impl LimitedDistinctWorkerState {
                     }
                 }
             }
+            // If a small probe chunk produced very few new keys, switch to
+            // whole-batch interning so low-cardinality scans never slice.
+            if chunk_len < num_rows - offset && added <= remaining / 4 {
+                self.micro_chunk = false;
+            }
             offset += chunk_len;
         }
+        // Release any 1-RG seed gate after the first batch completes without stopping.
+        self.shared.release_seed();
         Ok(!self.shared.is_stopped())
     }
 }
@@ -7975,6 +8457,11 @@ pub(super) struct LimitedAggregateSink {
     inner: AggregateSink,
     skip: usize,
     fetch: usize,
+    /// When `GROUP BY` is a single integer column and the sole aggregate is
+    /// `COUNT(*)`, Phase 1 uses `GroupCountState` directly (matching
+    /// `GroupCountSink` speed when unfrozen) and Phase 2 counts straight into
+    /// `FastPrimitiveLookup` slots.
+    single_int_count: Option<(usize, IntKeyType)>,
 }
 
 impl LimitedAggregateSink {
@@ -8009,7 +8496,28 @@ impl LimitedAggregateSink {
         {
             return Ok(Ok(None));
         }
-        Ok(Ok(Some(Self { inner, skip, fetch })))
+        let single_int_count = if inner.group_exprs.len() == 1
+            && inner.plan.phys_aggrs.len() == 1
+            && matches!(inner.plan.phys_aggrs[0].kind, PhysAggKind::CountStar)
+            && inner.plan.output_plan.len() == 1
+            && matches!(
+                inner.plan.output_plan[0],
+                OutputAggPlan::Direct { phys_idx: 0 }
+            )
+            && let Some(col) = inner.group_exprs[0].downcast_ref::<Column>()
+            && let Some(gs) = inner.group_schema.as_ref()
+            && let Some(kt) = IntKeyType::from_data_type(gs.field(0).data_type())
+        {
+            Some((col.index(), kt))
+        } else {
+            None
+        };
+        Ok(Ok(Some(Self {
+            inner,
+            skip,
+            fetch,
+            single_int_count,
+        })))
     }
 
     pub(super) fn schema(&self) -> &SchemaRef {
@@ -8097,20 +8605,37 @@ impl LimitedAggregateSink {
         reservation: MemoryReservation,
         spill: Option<SpillContext>,
     ) -> Result<LimitedAggregateWorkerState> {
-        let state = self
-            .inner
-            .new_grouped_state_with_spill(reservation, spill)?;
-        Ok(LimitedAggregateWorkerState {
-            shared,
-            phase: LimitedAggPhase::Collecting {
+        let phase = if let Some((key_col_idx, key_type)) = self.single_int_count {
+            let state = GroupCountState::new_with_spill(key_type, reservation, spill);
+            LimitedAggPhase::CollectingIntCount {
+                state: Box::new(state),
+                key_col_idx,
+            }
+        } else {
+            let state = self
+                .inner
+                .new_grouped_state_with_spill(reservation, spill)?;
+            LimitedAggPhase::Collecting {
                 state: Box::new(state),
                 new_row_indices: Vec::new(),
                 seen_new_ids: Vec::new(),
-            },
+            }
+        };
+        let single_key_col_idx = if self.inner.group_exprs.len() == 1 {
+            self.inner.group_exprs[0]
+                .downcast_ref::<Column>()
+                .map(Column::index)
+        } else {
+            None
+        };
+        Ok(LimitedAggregateWorkerState {
+            shared,
+            phase,
             plan: (*self.inner.plan).clone(),
             group_exprs: self.inner.group_exprs.clone(),
             rebound_group_exprs: self.inner.rebound_group_exprs.clone(),
             needed_columns: self.inner.needed_columns.clone(),
+            single_key_col_idx,
             all_count_star: !self.inner.plan.phys_aggrs.is_empty()
                 && self
                     .inner
@@ -8129,9 +8654,18 @@ impl LimitedAggregateSink {
     ) -> Result<LimitedAggregateCombiner> {
         let sink_spill = spill.clone();
         let frozen_reservation = reservation.new_empty();
-        let unfrozen = self
-            .inner
-            .new_grouped_state_with_spill(reservation, spill)?;
+        let (unfrozen, unfrozen_int_count) =
+            if let Some((_, key_type)) = self.single_int_count {
+                let dummy_res = reservation.new_empty();
+                let gc = GroupCountState::new_with_spill(key_type, reservation, spill);
+                let g = self.inner.new_grouped_state_with_spill(dummy_res, None)?;
+                (g, Some(gc))
+            } else {
+                let g = self
+                    .inner
+                    .new_grouped_state_with_spill(reservation, spill)?;
+                (g, None)
+            };
         Ok(LimitedAggregateCombiner {
             schema: Arc::clone(&self.inner.schema),
             group_schema: Arc::clone(
@@ -8154,6 +8688,7 @@ impl LimitedAggregateSink {
             shared,
             sink_spill,
             unfrozen,
+            unfrozen_int_count,
             frozen_accs: None,
             frozen_reservation,
             frozen_has_updates: false,
@@ -8183,184 +8718,609 @@ impl LimitedAggregateSink {
     }
 }
 
-enum FastFirstKeyFilter {
-    Int64 { values: Vec<i64>, has_null: bool },
-    Int32 { values: Vec<i32>, has_null: bool },
-    UInt64 { values: Vec<u64>, has_null: bool },
-    UInt32 { values: Vec<u32>, has_null: bool },
+const EMPTY_SLOT: u16 = u16::MAX;
+const MAX_DENSE_LUT_SPAN: i128 = 65_535;
+
+#[inline]
+fn hash_i64_fast(v: i64) -> usize {
+    ((v as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize
 }
 
-impl FastFirstKeyFilter {
-    fn try_new(col0: &ArrayRef, num_groups: usize) -> Option<Self> {
-        if num_groups == 0 || num_groups > 64 {
-            return None;
+#[inline]
+fn hash_i128_fast(v: i128) -> usize {
+    let lo = v as u64;
+    let hi = (v >> 64) as u64;
+    ((lo ^ hi.wrapping_mul(0x9e37_79b9_7f4a_7c15)).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+        >> 32) as usize
+}
+
+enum FastPrimTable {
+    /// Dense direct lookup table for small ranges (`max - min <= 65_535`, e.g.
+    /// `Int8`, `UInt8`, `Int16`, `UInt16`, `Date32`, narrow `Int32`/`Int64`).
+    DenseLut {
+        min: i128,
+        lut: Vec<u16>,
+        null_slot: Option<u16>,
+    },
+    /// L1-cache-resident flat open-addressed table for 64-bit-representable primitives.
+    FlatHash64 {
+        keys: Vec<i64>,
+        slots: Vec<u16>,
+        mask: usize,
+        null_slot: Option<u16>,
+    },
+    /// Flat open-addressed table for `UInt64` and `Decimal128`.
+    FlatHash128 {
+        keys: Vec<i128>,
+        slots: Vec<u16>,
+        mask: usize,
+        null_slot: Option<u16>,
+    },
+}
+
+impl FastPrimTable {
+    fn from_pairs(pairs: &[(i128, u16)], null_slot: Option<u16>, wide_128: bool) -> Self {
+        if let (Some(&min), Some(&max)) = (
+            pairs.iter().map(|(v, _)| v).min(),
+            pairs.iter().map(|(v, _)| v).max(),
+        ) && let Some(span) = max.checked_sub(min)
+            && span <= MAX_DENSE_LUT_SPAN
+        {
+            let mut lut = vec![EMPTY_SLOT; (span as usize) + 1];
+            for &(v, slot) in pairs {
+                let idx = (v - min) as usize;
+                if lut[idx] == EMPTY_SLOT {
+                    lut[idx] = slot;
+                }
+            }
+            return Self::DenseLut {
+                min,
+                lut,
+                null_slot,
+            };
         }
-        match col0.data_type() {
-            DataType::Int64 => {
-                let arr = col0.as_any().downcast_ref::<Int64Array>()?;
-                let mut values = Vec::with_capacity(arr.len());
-                let mut has_null = false;
-                for i in 0..arr.len() {
-                    if arr.is_null(i) {
-                        has_null = true;
-                    } else {
-                        let v = arr.value(i);
-                        if !values.contains(&v) {
-                            values.push(v);
-                        }
+
+        let cap = pairs.len().saturating_mul(2).next_power_of_two().max(8);
+        let mask = cap - 1;
+        if wide_128 {
+            let mut keys = vec![0i128; cap];
+            let mut slots = vec![EMPTY_SLOT; cap];
+            for &(v, slot) in pairs {
+                let mut pos = hash_i128_fast(v) & mask;
+                loop {
+                    if slots[pos] == EMPTY_SLOT {
+                        keys[pos] = v;
+                        slots[pos] = slot;
+                        break;
                     }
-                }
-                Some(Self::Int64 { values, has_null })
-            }
-            DataType::Int32 => {
-                let arr = col0.as_any().downcast_ref::<Int32Array>()?;
-                let mut values = Vec::with_capacity(arr.len());
-                let mut has_null = false;
-                for i in 0..arr.len() {
-                    if arr.is_null(i) {
-                        has_null = true;
-                    } else {
-                        let v = arr.value(i);
-                        if !values.contains(&v) {
-                            values.push(v);
-                        }
+                    if keys[pos] == v {
+                        break;
                     }
+                    pos = (pos + 1) & mask;
                 }
-                Some(Self::Int32 { values, has_null })
             }
-            DataType::UInt64 => {
-                let arr = col0.as_any().downcast_ref::<UInt64Array>()?;
-                let mut values = Vec::with_capacity(arr.len());
-                let mut has_null = false;
-                for i in 0..arr.len() {
-                    if arr.is_null(i) {
-                        has_null = true;
-                    } else {
-                        let v = arr.value(i);
-                        if !values.contains(&v) {
-                            values.push(v);
-                        }
+            Self::FlatHash128 {
+                keys,
+                slots,
+                mask,
+                null_slot,
+            }
+        } else {
+            let mut keys = vec![0i64; cap];
+            let mut slots = vec![EMPTY_SLOT; cap];
+            for &(v, slot) in pairs {
+                let k = v as i64;
+                let mut pos = hash_i64_fast(k) & mask;
+                loop {
+                    if slots[pos] == EMPTY_SLOT {
+                        keys[pos] = k;
+                        slots[pos] = slot;
+                        break;
                     }
-                }
-                Some(Self::UInt64 { values, has_null })
-            }
-            DataType::UInt32 => {
-                let arr = col0.as_any().downcast_ref::<UInt32Array>()?;
-                let mut values = Vec::with_capacity(arr.len());
-                let mut has_null = false;
-                for i in 0..arr.len() {
-                    if arr.is_null(i) {
-                        has_null = true;
-                    } else {
-                        let v = arr.value(i);
-                        if !values.contains(&v) {
-                            values.push(v);
-                        }
+                    if keys[pos] == k {
+                        break;
                     }
+                    pos = (pos + 1) & mask;
                 }
-                Some(Self::UInt32 { values, has_null })
             }
-            _ => None,
+            Self::FlatHash64 {
+                keys,
+                slots,
+                mask,
+                null_slot,
+            }
         }
     }
 
-    fn filter_matching_rows(&self, col0: &ArrayRef, out_rows: &mut Vec<u32>) -> bool {
-        out_rows.clear();
+    fn memory_size(&self) -> usize {
         match self {
-            Self::Int64 { values, has_null } => {
-                let Some(arr) = col0.as_any().downcast_ref::<Int64Array>() else {
-                    return false;
-                };
-                let slice = arr.values().as_ref();
-                if arr.null_count() == 0 {
-                    for (i, &v) in slice.iter().enumerate() {
-                        if values.contains(&v) {
-                            out_rows.push(i as u32);
-                        }
-                    }
-                } else {
-                    for (i, &v) in slice.iter().enumerate() {
-                        if arr.is_null(i) {
-                            if *has_null {
-                                out_rows.push(i as u32);
-                            }
-                        } else if values.contains(&v) {
-                            out_rows.push(i as u32);
-                        }
-                    }
-                }
-            }
-            Self::Int32 { values, has_null } => {
-                let Some(arr) = col0.as_any().downcast_ref::<Int32Array>() else {
-                    return false;
-                };
-                let slice = arr.values().as_ref();
-                if arr.null_count() == 0 {
-                    for (i, &v) in slice.iter().enumerate() {
-                        if values.contains(&v) {
-                            out_rows.push(i as u32);
-                        }
-                    }
-                } else {
-                    for (i, &v) in slice.iter().enumerate() {
-                        if arr.is_null(i) {
-                            if *has_null {
-                                out_rows.push(i as u32);
-                            }
-                        } else if values.contains(&v) {
-                            out_rows.push(i as u32);
-                        }
-                    }
-                }
-            }
-            Self::UInt64 { values, has_null } => {
-                let Some(arr) = col0.as_any().downcast_ref::<UInt64Array>() else {
-                    return false;
-                };
-                let slice = arr.values().as_ref();
-                if arr.null_count() == 0 {
-                    for (i, &v) in slice.iter().enumerate() {
-                        if values.contains(&v) {
-                            out_rows.push(i as u32);
-                        }
-                    }
-                } else {
-                    for (i, &v) in slice.iter().enumerate() {
-                        if arr.is_null(i) {
-                            if *has_null {
-                                out_rows.push(i as u32);
-                            }
-                        } else if values.contains(&v) {
-                            out_rows.push(i as u32);
-                        }
-                    }
-                }
-            }
-            Self::UInt32 { values, has_null } => {
-                let Some(arr) = col0.as_any().downcast_ref::<UInt32Array>() else {
-                    return false;
-                };
-                let slice = arr.values().as_ref();
-                if arr.null_count() == 0 {
-                    for (i, &v) in slice.iter().enumerate() {
-                        if values.contains(&v) {
-                            out_rows.push(i as u32);
-                        }
-                    }
-                } else {
-                    for (i, &v) in slice.iter().enumerate() {
-                        if arr.is_null(i) {
-                            if *has_null {
-                                out_rows.push(i as u32);
-                            }
-                        } else if values.contains(&v) {
-                            out_rows.push(i as u32);
-                        }
-                    }
-                }
-            }
+            Self::DenseLut { lut, .. } => lut.capacity().saturating_mul(size_of::<u16>()),
+            Self::FlatHash64 { keys, slots, .. } => keys
+                .capacity()
+                .saturating_mul(size_of::<i64>())
+                .saturating_add(slots.capacity().saturating_mul(size_of::<u16>())),
+            Self::FlatHash128 { keys, slots, .. } => keys
+                .capacity()
+                .saturating_mul(size_of::<i128>())
+                .saturating_add(slots.capacity().saturating_mul(size_of::<u16>())),
         }
-        true
+    }
+
+    #[inline]
+    fn null_slot(&self) -> Option<u16> {
+        match self {
+            Self::DenseLut { null_slot, .. }
+            | Self::FlatHash64 { null_slot, .. }
+            | Self::FlatHash128 { null_slot, .. } => *null_slot,
+        }
+    }
+
+    #[inline]
+    fn lookup_i64(&self, v: i64) -> u16 {
+        match self {
+            Self::DenseLut { min, lut, .. } => {
+                let diff = (v as i128).wrapping_sub(*min);
+                if diff >= 0 && (diff as usize) < lut.len() {
+                    unsafe { *lut.get_unchecked(diff as usize) }
+                } else {
+                    EMPTY_SLOT
+                }
+            }
+            Self::FlatHash64 {
+                keys, slots, mask, ..
+            } => {
+                let mut pos = hash_i64_fast(v) & *mask;
+                loop {
+                    let s = unsafe { *slots.get_unchecked(pos) };
+                    if s == EMPTY_SLOT {
+                        return EMPTY_SLOT;
+                    }
+                    if unsafe { *keys.get_unchecked(pos) } == v {
+                        return s;
+                    }
+                    pos = (pos + 1) & *mask;
+                }
+            }
+            Self::FlatHash128 { .. } => self.lookup_i128(v as i128),
+        }
+    }
+
+    #[inline]
+    fn lookup_i128(&self, v: i128) -> u16 {
+        match self {
+            Self::DenseLut { min, lut, .. } => {
+                let diff = v.wrapping_sub(*min);
+                if diff >= 0 && (diff as usize) < lut.len() {
+                    unsafe { *lut.get_unchecked(diff as usize) }
+                } else {
+                    EMPTY_SLOT
+                }
+            }
+            Self::FlatHash128 {
+                keys, slots, mask, ..
+            } => {
+                let mut pos = hash_i128_fast(v) & *mask;
+                loop {
+                    let s = unsafe { *slots.get_unchecked(pos) };
+                    if s == EMPTY_SLOT {
+                        return EMPTY_SLOT;
+                    }
+                    if unsafe { *keys.get_unchecked(pos) } == v {
+                        return s;
+                    }
+                    pos = (pos + 1) & *mask;
+                }
+            }
+            Self::FlatHash64 { .. } => self.lookup_i64(v as i64),
+        }
+    }
+}
+
+/// Fast O(1) lookup table for primitive integer, date, time, timestamp,
+/// duration, and decimal128 group keys (`num_groups <= 4096`).
+/// Used both as a direct value->slot map for single-column frozen keys (no
+/// `RowConverter` or `HashMap<Vec<u8>>`) and as a first-column pre-filter for
+/// multi-column frozen keys.
+struct FastPrimitiveLookup {
+    data_type: DataType,
+    table: FastPrimTable,
+}
+
+trait PrimLookupVal: Copy {
+    fn to_i64(self) -> i64;
+    fn to_i128(self) -> i128;
+}
+
+impl PrimLookupVal for i64 {
+    #[inline]
+    fn to_i64(self) -> i64 {
+        self
+    }
+
+    #[inline]
+    fn to_i128(self) -> i128 {
+        self as i128
+    }
+}
+
+impl PrimLookupVal for i128 {
+    #[inline]
+    fn to_i64(self) -> i64 {
+        self as i64
+    }
+
+    #[inline]
+    fn to_i128(self) -> i128 {
+        self
+    }
+}
+
+macro_rules! dispatch_prim_array {
+    ($col:expr, $dt:expr, $arr:ident, $to_val:ident, $wide:ident => $body:expr) => {
+        match $dt {
+            DataType::Int8 => {
+                let $arr = $col.as_any().downcast_ref::<PrimitiveArray<Int8Type>>()?;
+                let $to_val = |v: i8| v as i64;
+                let $wide = false;
+                $body
+            }
+            DataType::UInt8 => {
+                let $arr = $col.as_any().downcast_ref::<PrimitiveArray<UInt8Type>>()?;
+                let $to_val = |v: u8| v as i64;
+                let $wide = false;
+                $body
+            }
+            DataType::Int16 => {
+                let $arr = $col.as_any().downcast_ref::<PrimitiveArray<Int16Type>>()?;
+                let $to_val = |v: i16| v as i64;
+                let $wide = false;
+                $body
+            }
+            DataType::UInt16 => {
+                let $arr = $col.as_any().downcast_ref::<PrimitiveArray<UInt16Type>>()?;
+                let $to_val = |v: u16| v as i64;
+                let $wide = false;
+                $body
+            }
+            DataType::Int32 => {
+                let $arr = $col.as_any().downcast_ref::<PrimitiveArray<Int32Type>>()?;
+                let $to_val = |v: i32| v as i64;
+                let $wide = false;
+                $body
+            }
+            DataType::UInt32 => {
+                let $arr = $col.as_any().downcast_ref::<PrimitiveArray<UInt32Type>>()?;
+                let $to_val = |v: u32| v as i64;
+                let $wide = false;
+                $body
+            }
+            DataType::Int64 => {
+                let $arr = $col.as_any().downcast_ref::<PrimitiveArray<Int64Type>>()?;
+                let $to_val = |v: i64| v;
+                let $wide = false;
+                $body
+            }
+            DataType::Date32 => {
+                let $arr = $col.as_any().downcast_ref::<PrimitiveArray<Date32Type>>()?;
+                let $to_val = |v: i32| v as i64;
+                let $wide = false;
+                $body
+            }
+            DataType::Date64 => {
+                let $arr = $col.as_any().downcast_ref::<PrimitiveArray<Date64Type>>()?;
+                let $to_val = |v: i64| v;
+                let $wide = false;
+                $body
+            }
+            DataType::Time32(TimeUnit::Second) => {
+                let $arr = $col
+                    .as_any()
+                    .downcast_ref::<PrimitiveArray<Time32SecondType>>()?;
+                let $to_val = |v: i32| v as i64;
+                let $wide = false;
+                $body
+            }
+            DataType::Time32(TimeUnit::Millisecond) => {
+                let $arr = $col
+                    .as_any()
+                    .downcast_ref::<PrimitiveArray<Time32MillisecondType>>()?;
+                let $to_val = |v: i32| v as i64;
+                let $wide = false;
+                $body
+            }
+            DataType::Time64(TimeUnit::Microsecond) => {
+                let $arr = $col
+                    .as_any()
+                    .downcast_ref::<PrimitiveArray<Time64MicrosecondType>>()?;
+                let $to_val = |v: i64| v;
+                let $wide = false;
+                $body
+            }
+            DataType::Time64(TimeUnit::Nanosecond) => {
+                let $arr = $col
+                    .as_any()
+                    .downcast_ref::<PrimitiveArray<Time64NanosecondType>>()?;
+                let $to_val = |v: i64| v;
+                let $wide = false;
+                $body
+            }
+            DataType::Timestamp(TimeUnit::Second, _) => {
+                let $arr = $col
+                    .as_any()
+                    .downcast_ref::<PrimitiveArray<TimestampSecondType>>()?;
+                let $to_val = |v: i64| v;
+                let $wide = false;
+                $body
+            }
+            DataType::Timestamp(TimeUnit::Millisecond, _) => {
+                let $arr = $col
+                    .as_any()
+                    .downcast_ref::<PrimitiveArray<TimestampMillisecondType>>()?;
+                let $to_val = |v: i64| v;
+                let $wide = false;
+                $body
+            }
+            DataType::Timestamp(TimeUnit::Microsecond, _) => {
+                let $arr = $col
+                    .as_any()
+                    .downcast_ref::<PrimitiveArray<TimestampMicrosecondType>>()?;
+                let $to_val = |v: i64| v;
+                let $wide = false;
+                $body
+            }
+            DataType::Timestamp(TimeUnit::Nanosecond, _) => {
+                let $arr = $col
+                    .as_any()
+                    .downcast_ref::<PrimitiveArray<TimestampNanosecondType>>()?;
+                let $to_val = |v: i64| v;
+                let $wide = false;
+                $body
+            }
+            DataType::Duration(TimeUnit::Second) => {
+                let $arr = $col
+                    .as_any()
+                    .downcast_ref::<PrimitiveArray<DurationSecondType>>()?;
+                let $to_val = |v: i64| v;
+                let $wide = false;
+                $body
+            }
+            DataType::Duration(TimeUnit::Millisecond) => {
+                let $arr = $col
+                    .as_any()
+                    .downcast_ref::<PrimitiveArray<DurationMillisecondType>>()?;
+                let $to_val = |v: i64| v;
+                let $wide = false;
+                $body
+            }
+            DataType::Duration(TimeUnit::Microsecond) => {
+                let $arr = $col
+                    .as_any()
+                    .downcast_ref::<PrimitiveArray<DurationMicrosecondType>>()?;
+                let $to_val = |v: i64| v;
+                let $wide = false;
+                $body
+            }
+            DataType::Duration(TimeUnit::Nanosecond) => {
+                let $arr = $col
+                    .as_any()
+                    .downcast_ref::<PrimitiveArray<DurationNanosecondType>>()?;
+                let $to_val = |v: i64| v;
+                let $wide = false;
+                $body
+            }
+            DataType::UInt64 => {
+                let $arr = $col.as_any().downcast_ref::<PrimitiveArray<UInt64Type>>()?;
+                let $to_val = |v: u64| v as i128;
+                let $wide = true;
+                $body
+            }
+            DataType::Decimal128(_, _) => {
+                let $arr = $col
+                    .as_any()
+                    .downcast_ref::<PrimitiveArray<Decimal128Type>>()?;
+                let $to_val = |v: i128| v;
+                let $wide = true;
+                $body
+            }
+            _ => return None,
+        }
+    };
+}
+
+impl FastPrimitiveLookup {
+    fn try_new(col0: &ArrayRef, num_groups: usize) -> Option<Self> {
+        if num_groups == 0 || num_groups >= EMPTY_SLOT as usize {
+            return None;
+        }
+        let dt = col0.data_type().clone();
+        let mut pairs: Vec<(i128, u16)> = Vec::with_capacity(num_groups);
+        let mut null_slot: Option<u16> = None;
+        let wide_128: bool = dispatch_prim_array!(col0, &dt, arr, to_val, wide => {
+            for i in 0..arr.len() {
+                if arr.is_null(i) {
+                    if null_slot.is_none() {
+                        null_slot = Some(i as u16);
+                    }
+                } else {
+                    pairs.push((to_val(arr.value(i)).to_i128(), i as u16));
+                }
+            }
+            wide
+        });
+        let table = FastPrimTable::from_pairs(&pairs, null_slot, wide_128);
+        Some(Self {
+            data_type: dt,
+            table,
+        })
+    }
+
+    fn memory_size(&self) -> usize {
+        self.table.memory_size()
+    }
+
+    /// Increment `counts[slot] += 1` directly in place for single-column
+    /// `COUNT(*)` frozen aggregation. Returns `Some(any_matched)` on type match.
+    fn count_into_slots(&self, col0: &ArrayRef, counts: &mut [i64]) -> Option<bool> {
+        let null_slot = self.table.null_slot();
+        let mut any = false;
+        dispatch_prim_array!(col0, &self.data_type, arr, to_val, wide => {
+            let vals = arr.values().as_ref();
+            if !wide {
+                if arr.null_count() == 0 {
+                    for &v in vals {
+                        let s = self.table.lookup_i64(to_val(v).to_i64());
+                        if s != EMPTY_SLOT {
+                            // SAFETY: `s < num_groups <= counts.len()`.
+                            unsafe { *counts.get_unchecked_mut(s as usize) += 1 };
+                            any = true;
+                        }
+                    }
+                } else {
+                    for (i, &v) in vals.iter().enumerate() {
+                        let s = if arr.is_null(i) {
+                            null_slot.unwrap_or(EMPTY_SLOT)
+                        } else {
+                            self.table.lookup_i64(to_val(v).to_i64())
+                        };
+                        if s != EMPTY_SLOT {
+                            unsafe { *counts.get_unchecked_mut(s as usize) += 1 };
+                            any = true;
+                        }
+                    }
+                }
+            } else if arr.null_count() == 0 {
+                for &v in vals {
+                    let s = self.table.lookup_i128(to_val(v).to_i128());
+                    if s != EMPTY_SLOT {
+                        unsafe { *counts.get_unchecked_mut(s as usize) += 1 };
+                        any = true;
+                    }
+                }
+            } else {
+                for (i, &v) in vals.iter().enumerate() {
+                    let s = if arr.is_null(i) {
+                        null_slot.unwrap_or(EMPTY_SLOT)
+                    } else {
+                        self.table.lookup_i128(to_val(v).to_i128())
+                    };
+                    if s != EMPTY_SLOT {
+                        unsafe { *counts.get_unchecked_mut(s as usize) += 1 };
+                        any = true;
+                    }
+                }
+            }
+            Some(any)
+        })
+    }
+
+    /// Populate `(matched_rows, matched_groups)` directly for single-column
+    /// primitive keys without `RowConverter` or `HashMap<Vec<u8>>`.
+    fn match_slots(
+        &self,
+        col0: &ArrayRef,
+        matched_rows: &mut Vec<u32>,
+        matched_groups: &mut Vec<usize>,
+    ) -> Option<()> {
+        matched_rows.clear();
+        matched_groups.clear();
+        let null_slot = self.table.null_slot();
+        dispatch_prim_array!(col0, &self.data_type, arr, to_val, wide => {
+            let vals = arr.values().as_ref();
+            if !wide {
+                if arr.null_count() == 0 {
+                    for (i, &v) in vals.iter().enumerate() {
+                        let s = self.table.lookup_i64(to_val(v).to_i64());
+                        if s != EMPTY_SLOT {
+                            matched_rows.push(i as u32);
+                            matched_groups.push(s as usize);
+                        }
+                    }
+                } else {
+                    for (i, &v) in vals.iter().enumerate() {
+                        let s = if arr.is_null(i) {
+                            null_slot.unwrap_or(EMPTY_SLOT)
+                        } else {
+                            self.table.lookup_i64(to_val(v).to_i64())
+                        };
+                        if s != EMPTY_SLOT {
+                            matched_rows.push(i as u32);
+                            matched_groups.push(s as usize);
+                        }
+                    }
+                }
+            } else if arr.null_count() == 0 {
+                for (i, &v) in vals.iter().enumerate() {
+                    let s = self.table.lookup_i128(to_val(v).to_i128());
+                    if s != EMPTY_SLOT {
+                        matched_rows.push(i as u32);
+                        matched_groups.push(s as usize);
+                    }
+                }
+            } else {
+                for (i, &v) in vals.iter().enumerate() {
+                    let s = if arr.is_null(i) {
+                        null_slot.unwrap_or(EMPTY_SLOT)
+                    } else {
+                        self.table.lookup_i128(to_val(v).to_i128())
+                    };
+                    if s != EMPTY_SLOT {
+                        matched_rows.push(i as u32);
+                        matched_groups.push(s as usize);
+                    }
+                }
+            }
+            Some(())
+        })
+    }
+
+    /// Filter candidate row indices for multi-column frozen keys based on
+    /// column 0 membership.
+    fn filter_matching_rows(
+        &self,
+        col0: &ArrayRef,
+        out_rows: &mut Vec<u32>,
+    ) -> Option<()> {
+        out_rows.clear();
+        let has_null = self.table.null_slot().is_some();
+        dispatch_prim_array!(col0, &self.data_type, arr, to_val, wide => {
+            let vals = arr.values().as_ref();
+            if !wide {
+                if arr.null_count() == 0 {
+                    for (i, &v) in vals.iter().enumerate() {
+                        if self.table.lookup_i64(to_val(v).to_i64()) != EMPTY_SLOT {
+                            out_rows.push(i as u32);
+                        }
+                    }
+                } else {
+                    for (i, &v) in vals.iter().enumerate() {
+                        if arr.is_null(i) {
+                            if has_null {
+                                out_rows.push(i as u32);
+                            }
+                        } else if self.table.lookup_i64(to_val(v).to_i64()) != EMPTY_SLOT {
+                            out_rows.push(i as u32);
+                        }
+                    }
+                }
+            } else if arr.null_count() == 0 {
+                for (i, &v) in vals.iter().enumerate() {
+                    if self.table.lookup_i128(to_val(v).to_i128()) != EMPTY_SLOT {
+                        out_rows.push(i as u32);
+                    }
+                }
+            } else {
+                for (i, &v) in vals.iter().enumerate() {
+                    if arr.is_null(i) {
+                        if has_null {
+                            out_rows.push(i as u32);
+                        }
+                    } else if self.table.lookup_i128(to_val(v).to_i128()) != EMPTY_SLOT {
+                        out_rows.push(i as u32);
+                    }
+                }
+            }
+            Some(())
+        })
     }
 }
 
@@ -8368,7 +9328,8 @@ pub(super) struct FrozenKeySet {
     key_arrays: Vec<ArrayRef>,
     row_converter: RowConverter,
     key_to_slot: HashMap<Vec<u8>, usize>,
-    fast_first_key: Option<FastFirstKeyFilter>,
+    fast_first_key: Option<FastPrimitiveLookup>,
+    is_single_col: bool,
     num_groups: usize,
 }
 
@@ -8392,14 +9353,16 @@ impl FrozenKeySet {
         for (slot, row) in rows.iter().enumerate() {
             key_to_slot.insert(row.as_ref().to_vec(), slot);
         }
+        let is_single_col = group_schema.fields().len() == 1;
         let fast_first_key = key_arrays
             .first()
-            .and_then(|c0| FastFirstKeyFilter::try_new(c0, num_groups));
+            .and_then(|c0| FastPrimitiveLookup::try_new(c0, num_groups));
         Ok(Self {
             key_arrays,
             row_converter,
             key_to_slot,
             fast_first_key,
+            is_single_col,
             num_groups,
         })
     }
@@ -8411,7 +9374,13 @@ impl FrozenKeySet {
             .iter()
             .map(|(k, _)| k.capacity().saturating_add(size_of::<(Vec<u8>, usize)>()))
             .fold(0usize, usize::saturating_add);
-        key_bytes.saturating_add(map_bytes)
+        let fast_bytes = self
+            .fast_first_key
+            .as_ref()
+            .map_or(0, FastPrimitiveLookup::memory_size);
+        key_bytes
+            .saturating_add(map_bytes)
+            .saturating_add(fast_bytes)
     }
 
     fn match_key_columns(
@@ -8426,6 +9395,14 @@ impl FrozenKeySet {
         if num_rows == 0 {
             return Ok(());
         }
+        if self.is_single_col
+            && let Some(fast) = &self.fast_first_key
+            && fast
+                .match_slots(&key_cols[0], matched_rows, matched_groups)
+                .is_some()
+        {
+            return Ok(());
+        }
         let rows = self.row_converter.convert_columns(key_cols)?;
         for (row_idx, row) in rows.iter().enumerate() {
             if let Some(&slot) = self.key_to_slot.get(row.as_ref()) {
@@ -8434,6 +9411,17 @@ impl FrozenKeySet {
             }
         }
         Ok(())
+    }
+
+    fn count_single_col_into_slots(
+        &self,
+        col0: &ArrayRef,
+        counts: &mut [i64],
+    ) -> Option<bool> {
+        if !self.is_single_col {
+            return None;
+        }
+        self.fast_first_key.as_ref()?.count_into_slots(col0, counts)
     }
 
     fn match_batch(
@@ -8451,7 +9439,14 @@ impl FrozenKeySet {
         }
         if let Some(fast) = &self.fast_first_key {
             let col0 = group_exprs[0].evaluate(batch)?;
-            if fast.filter_matching_rows(&col0, cand_rows) {
+            if self.is_single_col
+                && fast
+                    .match_slots(&col0, matched_rows, matched_groups)
+                    .is_some()
+            {
+                return Ok(());
+            }
+            if fast.filter_matching_rows(&col0, cand_rows).is_some() {
                 if cand_rows.is_empty() {
                     return Ok(());
                 }
@@ -8719,6 +9714,10 @@ enum LimitedAggPhase {
         new_row_indices: Vec<u32>,
         seen_new_ids: Vec<bool>,
     },
+    CollectingIntCount {
+        state: Box<GroupCountState>,
+        key_col_idx: usize,
+    },
     Frozen(Box<FrozenWorkerState>),
 }
 
@@ -8729,6 +9728,7 @@ pub(super) struct LimitedAggregateWorkerState {
     group_exprs: Vec<Arc<dyn PhysicalExpr>>,
     rebound_group_exprs: Vec<Arc<dyn PhysicalExpr>>,
     needed_columns: Vec<usize>,
+    single_key_col_idx: Option<usize>,
     all_count_star: bool,
 }
 
@@ -8977,6 +9977,36 @@ impl LimitedAggregateWorkerState {
         Ok(())
     }
 
+    fn transition_int_count_to_frozen(
+        &mut self,
+        frozen: &Arc<FrozenKeySet>,
+        mut state: Box<GroupCountState>,
+    ) -> Result<()> {
+        let fw_res = state.reservation_new_empty();
+        let mut fw = self.build_frozen_worker(Arc::clone(frozen), fw_res)?;
+        if !state.is_empty_in_memory() {
+            let (partial, _) = state.drain_to_partial_batch()?;
+            merge_partial_batch_into_frozen(
+                frozen,
+                &partial,
+                1,
+                &[1],
+                fw.count_star_idx,
+                &mut fw.accumulators,
+                &mut fw.has_any_update,
+                &mut fw.matched_rows,
+                &mut fw.matched_groups,
+            )?;
+        }
+        if let Some((radix, spill, radix_res)) = state.take_radix_and_reservation() {
+            fw.deferred_radix = Some((radix, spill, radix_res));
+        }
+        drop(state);
+        fw.update_reservation()?;
+        self.phase = LimitedAggPhase::Frozen(Box::new(fw));
+        Ok(())
+    }
+
     pub(super) fn add_view_spillable(
         &mut self,
         view: &BatchView,
@@ -8985,22 +10015,62 @@ impl LimitedAggregateWorkerState {
         if view.is_empty() {
             return Ok(());
         }
-        // Transition Collecting -> Frozen as soon as another worker freezes the key set.
-        if let LimitedAggPhase::Collecting { state, .. } = &self.phase
+        // Transition Collecting / CollectingIntCount -> Frozen as soon as another worker freezes.
+        if !matches!(self.phase, LimitedAggPhase::Frozen(_))
             && let Some(frozen) = self.shared.get_frozen().cloned()
         {
-            let placeholder_res = state.reservation.new_empty();
+            let placeholder_res = match &self.phase {
+                LimitedAggPhase::Collecting { state, .. } => {
+                    state.reservation.new_empty()
+                }
+                LimitedAggPhase::CollectingIntCount { state, .. } => {
+                    state.reservation_new_empty()
+                }
+                LimitedAggPhase::Frozen(_) => unreachable!(),
+            };
             let placeholder = LimitedAggPhase::Frozen(Box::new(
                 self.build_frozen_worker(Arc::clone(&frozen), placeholder_res)?,
             ));
             let old = std::mem::replace(&mut self.phase, placeholder);
-            if let LimitedAggPhase::Collecting { state, .. } = old {
-                self.transition_to_frozen(&frozen, state)?;
+            match old {
+                LimitedAggPhase::Collecting { state, .. } => {
+                    self.transition_to_frozen(&frozen, state)?;
+                }
+                LimitedAggPhase::CollectingIntCount { state, .. } => {
+                    self.transition_int_count_to_frozen(&frozen, state)?;
+                }
+                LimitedAggPhase::Frozen(_) => unreachable!(),
             }
         }
 
         match &mut self.phase {
             LimitedAggPhase::Frozen(fw) => {
+                // Direct in-place primitive slot counting for single-column
+                // `COUNT(*)`: zero RowConverter, zero HashMap<Vec<u8>>, zero
+                // matched_rows/take allocations!
+                if self.all_count_star
+                    && fw.accumulators.len() == 1
+                    && let Some(key_col_idx) = self.single_key_col_idx
+                    && fw.frozen.is_single_col
+                    && fw.frozen.fast_first_key.is_some()
+                {
+                    let col0 = if view.is_all() {
+                        Arc::clone(view.batch().column(key_col_idx))
+                    } else {
+                        let compact = view.materialize_columns(&[key_col_idx])?;
+                        Arc::clone(compact.column(0))
+                    };
+                    if let FastGroupsAccumulator::CountStar { counts } =
+                        &mut fw.accumulators[0]
+                        && let Some(any) =
+                            fw.frozen.count_single_col_into_slots(&col0, counts)
+                    {
+                        if any {
+                            fw.has_any_update = true;
+                        }
+                        return Ok(());
+                    }
+                }
                 let (batch, rebound) = if view.is_all() {
                     (view.batch().clone(), false)
                 } else {
@@ -9037,18 +10107,106 @@ impl LimitedAggregateWorkerState {
                     fw.update_reservation()?;
                     return Ok(());
                 }
-                let take_idx = UInt32Array::from(fw.matched_rows.clone());
-                let taken = take_record_batch(&batch, &take_idx)?;
                 let args_iter = if rebound {
                     &mut fw.rebound_aggr_args
                 } else {
                     &mut fw.aggr_args
                 };
                 let n = fw.frozen.num_groups;
+                let mut taken_opt: Option<RecordBatch> = None;
                 for (acc, args) in fw.accumulators.iter_mut().zip(args_iter.iter_mut()) {
-                    acc.update_dense(&taken, rebound, args, &fw.matched_groups, n, n)?;
+                    if acc.try_update_indexed(
+                        &batch,
+                        rebound,
+                        args,
+                        &fw.matched_rows,
+                        &fw.matched_groups,
+                    )? {
+                        continue;
+                    }
+                    let taken = match taken_opt.as_ref() {
+                        Some(t) => t,
+                        None => {
+                            let take_idx = UInt32Array::from(fw.matched_rows.clone());
+                            let t = take_record_batch(&batch, &take_idx)?;
+                            taken_opt.insert(t)
+                        }
+                    };
+                    acc.update_dense(taken, rebound, args, &fw.matched_groups, n, n)?;
                 }
                 fw.update_reservation()?;
+                Ok(())
+            }
+            LimitedAggPhase::CollectingIntCount { state, key_col_idx } => {
+                let col_idx = *key_col_idx;
+                let prev_len = state.in_memory_len();
+                if view.is_all() {
+                    state.add_column_spillable(view.batch().column(col_idx), tx)?;
+                } else {
+                    state.add_view_spillable(view, col_idx, tx)?;
+                }
+                let new_len = state.in_memory_len();
+                let mut newly_frozen: Option<Arc<FrozenKeySet>> = None;
+                if self.shared.get_frozen().is_none() {
+                    if new_len >= self.shared.target {
+                        let (partial, hashes) = state.drain_to_partial_batch()?;
+                        let target_keys =
+                            vec![partial.column(0).slice(0, self.shared.target)];
+                        if let Some(frozen) =
+                            self.shared.try_install_frozen(target_keys)?
+                        {
+                            let fw_res = state.reservation_new_empty();
+                            let mut fw = build_frozen_worker(
+                                &self.plan,
+                                &self.group_exprs,
+                                &self.rebound_group_exprs,
+                                Arc::clone(&frozen),
+                                fw_res,
+                            )?;
+                            merge_partial_batch_into_frozen(
+                                &frozen,
+                                &partial,
+                                1,
+                                &[1],
+                                fw.count_star_idx,
+                                &mut fw.accumulators,
+                                &mut fw.has_any_update,
+                                &mut fw.matched_rows,
+                                &mut fw.matched_groups,
+                            )?;
+                            if let Some((radix, spill, radix_res)) =
+                                state.take_radix_and_reservation()
+                            {
+                                fw.deferred_radix = Some((radix, spill, radix_res));
+                            }
+                            fw.update_reservation()?;
+                            self.phase = LimitedAggPhase::Frozen(Box::new(fw));
+                            return Ok(());
+                        }
+                        return state.push_partial_to_radix(partial, &hashes, tx);
+                    } else if new_len > prev_len {
+                        let keys = state.export_keys();
+                        newly_frozen = self.shared.report_candidate_keys(&[keys])?;
+                    }
+                } else {
+                    newly_frozen = self.shared.get_frozen().cloned();
+                }
+
+                if let Some(frozen) = newly_frozen {
+                    let placeholder_res = state.reservation_new_empty();
+                    let placeholder =
+                        LimitedAggPhase::Frozen(Box::new(build_frozen_worker(
+                            &self.plan,
+                            &self.group_exprs,
+                            &self.rebound_group_exprs,
+                            Arc::clone(&frozen),
+                            placeholder_res,
+                        )?));
+                    let old = std::mem::replace(&mut self.phase, placeholder);
+                    if let LimitedAggPhase::CollectingIntCount { state, .. } = old {
+                        self.transition_int_count_to_frozen(&frozen, state)?;
+                    }
+                }
                 Ok(())
             }
             LimitedAggPhase::Collecting {
@@ -9224,6 +10382,7 @@ pub(super) struct LimitedAggregateCombiner {
     shared: Arc<SharedFrozenGroups>,
     sink_spill: Option<SpillContext>,
     unfrozen: GroupedState,
+    unfrozen_int_count: Option<GroupCountState>,
     frozen_accs: Option<Vec<FastGroupsAccumulator>>,
     frozen_reservation: MemoryReservation,
     frozen_has_updates: bool,
@@ -9274,6 +10433,18 @@ impl LimitedAggregateCombiner {
                     Ok(!tx.is_closed())
                 } else {
                     self.unfrozen.merge_from(*state, tx).await
+                }
+            }
+            LimitedAggPhase::CollectingIntCount { state, .. } => {
+                if let Some(frozen) = self.shared.get_frozen().cloned() {
+                    self.merge_int_count_into_frozen(*state, &frozen).await?;
+                    Ok(!tx.is_closed())
+                } else if let Some(combined) = self.unfrozen_int_count.as_mut() {
+                    combined.merge_from(*state, tx).await
+                } else {
+                    internal_err!(
+                        "LimitedAggregateCombiner missing unfrozen GroupCountState"
+                    )
                 }
             }
             LimitedAggPhase::Frozen(mut fw) => {
@@ -9374,6 +10545,49 @@ impl LimitedAggregateCombiner {
         Ok(())
     }
 
+    async fn merge_int_count_into_frozen(
+        &mut self,
+        mut state: GroupCountState,
+        frozen: &FrozenKeySet,
+    ) -> Result<()> {
+        let cs_idx = self.plan.count_star_idx;
+        let mut has_upd = self.frozen_has_updates;
+        let accs = self.ensure_frozen_accs(frozen.num_groups)?;
+        if !state.is_empty_in_memory() {
+            let (partial, _) = state.drain_to_partial_batch()?;
+            let mut matched_rows = Vec::new();
+            let mut matched_groups = Vec::new();
+            merge_partial_batch_into_frozen(
+                frozen,
+                &partial,
+                1,
+                &[1],
+                cs_idx,
+                accs,
+                &mut has_upd,
+                &mut matched_rows,
+                &mut matched_groups,
+            )?;
+        }
+        if let Some((radix, spill, radix_res)) = state.take_radix_and_reservation() {
+            merge_radix_into_frozen(
+                frozen,
+                radix,
+                spill.as_ref(),
+                1,
+                &[1],
+                cs_idx,
+                accs,
+                &mut has_upd,
+            )
+            .await?;
+            drop(radix_res);
+        }
+        self.frozen_has_updates = has_upd;
+        self.update_frozen_reservation()?;
+        Ok(())
+    }
+
     pub(super) async fn finalize_and_emit(
         mut self,
         result_operators: ResultOpsRef,
@@ -9388,6 +10602,11 @@ impl LimitedAggregateCombiner {
         }
         if let Some(frozen) = self.shared.get_frozen().cloned() {
             // Merge any early-finishing worker state that arrived before `frozen` was set.
+            if let Some(int_state) = self.unfrozen_int_count.take()
+                && (!int_state.is_empty_in_memory() || int_state.has_radix())
+            {
+                self.merge_int_count_into_frozen(int_state, &frozen).await?;
+            }
             let unfrozen_empty =
                 self.unfrozen.group_values.is_empty() && self.unfrozen.radix.is_none();
             if !unfrozen_empty {
@@ -9495,7 +10714,23 @@ impl LimitedAggregateCombiner {
         }
 
         // Fewer than `skip + fetch` distinct groups existed in the entire input:
-        // finalize via normal `GroupedState` and apply `skip` / `fetch`.
+        // finalize via normal `GroupCountState` / `GroupedState` and apply `skip` / `fetch`.
+        if let Some(int_state) = self.unfrozen_int_count.take() {
+            int_state
+                .emit_limited(
+                    &self.schema,
+                    self.skip,
+                    self.fetch,
+                    result_operators,
+                    workers,
+                    batch_size,
+                    memory_pool,
+                    tx,
+                    measurement,
+                )
+                .await?;
+            return Ok(false);
+        }
         if self.unfrozen.radix.is_some() {
             let (lim_tx, mut lim_rx) = mpsc::channel(4);
             let schema = Arc::clone(&self.schema);

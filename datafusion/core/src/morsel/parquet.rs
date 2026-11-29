@@ -1454,9 +1454,36 @@ impl ParquetScan {
             }
         }
         let mut has_dynamic_frozen_group_filter = false;
+        let mut frozen_filter_rf_enabled = false;
         if let Some(frozen_expr) = dynamic_frozen_group_filter {
+            // Only pay RowFilter overhead for the frozen IN hint when there is
+            // a variable-length or wide non-predicate payload column to skip
+            // (e.g. `SearchPhrase` in q17). For single-column or narrow
+            // fixed-width scans (e.g. `RegionID` + `ResolutionWidth`), keep
+            // `pushdown_filters = false` so RowGroupPruner still prunes while
+            // decoding stays on the fast plain BulkDecode path.
+            let frozen_filter_benefits_rf =
+                self.dynamic_frozen_group_filter.as_ref().is_some_and(|b| {
+                    let pred_name = b.scan_column.name();
+                    let mut non_pred_cols = 0usize;
+                    let mut has_varlen = false;
+                    let mut fixed_bytes = 0usize;
+                    for field in self.schema.fields() {
+                        if field.name() == pred_name {
+                            continue;
+                        }
+                        non_pred_cols += 1;
+                        match fixed_type_byte_width(field.data_type()) {
+                            Some(w) => fixed_bytes += w,
+                            None => has_varlen = true,
+                        }
+                    }
+                    has_varlen || non_pred_cols >= 4 || fixed_bytes > 16
+                });
+            let enable_rf = self.pushdown_filters
+                && (self.bulk_scan_plan.is_some() || frozen_filter_benefits_rf);
             let mut runtime_opts = context.session_config().options().as_ref().clone();
-            runtime_opts.execution.parquet.pushdown_filters = self.pushdown_filters;
+            runtime_opts.execution.parquet.pushdown_filters = enable_rf;
             let current_cfg = runtime_config_owned.as_ref().unwrap_or(base_config);
             let update = current_cfg.try_pushdown_filters(
                 vec![frozen_expr as Arc<dyn PhysicalExpr>],
@@ -1472,6 +1499,7 @@ impl ParquetScan {
                     })?
                     .clone();
                 has_dynamic_frozen_group_filter = true;
+                frozen_filter_rf_enabled = enable_rf;
                 MetricBuilder::new(&self.metrics)
                     .counter("frozen_group_dynamic_filters_pushed", 0)
                     .add(1);
@@ -1488,7 +1516,9 @@ impl ParquetScan {
         let has_pushed_filter = parquet.exact_filter().is_some();
         let can_adapt = has_pushed_filter
             && self.pushdown_filters
-            && (self.bulk_scan_plan.is_some() || pushed_dynamic_filter);
+            && (self.bulk_scan_plan.is_some()
+                || pushed_dynamic_filter
+                || frozen_filter_rf_enabled);
 
         let row_filter_skip = if self.pushdown_filters && !pushed_dynamic_preds.is_empty()
         {
@@ -1607,6 +1637,7 @@ impl ParquetScan {
             && !is_force_bulk
             && (wide_non_pred_payload
                 || topn_has_non_pred_payload
+                || frozen_filter_rf_enabled
                 || (pushed_dynamic_filter
                     && self.has_selective_dynamic_bloom(parquet, published_filters)));
 
@@ -1681,7 +1712,10 @@ impl ParquetScan {
         }
         let topn_seed_threshold =
             use_seed_gate.then_some(dynamic_topn_threshold).flatten();
-        let use_ld_seed = !split_enabled && limited_distinct_seed.is_some();
+        let use_ld_seed = !split_enabled
+            && limited_distinct_seed
+                .as_ref()
+                .is_some_and(|ld| !ld.is_seed_released());
         if !use_ld_seed && let Some(ld) = &limited_distinct_seed {
             ld.release_seed();
         }

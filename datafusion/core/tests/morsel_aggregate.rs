@@ -2834,3 +2834,174 @@ async fn limited_aggregate_frozen_group_sql_parity_and_dynamic_filter() -> Resul
 
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn limited_aggregate_and_distinct_primitive_fast_paths_parity() -> Result<()> {
+    use std::collections::{HashMap as StdHashMap, HashSet};
+
+    // Exercises all primitive fast paths:
+    // - `DirectIntDistinctLocal` (Int8, Int16, UInt16, Int32, Int64, UInt64)
+    // - `GroupCountState` Phase 1 (both frozen and unfrozen)
+    // - `FastPrimitiveLookup` (DenseLut + FlatHash64 + FlatHash128 across Int8,
+    //   Int16, UInt16, Int32, UInt64, Date32, Timestamp, Decimal128)
+    // - `try_update_indexed` for `COUNT(*)`, `SUM(Int16 -> Int64)`, `SUM(Float64)`
+    let (schema, partitions) = rich_batches(false)?;
+    let mem = Arc::new(MemTable::try_new(Arc::clone(&schema), partitions)?);
+    let cfg = SessionConfig::new()
+        .with_target_partitions(4)
+        .with_batch_size(64);
+    let stock = SessionContext::new_with_config(cfg.clone());
+    let native = morsel_context_with_config(4, cfg);
+    native
+        .sql("SET datafusion.execution.morsel_mode = 'required'")
+        .await?;
+    for ctx in [&stock, &native] {
+        ctx.register_table("t", mem.clone())?;
+    }
+
+    let build_oracle = |batches: &[RecordBatch],
+                        key_cols: usize|
+     -> Result<StdHashMap<OwnedRow, OwnedRow>> {
+        let mut map = StdHashMap::new();
+        let Some(first) = batches.first() else {
+            return Ok(map);
+        };
+        let all_fields: Vec<SortField> = first
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| SortField::new(f.data_type().clone()))
+            .collect();
+        let key_conv = RowConverter::new(all_fields[..key_cols].to_vec())?;
+        let full_conv = RowConverter::new(all_fields)?;
+        for b in batches {
+            if b.num_rows() == 0 {
+                continue;
+            }
+            let kr = key_conv.convert_columns(&b.columns()[..key_cols])?;
+            let fr = full_conv.convert_columns(b.columns())?;
+            for (k, f) in kr.iter().zip(fr.iter()) {
+                map.insert(k.owned(), f.owned());
+            }
+        }
+        Ok(map)
+    };
+
+    // Single-column COUNT(*) (frozen & unfrozen), COUNT(*)+SUM(Int16/Int32/Float64),
+    // and multi-column keys with Date32/Timestamp/Decimal128/UInt64 leading keys.
+    for (base_sql, limit_sql, key_cols, lim) in [
+        (
+            "SELECT k_i8, COUNT(*) FROM t GROUP BY k_i8",
+            "SELECT k_i8, COUNT(*) FROM t GROUP BY k_i8 LIMIT 3",
+            1usize,
+            3usize,
+        ),
+        (
+            "SELECT k_i16, COUNT(*) FROM t GROUP BY k_i16",
+            "SELECT k_i16, COUNT(*) FROM t GROUP BY k_i16 LIMIT 3",
+            1,
+            3,
+        ),
+        (
+            "SELECT k_i16, COUNT(*) FROM t GROUP BY k_i16",
+            "SELECT k_i16, COUNT(*) FROM t GROUP BY k_i16 LIMIT 500",
+            1,
+            500,
+        ),
+        (
+            "SELECT k_u16, COUNT(*) FROM t GROUP BY k_u16",
+            "SELECT k_u16, COUNT(*) FROM t GROUP BY k_u16 LIMIT 4",
+            1,
+            4,
+        ),
+        (
+            "SELECT k_i32, COUNT(*), SUM(k_i16), SUM(v_f64) FROM t GROUP BY k_i32",
+            "SELECT k_i32, COUNT(*), SUM(k_i16), SUM(v_f64) FROM t GROUP BY k_i32 LIMIT 4",
+            1,
+            4,
+        ),
+        (
+            "SELECT k_u64, COUNT(*), SUM(v_i32) FROM t GROUP BY k_u64",
+            "SELECT k_u64, COUNT(*), SUM(v_i32) FROM t GROUP BY k_u64 LIMIT 4",
+            1,
+            4,
+        ),
+        (
+            "SELECT k_date, COUNT(*), SUM(v_i64) FROM t GROUP BY k_date",
+            "SELECT k_date, COUNT(*), SUM(v_i64) FROM t GROUP BY k_date LIMIT 3",
+            1,
+            3,
+        ),
+        (
+            "SELECT k_ts, COUNT(*), SUM(v_i64) FROM t GROUP BY k_ts",
+            "SELECT k_ts, COUNT(*), SUM(v_i64) FROM t GROUP BY k_ts LIMIT 3",
+            1,
+            3,
+        ),
+        (
+            "SELECT k_dec, COUNT(*), SUM(v_i64) FROM t GROUP BY k_dec",
+            "SELECT k_dec, COUNT(*), SUM(v_i64) FROM t GROUP BY k_dec LIMIT 4",
+            1,
+            4,
+        ),
+        (
+            "SELECT k_dec, k_str, COUNT(*), SUM(v_i32) FROM t GROUP BY k_dec, k_str",
+            "SELECT k_dec, k_str, COUNT(*), SUM(v_i32) FROM t GROUP BY k_dec, k_str LIMIT 5",
+            2,
+            5,
+        ),
+        (
+            "SELECT k_date, k_str, COUNT(*) FROM t GROUP BY k_date, k_str",
+            "SELECT k_date, k_str, COUNT(*) FROM t GROUP BY k_date, k_str LIMIT 5",
+            2,
+            5,
+        ),
+    ] {
+        let oracle =
+            build_oracle(&stock.sql(base_sql).await?.collect().await?, key_cols)?;
+        let expected_rows = oracle.len().min(lim);
+        let plan = physical(&native, limit_sql).await?;
+        let display = displayable(plan.as_ref()).indent(false).to_string();
+        assert!(
+            display.contains("LimitedAggregateSink"),
+            "expected LimitedAggregateSink for `{limit_sql}`, got:\n{display}"
+        );
+        let batches = collect(plan, native.task_ctx()).await?;
+        let actual = build_oracle(&batches, key_cols)?;
+        assert_eq!(actual.len(), expected_rows, "{limit_sql}");
+        for (k, v) in &actual {
+            assert_eq!(oracle.get(k), Some(v), "mismatch for `{limit_sql}`");
+        }
+    }
+
+    // Single-column integer DISTINCT fast paths (both stopping early and unfrozen).
+    for col in [
+        "k_i8", "k_u8", "k_i16", "k_u16", "k_i32", "k_u32", "k_i64", "k_u64",
+    ] {
+        let oracle: HashSet<OwnedRow> = collect_owned_rows(
+            &stock
+                .sql(&format!("SELECT DISTINCT {col} FROM t"))
+                .await?
+                .collect()
+                .await?,
+        )?
+        .into_iter()
+        .collect();
+        for lim in [3usize, 1000] {
+            let sql = format!("SELECT DISTINCT {col} FROM t LIMIT {lim}");
+            let plan = physical(&native, &sql).await?;
+            let display = displayable(plan.as_ref()).indent(false).to_string();
+            assert!(display.contains("LimitedDistinctSink"), "{display}");
+            let rows = collect_owned_rows(&collect(plan, native.task_ctx()).await?)?;
+            let expected = oracle.len().min(lim);
+            assert_eq!(rows.len(), expected, "{sql}");
+            let uniq: HashSet<OwnedRow> = rows.into_iter().collect();
+            assert_eq!(uniq.len(), expected, "duplicate in `{sql}`");
+            for r in &uniq {
+                assert!(oracle.contains(r), "row missing from oracle in `{sql}`");
+            }
+        }
+    }
+
+    Ok(())
+}
