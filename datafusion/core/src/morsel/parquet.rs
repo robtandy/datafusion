@@ -21,13 +21,14 @@ use datafusion_common_runtime::JoinSet;
 use datafusion_datasource::PartitionedFile;
 use datafusion_datasource::file::FileSource;
 use datafusion_datasource::file_compression_type::FileCompressionType;
-use datafusion_datasource::file_scan_config::FileScanConfig;
+use datafusion_datasource::file_groups::FileGroup;
+use datafusion_datasource::file_scan_config::{FileScanConfig, FileScanConfigBuilder};
 use datafusion_datasource::morsel::Morselizer;
 use datafusion_datasource::source::{DataSource, DataSourceExec};
 use datafusion_datasource_parquet::{
     AdaptiveRowFilterConfig, AdaptiveRowFilterContext, AdaptiveRowFilterMode,
-    DefaultParquetFileReaderFactory, ParquetFileReaderFactory, RowFilterSkipPredicate,
-    file_format::ParquetFormat, metadata::DFParquetMetadata, source::ParquetSource,
+    RowFilterSkipPredicate, file_format::ParquetFormat, metadata::DFParquetMetadata,
+    source::ParquetSource,
 };
 use datafusion_execution::TaskContext;
 use datafusion_expr::expr_rewriter::unnormalize_cols;
@@ -41,16 +42,12 @@ use datafusion_physical_expr::utils::{
 };
 use datafusion_physical_expr::{PhysicalExpr, conjunction, create_physical_expr};
 use datafusion_physical_expr_common::physical_expr::is_volatile;
+use datafusion_physical_plan::ExecutionPlan;
 use datafusion_physical_plan::empty::EmptyExec;
 use datafusion_physical_plan::filter_pushdown::PushedDown;
 use datafusion_physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder};
 use datafusion_session::Session;
 use futures::StreamExt;
-use parquet::arrow::ProjectionMask;
-use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
-use parquet::arrow::async_reader::{AsyncFileReader, ParquetRecordBatchStreamBuilder};
-use parquet::errors::Result as ParquetResult;
-use parquet::file::metadata::ParquetMetaData;
 
 use crate::datasource::listing::ListingTable;
 
@@ -654,14 +651,16 @@ impl ParquetScan {
             return None;
         }
 
-        let store = session
-            .runtime_env()
-            .object_store(&config.object_store_url)
-            .ok()?;
-        let cache = session
-            .runtime_env()
-            .cache_manager
-            .get_file_metadata_cache();
+        let parquet_source = ParquetSource::new(Arc::clone(config.file_schema()));
+        let key_scan_cfg = FileScanConfigBuilder::new(
+            config.object_store_url.clone(),
+            Arc::new(parquet_source),
+        )
+        .with_file_groups(vec![FileGroup::new(self.files.to_vec())])
+        .with_projection_indices(Some(key_col_indices.clone()))
+        .ok()?
+        .build();
+        let exec = DataSourceExec::from_data_source(key_scan_cfg);
 
         let mut max_mult = 0usize;
         let single_i64 = key_col_indices.len() == 1
@@ -692,105 +691,52 @@ impl ParquetScan {
             None
         };
 
-        struct BoxedAsyncFileReader(Box<dyn AsyncFileReader + Send>);
-
-        impl AsyncFileReader for BoxedAsyncFileReader {
-            fn get_bytes(
-                &mut self,
-                range: std::ops::Range<u64>,
-            ) -> futures::future::BoxFuture<'_, ParquetResult<bytes::Bytes>> {
-                self.0.get_bytes(range)
+        let mut stream = exec.execute(0, session.task_ctx()).ok()?;
+        while let Some(batch) = stream.next().await {
+            let batch = batch.ok()?;
+            if batch.num_rows() == 0 {
+                continue;
             }
-
-            fn get_byte_ranges(
-                &mut self,
-                ranges: Vec<std::ops::Range<u64>>,
-            ) -> futures::future::BoxFuture<'_, ParquetResult<Vec<bytes::Bytes>>>
-            {
-                self.0.get_byte_ranges(ranges)
-            }
-
-            fn get_metadata<'a>(
-                &'a mut self,
-                options: Option<&'a ArrowReaderOptions>,
-            ) -> futures::future::BoxFuture<'a, ParquetResult<Arc<ParquetMetaData>>>
-            {
-                self.0.get_metadata(options)
-            }
-        }
-
-        let reader_factory = DefaultParquetFileReaderFactory::new(Arc::clone(&store));
-        let scratch_metrics = ExecutionPlanMetricsSet::new();
-        for file in self.files.iter() {
-            let metadata = DFParquetMetadata::new(&store, &file.object_meta)
-                .with_file_metadata_cache(Some(Arc::clone(&cache)))
-                .fetch_metadata()
-                .await
-                .ok()?;
-            let reader_meta =
-                ArrowReaderMetadata::try_new(metadata, Default::default()).ok()?;
-            let mask = ProjectionMask::roots(
-                reader_meta.parquet_schema(),
-                key_col_indices.iter().copied(),
-            );
-            let reader = BoxedAsyncFileReader(
-                reader_factory
-                    .create_reader(0, file.clone(), None, &scratch_metrics)
-                    .ok()?,
-            );
-            let mut stream =
-                ParquetRecordBatchStreamBuilder::new_with_metadata(reader, reader_meta)
-                    .with_projection(mask)
-                    .with_batch_size(8192)
-                    .build()
-                    .ok()?;
-
-            while let Some(batch) = stream.next().await {
-                let batch = batch.ok()?;
-                if batch.num_rows() == 0 {
-                    continue;
+            if single_i64 {
+                let arr = batch.column(0).as_any().downcast_ref::<Int64Array>()?;
+                for i in 0..arr.len() {
+                    if arr.is_null(i) {
+                        continue;
+                    }
+                    let c = i64_counts.entry(arr.value(i)).or_insert(0);
+                    *c += 1;
+                    if *c > max_mult {
+                        max_mult = *c;
+                        if max_mult > max_allowed {
+                            return None;
+                        }
+                    }
                 }
-                if single_i64 {
-                    let arr = batch.column(0).as_any().downcast_ref::<Int64Array>()?;
-                    for i in 0..arr.len() {
-                        if arr.is_null(i) {
-                            continue;
-                        }
-                        let c = i64_counts.entry(arr.value(i)).or_insert(0);
-                        *c += 1;
-                        if *c > max_mult {
-                            max_mult = *c;
-                            if max_mult > max_allowed {
-                                return None;
-                            }
+            } else if single_i32 {
+                let arr = batch.column(0).as_any().downcast_ref::<Int32Array>()?;
+                for i in 0..arr.len() {
+                    if arr.is_null(i) {
+                        continue;
+                    }
+                    let c = i32_counts.entry(arr.value(i)).or_insert(0);
+                    *c += 1;
+                    if *c > max_mult {
+                        max_mult = *c;
+                        if max_mult > max_allowed {
+                            return None;
                         }
                     }
-                } else if single_i32 {
-                    let arr = batch.column(0).as_any().downcast_ref::<Int32Array>()?;
-                    for i in 0..arr.len() {
-                        if arr.is_null(i) {
-                            continue;
-                        }
-                        let c = i32_counts.entry(arr.value(i)).or_insert(0);
-                        *c += 1;
-                        if *c > max_mult {
-                            max_mult = *c;
-                            if max_mult > max_allowed {
-                                return None;
-                            }
-                        }
-                    }
-                } else {
-                    let conv = converter.as_ref()?;
-                    let rows = conv.convert_columns(batch.columns()).ok()?;
-                    for row in rows.iter() {
-                        let c = row_counts.entry(row.owned()).or_insert(0);
-                        *c += 1;
-                        if *c > max_mult {
-                            max_mult = *c;
-                            if max_mult > max_allowed {
-                                return None;
-                            }
+                }
+            } else {
+                let conv = converter.as_ref()?;
+                let rows = conv.convert_columns(batch.columns()).ok()?;
+                for row in rows.iter() {
+                    let c = row_counts.entry(row.owned()).or_insert(0);
+                    *c += 1;
+                    if *c > max_mult {
+                        max_mult = *c;
+                        if max_mult > max_allowed {
+                            return None;
                         }
                     }
                 }
