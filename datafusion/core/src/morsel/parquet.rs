@@ -2306,6 +2306,7 @@ fn build_pipeline_is_filtered(pipeline: &Pipeline) -> bool {
                         | ProbeJoinKind::ProbeSemi
                         | ProbeJoinKind::BuildSemi
                         | ProbeJoinKind::BuildAnti
+                        | ProbeJoinKind::BuildMark
                 ) && build_pipeline_is_filtered(&probe.build_pipeline)
         )
     })
@@ -3038,7 +3039,7 @@ fn remap_expr_to_build_input(
                             build_col_idx,
                         ))));
                     }
-                    JoinOutputCol::Probe(_) => {
+                    JoinOutputCol::Probe(_) | JoinOutputCol::Mark => {
                         unmappable = true;
                     }
                 }
@@ -3152,7 +3153,7 @@ fn remap_probe_key_to_scan(
                                     }
                                     unmappable = true;
                                 }
-                                JoinOutputCol::Build(_) => {
+                                JoinOutputCol::Build(_) | JoinOutputCol::Mark => {
                                     unmappable = true;
                                 }
                             }

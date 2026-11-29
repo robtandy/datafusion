@@ -815,8 +815,11 @@ fn estimate_open_cse_materialization_async<'a>(
                         est_rows *= s;
                         eff_sel *= s;
                     }
-                    ProbeJoinKind::ProbeAnti { .. } => {}
-                    ProbeJoinKind::BuildSemi | ProbeJoinKind::BuildAnti => {
+                    ProbeJoinKind::ProbeAnti { .. } | ProbeJoinKind::ProbeMark { .. } => {
+                    }
+                    ProbeJoinKind::BuildSemi
+                    | ProbeJoinKind::BuildAnti
+                    | ProbeJoinKind::BuildMark => {
                         let (build_bytes, build_sel) =
                             estimate_open_cse_materialization_async(
                                 &probe.build_pipeline.source,
@@ -3012,6 +3015,8 @@ impl DagBuilder<'_, '_> {
                 | JoinType::RightSemi
                 | JoinType::LeftAnti
                 | JoinType::RightAnti
+                | JoinType::LeftMark
+                | JoinType::RightMark
         ) {
             return Ok(Err(format!(
                 "unsupported join type {:?} in native morsel hash join",
@@ -3036,7 +3041,13 @@ impl DagBuilder<'_, '_> {
         }
 
         if join.null_aware {
-            if !matches!(join.join_type, JoinType::LeftAnti | JoinType::RightAnti) {
+            if !matches!(
+                join.join_type,
+                JoinType::LeftAnti
+                    | JoinType::RightAnti
+                    | JoinType::LeftMark
+                    | JoinType::RightMark
+            ) {
                 return Ok(Err(format!(
                     "null-aware {:?} join is not supported in native morsel hash join",
                     join.join_type
@@ -3179,8 +3190,8 @@ impl DagBuilder<'_, '_> {
 
         let build_side = if join.null_aware {
             match join.join_type {
-                JoinType::LeftAnti => BuildSide::Right,
-                JoinType::RightAnti => BuildSide::Left,
+                JoinType::LeftAnti | JoinType::LeftMark => BuildSide::Right,
+                JoinType::RightAnti | JoinType::RightMark => BuildSide::Left,
                 _ => unreachable!(),
             }
         } else {
@@ -3233,12 +3244,25 @@ impl DagBuilder<'_, '_> {
             ),
         };
 
+        let right_len = right_schema.fields().len();
         let map_join_col = |join_col: usize,
                             payload_cols: &mut Vec<usize>|
          -> JoinOutputCol {
             let (col_side, side_idx) = match join.join_type {
                 JoinType::LeftSemi | JoinType::LeftAnti => (BuildSide::Left, join_col),
                 JoinType::RightSemi | JoinType::RightAnti => (BuildSide::Right, join_col),
+                JoinType::LeftMark => {
+                    if join_col == left_len {
+                        return JoinOutputCol::Mark;
+                    }
+                    (BuildSide::Left, join_col)
+                }
+                JoinType::RightMark => {
+                    if join_col == right_len {
+                        return JoinOutputCol::Mark;
+                    }
+                    (BuildSide::Right, join_col)
+                }
                 JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full => {
                     if join_col < left_len {
                         (BuildSide::Left, join_col)
@@ -3246,7 +3270,6 @@ impl DagBuilder<'_, '_> {
                         (BuildSide::Right, join_col - left_len)
                     }
                 }
-                JoinType::LeftMark | JoinType::RightMark => unreachable!(),
             };
             if col_side == build_side {
                 let pos = payload_cols
@@ -3435,7 +3458,7 @@ impl DagBuilder<'_, '_> {
             key_types: key_types.clone(),
             null_equality: join.null_equality,
             keep_null_key_rows: kind.keep_null_key_build_rows(),
-            track_null_keys: kind.is_null_aware_anti(),
+            track_null_keys: kind.is_null_aware(),
             needs_matched_bitset: kind.needs_matched_bitset(),
             payload_columns: build_payload_columns,
             payload_schema,

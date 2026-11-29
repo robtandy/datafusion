@@ -43,7 +43,9 @@ use datafusion_expr::{
 use datafusion_functions_aggregate::average::Avg;
 use datafusion_functions_aggregate::count::Count;
 use datafusion_functions_aggregate::min_max::{Max, Min};
+use datafusion_functions_aggregate::stddev::{Stddev, StddevPop};
 use datafusion_functions_aggregate::sum::Sum;
+use datafusion_functions_aggregate::variance::{VariancePopulation, VarianceSample};
 use datafusion_physical_expr::aggregate::{
     AggregateFunctionExpr, LoweredAggregateBuilder,
 };
@@ -124,7 +126,11 @@ pub(super) fn validate_aggregate(
             || inner.is::<Sum>()
             || inner.is::<Min>()
             || inner.is::<Max>()
-            || inner.is::<Avg>();
+            || inner.is::<Avg>()
+            || inner.is::<Stddev>()
+            || inner.is::<StddevPop>()
+            || inner.is::<VarianceSample>()
+            || inner.is::<VariancePopulation>();
         if !supported_func {
             return Ok(Err(format!(
                 "unsupported aggregate function '{}' in native morsel aggregates",
