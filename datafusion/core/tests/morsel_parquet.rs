@@ -413,7 +413,6 @@ async fn unsupported_parquet_queries_delegate_only_in_prefer_mode() -> Result<()
             "SELECT id, ROW_NUMBER() OVER (ORDER BY id) FROM t",
             "Window",
         ),
-        ("SELECT id FROM t UNION ALL SELECT id FROM t", "Union"),
         ("SELECT id, year FROM partitioned", "partition columns"),
         ("SELECT input_file_name() FROM t", "projection expression"),
     ] {

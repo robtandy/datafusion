@@ -13,6 +13,7 @@ use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::row::{OwnedRow, RowConverter, SortField};
 #[cfg(feature = "parquet")]
 use datafusion_common::DFSchemaRef;
+use datafusion_common::metadata::merge_metadata_for_union;
 #[cfg(feature = "parquet")]
 use datafusion_common::stats::Precision;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
@@ -25,7 +26,7 @@ use datafusion_execution::memory_pool::MemoryLimit;
 use datafusion_expr::expr::physical_name;
 use datafusion_expr::logical_plan::{
     Aggregate, Distinct, EmptyRelation, Join, Limit, MaterializedCteId,
-    MaterializedCtePlan, Sort, TableScan, Values,
+    MaterializedCtePlan, Sort, TableScan, Union, Values,
 };
 use datafusion_expr::physical_planning_context::{
     PhysicalPlanningContext, ScalarSubqueryResults, SubqueryIndex,
@@ -72,7 +73,7 @@ use super::parquet::{
 use super::sort::{SortSink, TopNSink};
 use super::{
     BoxFuture, Lowering, MemorySource, MorselExec, MorselQueryPlanner, Operator,
-    Pipeline, PostSort, SideEstimate, Sink, Source, assign_join_build_ids,
+    Pipeline, PostSort, SideEstimate, Sink, Source, UnionSource, assign_join_build_ids,
     choose_build_side, estimate_join_side_size, estimate_side_size, prune_filter_input,
     result_capacity, sink_result_capacity, supported_expr, unsupported_provider_reason,
 };
@@ -588,6 +589,28 @@ async fn estimate_source_rows_and_selectivity(
                 return None;
             }
         }
+        Source::Union(union_src) => {
+            for pred in leading_filters {
+                for c in split_conjunction(pred) {
+                    sel *= estimate_non_interval_conjunct_selectivity(c);
+                }
+            }
+            let row_w = estimate_schema_row_bytes(&union_src.schema).max(1);
+            let mut total_rows = 0.0_f64;
+            for est in &union_src.branch_estimates {
+                if est.is_empty {
+                    continue;
+                }
+                if let Some(rows) = est.mem_rows {
+                    total_rows += rows as f64;
+                } else if est.approx_bytes > 0 {
+                    total_rows += (est.approx_bytes / row_w).max(1) as f64;
+                } else {
+                    return None;
+                }
+            }
+            total_rows
+        }
     };
     #[cfg(not(feature = "parquet"))]
     let _ = session;
@@ -698,6 +721,19 @@ async fn estimate_equijoin_build_fanout(
             if let Some(ref key_indices) = source_key_indices
                 && !stage_keys_are_unique(stage, key_indices)
             {
+                return None;
+            }
+            let (raw_rows, sel) = estimate_source_rows_and_selectivity(
+                &build_pipeline.source,
+                &leading_filters,
+                stages,
+                session,
+            )
+            .await?;
+            Some((raw_rows * sel, sel, 1.0))
+        }
+        Source::Union(_) => {
+            if require_exact_fanout {
                 return None;
             }
             let (raw_rows, sel) = estimate_source_rows_and_selectivity(
@@ -1367,12 +1403,124 @@ impl DagBuilder<'_, '_> {
                 LogicalPlan::Limit(limit) => {
                     self.lower_limit_plan(limit, post_nodes).await
                 }
+                LogicalPlan::Union(union) => {
+                    self.lower_union_plan(union, post_nodes, count_only).await
+                }
                 _ => Ok(Err(format!(
                     "unsupported logical operator: {}",
                     node.display()
                 ))),
             }
         })
+    }
+
+    async fn lower_union_plan(
+        &mut self,
+        union: &Union,
+        post_nodes: Vec<&LogicalPlan>,
+        count_only: bool,
+    ) -> Result<std::result::Result<LoweredNode, String>> {
+        if union.inputs.is_empty() {
+            return plan_err!("Union requires at least one input");
+        }
+        if union.inputs.len() == 1 {
+            let inner = match self
+                .lower_node(&union.inputs[0], count_only && post_nodes.is_empty())
+                .await?
+            {
+                Ok(node) => node,
+                Err(reason) => return Ok(Err(reason)),
+            };
+            return self.apply_post_nodes(inner, post_nodes).await;
+        }
+
+        let mut lowered = Vec::with_capacity(union.inputs.len());
+        let mut top_schemas = Vec::with_capacity(union.inputs.len());
+        for input in &union.inputs {
+            let node = match self.lower_node(input, false).await? {
+                Ok(n) => n,
+                Err(reason) => return Ok(Err(reason)),
+            };
+            top_schemas.push(Arc::clone(node.schema()));
+            lowered.push(node);
+        }
+
+        let target_schema = compute_union_schema(&top_schemas)?;
+
+        let mut branches = Vec::with_capacity(lowered.len());
+        let mut branch_schemas = Vec::with_capacity(lowered.len());
+        let mut branch_estimates = Vec::with_capacity(lowered.len());
+        for node in lowered {
+            match node {
+                LoweredNode::Open(mut open) => {
+                    self.optimize_open_pipeline(&mut open, OpenOptimizeHint::default())?;
+                    self.finalize_pipeline_joins(&mut open.source, &mut open.operators)?;
+                    if open.operators.is_empty()
+                        && let Source::Union(inner) = open.source
+                    {
+                        branches.extend(inner.branches);
+                        branch_schemas.extend(inner.branch_schemas);
+                        branch_estimates.extend(inner.branch_estimates);
+                    } else {
+                        let estimate = estimate_join_side_size(
+                            &open.source,
+                            &open.operators,
+                            &self.stages,
+                        );
+                        let pipeline = Arc::new(Pipeline {
+                            source: open.source,
+                            operators: open.operators,
+                            workers: self.workers,
+                            sink: Sink::Result,
+                            sink_capacity: result_capacity(self.workers),
+                        });
+                        branches.push(pipeline);
+                        branch_schemas.push(open.schema);
+                        branch_estimates.push(estimate);
+                    }
+                }
+                LoweredNode::Blocking(mut blocking) => {
+                    self.finalize_pipeline_joins(
+                        &mut blocking.source,
+                        &mut blocking.operators,
+                    )?;
+                    let sink_capacity =
+                        sink_result_capacity(&blocking.sink, self.workers);
+                    let pipeline = Arc::new(Pipeline {
+                        source: blocking.source,
+                        operators: blocking.operators,
+                        workers: self.workers,
+                        sink: blocking.sink,
+                        sink_capacity,
+                    });
+                    branches.push(pipeline);
+                    branch_schemas.push(blocking.schema);
+                    branch_estimates.push(blocking.estimate);
+                }
+            }
+        }
+
+        let source = Source::Union(UnionSource {
+            branches,
+            branch_schemas,
+            branch_estimates,
+            schema: Arc::clone(&target_schema),
+        });
+        let (operators, schema) = match self
+            .lower_operators(post_nodes, Arc::clone(&target_schema))
+            .await?
+        {
+            Ok(v) => v,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        Ok(Ok(LoweredNode::Open(Box::new(OpenPipeline {
+            source,
+            #[cfg(feature = "parquet")]
+            parquet_scan_meta: None,
+            operators,
+            schema,
+            ordering: None,
+        }))))
     }
 
     async fn lower_scan_open(
@@ -1587,7 +1735,10 @@ impl DagBuilder<'_, '_> {
             .any(|op| matches!(op, Operator::HashProbe(_)));
         if !hint.skip_filter_pruning && !has_join {
             let prune_filter = match open.source {
-                Source::Memory(_) | Source::MetadataValues(_) | Source::Stage(_) => {
+                Source::Memory(_)
+                | Source::MetadataValues(_)
+                | Source::Stage(_)
+                | Source::Union(_) => {
                     self.workers == NonZeroUsize::MIN
                         || hint.is_general_agg
                         || hint.has_sort
@@ -3404,4 +3555,50 @@ impl DagBuilder<'_, '_> {
         }
         Ok(Ok((operators, schema)))
     }
+}
+
+fn compute_union_schema(schemas: &[SchemaRef]) -> Result<SchemaRef> {
+    let Some(first_schema) = schemas.first() else {
+        return plan_err!("Union requires at least one input");
+    };
+    if schemas.len() == 1 {
+        return Ok(Arc::clone(first_schema));
+    }
+    let first_field_count = first_schema.fields().len();
+    for (idx, schema) in schemas.iter().enumerate().skip(1) {
+        let field_count = schema.fields().len();
+        if field_count != first_field_count {
+            return plan_err!(
+                "Union requires all inputs to have the same number of fields. \
+                 Input 0 has {first_field_count} fields, but input {idx} has {field_count} fields"
+            );
+        }
+    }
+    let fields = (0..first_field_count)
+        .map(|i| {
+            let base_field = first_schema.field(i);
+            for (idx, schema) in schemas.iter().enumerate().skip(1) {
+                let f = schema.field(i);
+                if f.data_type() != base_field.data_type() {
+                    return plan_err!(
+                        "Union requires all inputs to have the same data type per column; \
+                         column {i} has type {} in input 0, but input {idx} has type {}",
+                        base_field.data_type(),
+                        f.data_type()
+                    );
+                }
+            }
+            let nullable = schemas.iter().any(|s| s.field(i).is_nullable());
+            let metadata =
+                merge_metadata_for_union(schemas.iter().map(|s| s.field(i).metadata()));
+            Ok(Field::new(
+                base_field.name().clone(),
+                base_field.data_type().clone(),
+                nullable,
+            )
+            .with_metadata(metadata))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let metadata = merge_metadata_for_union(schemas.iter().map(|s| s.metadata()));
+    Ok(Arc::new(Schema::new_with_metadata(fields, metadata)))
 }
