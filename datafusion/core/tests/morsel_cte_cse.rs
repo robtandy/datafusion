@@ -4248,3 +4248,239 @@ async fn wave7a_filter_factored_partial_outer_join_preserves_dynamic_filter_prun
 
     Ok(())
 }
+
+#[tokio::test]
+async fn wave7a_filter_factored_skips_early_stoppable_limit_shapes_and_keeps_scalar_agg_limit()
+-> Result<()> {
+    let dir = TempDir::new()?;
+
+    // Multi-RG Parquet table sorted by `yr` (10 row groups per year across
+    // 4 years = 40 row groups total, 200 rows per RG) so `LIMIT 5` early
+    // termination reads far fewer RGs and bytes than a full materialized stage.
+    let t_schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("yr", DataType::Int32, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let mut ks = Vec::new();
+    let mut yrs = Vec::new();
+    let mut vs = Vec::new();
+    for yr in [2020i32, 2021, 2022, 2023] {
+        for rg in 0..10i64 {
+            for r in 0..200i64 {
+                ks.push(rg * 200 + r);
+                yrs.push(yr);
+                vs.push(i64::from(yr) + rg * 100 + r);
+            }
+        }
+    }
+    let t_batch = RecordBatch::try_new(
+        t_schema,
+        vec![
+            Arc::new(Int64Array::from(ks)) as ArrayRef,
+            Arc::new(Int32Array::from(yrs)),
+            Arc::new(Int64Array::from(vs)),
+        ],
+    )?;
+
+    let dim_schema = Arc::new(Schema::new(vec![
+        Field::new("dk", DataType::Int64, false),
+        Field::new("label", DataType::Utf8, false),
+    ]));
+    let dim_batch = RecordBatch::try_new(
+        dim_schema,
+        vec![
+            Arc::new(Int64Array::from((0..2_000i64).collect::<Vec<_>>())) as ArrayRef,
+            Arc::new(StringArray::from(
+                (0..2_000).map(|i| format!("L{i:04}")).collect::<Vec<_>>(),
+            )),
+        ],
+    )?;
+
+    let t_path = write_parquet_table(&dir, "t", &[t_batch], 200)?;
+    let dim_path = write_parquet_table(&dir, "dim", &[dim_batch], 2_000)?;
+
+    // Use 1 worker so streaming `LIMIT 5` early termination is deterministic
+    // when comparing `morsels_claimed` and `bytes_scanned` against unshared plans.
+    let metrics = Arc::new(MorselMetrics::default());
+    let stock = stock_context(1, 64);
+    let native = morsel_context(1, 64, true, None, Some(Arc::clone(&metrics)));
+    for ctx in [&stock, &native] {
+        ctx.register_parquet("t", &t_path, ParquetReadOptions::default())
+            .await?;
+        ctx.register_parquet("dim", &dim_path, ParquetReadOptions::default())
+            .await?;
+    }
+
+    let check_not_shared = |label: &str,
+                            plan: &Arc<dyn ExecutionPlan>,
+                            batches: &[RecordBatch],
+                            expected_rows: usize,
+                            unsh_plan: &Arc<dyn ExecutionPlan>,
+                            claims: usize,
+                            unsh_claims: usize| {
+        let explain = displayable(plan.as_ref()).indent(false).to_string();
+        assert!(
+            !explain.contains("cse_") && !explain.contains("(shared, consumers="),
+            "{label}: early-stoppable LIMIT shape must not create a shared cse stage, got:\n{explain}"
+        );
+        let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(rows, expected_rows, "{label}: unexpected row count");
+        let bytes = plan
+            .metrics()
+            .and_then(|m| m.sum_by_name("bytes_scanned"))
+            .map_or(0, |v| v.as_usize());
+        let unsh_bytes = unsh_plan
+            .metrics()
+            .and_then(|m| m.sum_by_name("bytes_scanned"))
+            .map_or(0, |v| v.as_usize());
+        assert!(
+            bytes <= unsh_bytes,
+            "{label}: scanned more bytes ({bytes}) than unshared ({unsh_bytes})\n{explain}"
+        );
+        assert!(
+            claims <= unsh_claims,
+            "{label}: claimed more morsels ({claims}) than unshared ({unsh_claims})\n{explain}"
+        );
+    };
+
+    // 1. Limited Distinct (`LimitedDistinctSink`).
+    let lim_distinct_sql = "
+        SELECT * FROM (SELECT DISTINCT k, yr FROM t WHERE yr = 2020 LIMIT 5)
+        UNION ALL
+        SELECT * FROM (SELECT DISTINCT k, yr FROM t WHERE yr = 2021 LIMIT 5)
+    ";
+    let unsh_distinct_sql = "
+        SELECT * FROM (SELECT DISTINCT k, yr FROM t WHERE yr = 2020 LIMIT 5)
+        UNION ALL
+        SELECT * FROM (SELECT DISTINCT k + 0 AS k, yr FROM t WHERE yr = 2021 LIMIT 5)
+    ";
+    let p1 = native
+        .sql(lim_distinct_sql)
+        .await?
+        .create_physical_plan()
+        .await?;
+    let b1 = collect(Arc::clone(&p1), native.task_ctx()).await?;
+    let c1: usize = metrics
+        .take_runs()
+        .pop()
+        .unwrap()
+        .sum_by_name("morsels_claimed")
+        .map_or(0, |v| v.as_usize());
+    let u1 = native
+        .sql(unsh_distinct_sql)
+        .await?
+        .create_physical_plan()
+        .await?;
+    let _ = collect(Arc::clone(&u1), native.task_ctx()).await?;
+    let uc1: usize = metrics
+        .take_runs()
+        .pop()
+        .unwrap()
+        .sum_by_name("morsels_claimed")
+        .map_or(0, |v| v.as_usize());
+    check_not_shared("limited_distinct", &p1, &b1, 10, &u1, c1, uc1);
+
+    // 2. Limited Grouped Aggregate (`LimitedAggregateSink`).
+    let lim_agg_sql = "
+        SELECT * FROM (SELECT k, yr, SUM(v) AS s FROM t WHERE yr = 2020 GROUP BY k, yr LIMIT 5)
+        UNION ALL
+        SELECT * FROM (SELECT k, yr, SUM(v) AS s FROM t WHERE yr = 2021 GROUP BY k, yr LIMIT 5)
+    ";
+    let unsh_agg_sql = "
+        SELECT * FROM (SELECT k, yr, SUM(v) AS s FROM t WHERE yr = 2020 GROUP BY k, yr LIMIT 5)
+        UNION ALL
+        SELECT * FROM (SELECT k, yr, SUM(v + 0) AS s FROM t WHERE yr = 2021 GROUP BY k, yr LIMIT 5)
+    ";
+    let p2 = native
+        .sql(lim_agg_sql)
+        .await?
+        .create_physical_plan()
+        .await?;
+    let b2 = collect(Arc::clone(&p2), native.task_ctx()).await?;
+    let c2: usize = metrics
+        .take_runs()
+        .pop()
+        .unwrap()
+        .sum_by_name("morsels_claimed")
+        .map_or(0, |v| v.as_usize());
+    let u2 = native
+        .sql(unsh_agg_sql)
+        .await?
+        .create_physical_plan()
+        .await?;
+    let _ = collect(Arc::clone(&u2), native.task_ctx()).await?;
+    let uc2: usize = metrics
+        .take_runs()
+        .pop()
+        .unwrap()
+        .sum_by_name("morsels_claimed")
+        .map_or(0, |v| v.as_usize());
+    check_not_shared("limited_aggregate", &p2, &b2, 10, &u2, c2, uc2);
+
+    // 3. Non-blocking Join CTE under `LIMIT 5` per branch (`Sink::Limit`).
+    let lim_join_sql = "
+        WITH j AS (
+            SELECT t.k, t.yr, d.label
+            FROM t
+            JOIN dim d ON t.k = d.dk
+        )
+        SELECT * FROM (SELECT k, yr, label FROM j WHERE yr = 2020 LIMIT 5)
+        UNION ALL
+        SELECT * FROM (SELECT k, yr, label FROM j WHERE yr = 2021 LIMIT 5)
+    ";
+    let unsh_join_sql = "
+        SELECT * FROM (SELECT t.k, t.yr, d.label FROM t JOIN dim d ON t.k = d.dk WHERE t.yr = 2020 LIMIT 5)
+        UNION ALL
+        SELECT * FROM (SELECT t.k + 0 AS k, t.yr, d.label FROM t JOIN dim d ON t.k = d.dk WHERE t.yr = 2021 LIMIT 5)
+    ";
+    let p3 = native
+        .sql(lim_join_sql)
+        .await?
+        .create_physical_plan()
+        .await?;
+    let b3 = collect(Arc::clone(&p3), native.task_ctx()).await?;
+    let c3: usize = metrics
+        .take_runs()
+        .pop()
+        .unwrap()
+        .sum_by_name("morsels_claimed")
+        .map_or(0, |v| v.as_usize());
+    let u3 = native
+        .sql(unsh_join_sql)
+        .await?
+        .create_physical_plan()
+        .await?;
+    let _ = collect(Arc::clone(&u3), native.task_ctx()).await?;
+    let uc3: usize = metrics
+        .take_runs()
+        .pop()
+        .unwrap()
+        .sum_by_name("morsels_claimed")
+        .map_or(0, |v| v.as_usize());
+    check_not_shared("limited_join", &p3, &b3, 10, &u3, c3, uc3);
+
+    // 4. Positive control: `LIMIT` above an ungrouped scalar aggregate still
+    //    resets the limit context and shares the filter-factored CTE once.
+    let scalar_agg_limit_cte_sql = "
+        WITH agg AS (
+            SELECT k, yr, SUM(v) AS s
+            FROM t
+            GROUP BY k, yr
+        )
+        SELECT *
+        FROM
+            (SELECT SUM(s) AS s20 FROM agg WHERE yr = 2020) a,
+            (SELECT SUM(s) AS s21 FROM agg WHERE yr = 2021) b
+        LIMIT 100
+    ";
+    let (p4, _) = assert_parity(&stock, &native, scalar_agg_limit_cte_sql, false).await?;
+    let e4 = displayable(p4.as_ref()).indent(false).to_string();
+    assert!(
+        e4.contains("(shared, consumers=2)")
+            && e4.matches("NativeParquet[t").count() == 1,
+        "LIMIT above ungrouped scalar aggregates over filter-factored CTE should still share, got:\n{e4}"
+    );
+
+    Ok(())
+}
