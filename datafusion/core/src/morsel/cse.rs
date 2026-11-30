@@ -1732,7 +1732,7 @@ impl<'plan> Analyzer<'plan> {
 
         loop {
             let mut round = RoundCounter::default();
-            round.walk(root, self, &selected, false, false);
+            round.walk(root, self, &selected, false, false, LimitContext::None);
 
             let mut exact_eligible: HashSet<ExactId> = HashSet::new();
             for (&exact_id, occs) in &round.exact_occs {
@@ -1779,6 +1779,12 @@ impl<'plan> Analyzer<'plan> {
                 {
                     continue;
                 }
+                if occs
+                    .iter()
+                    .any(|o| can_early_stop_under_limit(o.plan, o.limit_ctx))
+                {
+                    continue;
+                }
                 skeleton_eligible.insert(skel_id);
             }
 
@@ -1804,7 +1810,7 @@ impl<'plan> Analyzer<'plan> {
                 visited_groups: HashSet::new(),
                 visited_subqueries: HashSet::new(),
             };
-            maximal.walk(root, &[], false);
+            maximal.walk(root, &[], false, LimitContext::None);
             let exact_maximal = maximal.exact_maximal;
             let join_rel_maximal = maximal.join_rel_maximal;
             let skeleton_maximal = maximal.skeleton_maximal;
@@ -1927,6 +1933,12 @@ impl<'plan> Analyzer<'plan> {
         &self,
         occs: &[OccEntry<'plan>],
     ) -> Option<BuiltFilterFactored> {
+        if occs
+            .iter()
+            .any(|o| can_early_stop_under_limit(o.plan, o.limit_ctx))
+        {
+            return None;
+        }
         let rep = occs[0].plan;
         let k = occs.len();
 
@@ -2338,10 +2350,55 @@ impl<'plan> Analyzer<'plan> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum LimitContext {
+    #[default]
+    None,
+    /// Directly beneath `Limit(fetch=Some)` or `Sort { fetch: Some }` through
+    /// pass-through `Projection`/`Filter`/`SubqueryAlias`/`Union` (can fold
+    /// into `LimitedAggregateSink`, `LimitedDistinctSink`, `Sink::Limit`, or
+    /// `TopNSink`).
+    Direct,
+    /// Below a `Join` sitting under a streaming `Limit` (can early-stop a
+    /// non-blocking inner `Join`, but cannot fold into a blocking `Aggregate`
+    /// or `Distinct` inside the join).
+    ThroughJoin,
+}
+
+fn can_early_stop_under_limit(plan: &LogicalPlan, limit_ctx: LimitContext) -> bool {
+    match limit_ctx {
+        LimitContext::None => false,
+        LimitContext::ThroughJoin => !is_blocking_root(plan),
+        LimitContext::Direct => {
+            if !is_blocking_root(plan) {
+                return true;
+            }
+            let mut cur = plan;
+            loop {
+                match cur {
+                    LogicalPlan::SubqueryAlias(a) => cur = &a.input,
+                    LogicalPlan::Projection(p) => cur = &p.input,
+                    LogicalPlan::Filter(f) => cur = &f.input,
+                    LogicalPlan::Distinct(Distinct::All(_)) => return true,
+                    LogicalPlan::Aggregate(agg) => {
+                        return !agg.group_expr.is_empty()
+                            && !matches!(
+                                agg.group_expr.as_slice(),
+                                [Expr::GroupingSet(_)]
+                            );
+                    }
+                    _ => return false,
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct OccEntry<'plan> {
     plan: &'plan LogicalPlan,
     under_filtered_outer_join: bool,
+    limit_ctx: LimitContext,
 }
 
 #[derive(Default)]
@@ -2362,6 +2419,7 @@ impl<'plan> RoundCounter<'plan> {
         already_selected: &HashMap<usize, CseOccurrence<'plan>>,
         under_filtered_outer_join: bool,
         in_join_rel_chain: bool,
+        limit_ctx: LimitContext,
     ) {
         if let LogicalPlan::SubqueryAlias(alias) = plan {
             self.walk(
@@ -2370,12 +2428,20 @@ impl<'plan> RoundCounter<'plan> {
                 already_selected,
                 under_filtered_outer_join,
                 in_join_rel_chain,
+                limit_ctx,
             );
             return;
         }
         if let LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) = plan {
             if cte.scans().is_ok_and(|s| !s.is_empty()) {
-                self.walk(cte.body(), analyzer, already_selected, false, false);
+                self.walk(
+                    cte.body(),
+                    analyzer,
+                    already_selected,
+                    false,
+                    false,
+                    LimitContext::None,
+                );
             }
             self.walk(
                 cte.continuation(),
@@ -2383,6 +2449,7 @@ impl<'plan> RoundCounter<'plan> {
                 already_selected,
                 under_filtered_outer_join,
                 false,
+                limit_ctx,
             );
             return;
         }
@@ -2398,6 +2465,7 @@ impl<'plan> RoundCounter<'plan> {
                     already_selected,
                     false,
                     false,
+                    LimitContext::None,
                 );
             }
             return;
@@ -2411,6 +2479,7 @@ impl<'plan> RoundCounter<'plan> {
                 .push(OccEntry {
                     plan,
                     under_filtered_outer_join,
+                    limit_ctx,
                 });
             if !in_join_rel_chain && let Some(jr) = &info.join_rel {
                 self.join_rel_occs
@@ -2419,6 +2488,7 @@ impl<'plan> RoundCounter<'plan> {
                     .push(OccEntry {
                         plan,
                         under_filtered_outer_join,
+                        limit_ctx,
                     });
                 if matches!(plan, LogicalPlan::Projection(_)) {
                     next_in_join_rel_chain = true;
@@ -2435,6 +2505,7 @@ impl<'plan> RoundCounter<'plan> {
                     .push(OccEntry {
                         plan,
                         under_filtered_outer_join,
+                        limit_ctx,
                     });
             }
         }
@@ -2445,6 +2516,7 @@ impl<'plan> RoundCounter<'plan> {
             already_selected,
             under_filtered_outer_join,
             next_in_join_rel_chain,
+            limit_ctx,
         );
     }
 
@@ -2455,6 +2527,7 @@ impl<'plan> RoundCounter<'plan> {
         already_selected: &HashMap<usize, CseOccurrence<'plan>>,
         under_filtered_outer_join: bool,
         next_in_join_rel_chain: bool,
+        limit_ctx: LimitContext,
     ) {
         let mut sqs: Vec<&'plan Subquery> = Vec::new();
         for_each_scalar_subquery(plan, |sq| sqs.push(sq));
@@ -2462,14 +2535,41 @@ impl<'plan> RoundCounter<'plan> {
             if self.visited_subqueries.insert(sq.clone())
                 && let Some(&sub_root) = analyzer.subquery_roots.get(sq)
             {
-                self.walk(sub_root, analyzer, already_selected, false, false);
+                self.walk(
+                    sub_root,
+                    analyzer,
+                    already_selected,
+                    false,
+                    false,
+                    LimitContext::None,
+                );
             }
         }
 
         match plan {
             LogicalPlan::Join(join) => {
-                self.walk(&join.left, analyzer, already_selected, false, false);
-                self.walk(&join.right, analyzer, already_selected, false, false);
+                let next_limit = match limit_ctx {
+                    LimitContext::None => LimitContext::None,
+                    LimitContext::Direct | LimitContext::ThroughJoin => {
+                        LimitContext::ThroughJoin
+                    }
+                };
+                self.walk(
+                    &join.left,
+                    analyzer,
+                    already_selected,
+                    false,
+                    false,
+                    next_limit,
+                );
+                self.walk(
+                    &join.right,
+                    analyzer,
+                    already_selected,
+                    false,
+                    false,
+                    next_limit,
+                );
             }
             LogicalPlan::Aggregate(agg) => {
                 // #206 pushes dynamic join filters through plain grouped aggregates;
@@ -2477,10 +2577,29 @@ impl<'plan> RoundCounter<'plan> {
                 let propagate = !agg.group_expr.is_empty()
                     && !matches!(agg.group_expr.as_slice(), [Expr::GroupingSet(_)])
                     && under_filtered_outer_join;
-                self.walk(&agg.input, analyzer, already_selected, propagate, false);
+                let next_limit = if agg.group_expr.is_empty() {
+                    LimitContext::None
+                } else {
+                    limit_ctx
+                };
+                self.walk(
+                    &agg.input,
+                    analyzer,
+                    already_selected,
+                    propagate,
+                    false,
+                    next_limit,
+                );
             }
             LogicalPlan::Window(window) => {
-                self.walk(&window.input, analyzer, already_selected, false, false);
+                self.walk(
+                    &window.input,
+                    analyzer,
+                    already_selected,
+                    false,
+                    false,
+                    LimitContext::None,
+                );
             }
             LogicalPlan::Distinct(Distinct::All(input)) => {
                 self.walk(
@@ -2489,14 +2608,41 @@ impl<'plan> RoundCounter<'plan> {
                     already_selected,
                     under_filtered_outer_join,
                     false,
+                    limit_ctx,
                 );
             }
             LogicalPlan::Sort(sort) => {
                 let propagate = sort.fetch.is_none() && under_filtered_outer_join;
-                self.walk(&sort.input, analyzer, already_selected, propagate, false);
+                let next_limit = if sort.fetch.is_some() {
+                    LimitContext::Direct
+                } else {
+                    limit_ctx
+                };
+                self.walk(
+                    &sort.input,
+                    analyzer,
+                    already_selected,
+                    propagate,
+                    false,
+                    next_limit,
+                );
             }
             LogicalPlan::Limit(limit) => {
-                self.walk(&limit.input, analyzer, already_selected, false, false);
+                let has_fetch =
+                    !matches!(limit.get_fetch_type(), Ok(FetchType::Literal(None)));
+                let next_limit = if has_fetch {
+                    LimitContext::Direct
+                } else {
+                    limit_ctx
+                };
+                self.walk(
+                    &limit.input,
+                    analyzer,
+                    already_selected,
+                    false,
+                    false,
+                    next_limit,
+                );
             }
             LogicalPlan::Projection(proj) => {
                 self.walk(
@@ -2505,6 +2651,7 @@ impl<'plan> RoundCounter<'plan> {
                     already_selected,
                     under_filtered_outer_join,
                     next_in_join_rel_chain,
+                    limit_ctx,
                 );
             }
             LogicalPlan::Filter(filter) => {
@@ -2514,6 +2661,7 @@ impl<'plan> RoundCounter<'plan> {
                     already_selected,
                     under_filtered_outer_join,
                     false,
+                    limit_ctx,
                 );
             }
             LogicalPlan::Union(union) => {
@@ -2524,6 +2672,7 @@ impl<'plan> RoundCounter<'plan> {
                         already_selected,
                         under_filtered_outer_join,
                         false,
+                        limit_ctx,
                     );
                 }
             }
@@ -2552,16 +2701,22 @@ impl<'plan> MaximalCollector<'_, 'plan> {
         plan: &'plan LogicalPlan,
         outer_join_siblings: &[&'plan LogicalPlan],
         in_join_rel_chain: bool,
+        limit_ctx: LimitContext,
     ) {
         if let LogicalPlan::SubqueryAlias(alias) = plan {
-            self.walk(&alias.input, outer_join_siblings, in_join_rel_chain);
+            self.walk(
+                &alias.input,
+                outer_join_siblings,
+                in_join_rel_chain,
+                limit_ctx,
+            );
             return;
         }
         if let LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) = plan {
             if cte.scans().is_ok_and(|s| !s.is_empty()) {
-                self.walk(cte.body(), &[], false);
+                self.walk(cte.body(), &[], false, LimitContext::None);
             }
-            self.walk(cte.continuation(), outer_join_siblings, false);
+            self.walk(cte.continuation(), outer_join_siblings, false, limit_ctx);
             return;
         }
 
@@ -2570,7 +2725,7 @@ impl<'plan> MaximalCollector<'_, 'plan> {
             if matches!(occ.kind, CseKind::Structural { .. })
                 && self.visited_groups.insert(occ.group_id)
             {
-                self.walk_children(occ.representative, &[], false);
+                self.walk_children(occ.representative, &[], false, LimitContext::None);
             }
             return;
         }
@@ -2593,6 +2748,7 @@ impl<'plan> MaximalCollector<'_, 'plan> {
                     .push(OccEntry {
                         plan,
                         under_filtered_outer_join,
+                        limit_ctx,
                     });
                 return;
             }
@@ -2615,6 +2771,7 @@ impl<'plan> MaximalCollector<'_, 'plan> {
                     .push(OccEntry {
                         plan,
                         under_filtered_outer_join,
+                        limit_ctx,
                     });
                 return;
             }
@@ -2637,6 +2794,7 @@ impl<'plan> MaximalCollector<'_, 'plan> {
                     .push(OccEntry {
                         plan,
                         under_filtered_outer_join,
+                        limit_ctx,
                     });
                 return;
             }
@@ -2647,7 +2805,7 @@ impl<'plan> MaximalCollector<'_, 'plan> {
             }
         }
 
-        self.walk_children(plan, outer_join_siblings, next_in_join_rel_chain);
+        self.walk_children(plan, outer_join_siblings, next_in_join_rel_chain, limit_ctx);
     }
 
     fn walk_children(
@@ -2655,6 +2813,7 @@ impl<'plan> MaximalCollector<'_, 'plan> {
         plan: &'plan LogicalPlan,
         outer_join_siblings: &[&'plan LogicalPlan],
         next_in_join_rel_chain: bool,
+        limit_ctx: LimitContext,
     ) {
         let mut sqs: Vec<&'plan Subquery> = Vec::new();
         for_each_scalar_subquery(plan, |sq| sqs.push(sq));
@@ -2662,21 +2821,27 @@ impl<'plan> MaximalCollector<'_, 'plan> {
             if self.visited_subqueries.insert(sq.clone())
                 && let Some(&sub_root) = self.analyzer.subquery_roots.get(sq)
             {
-                self.walk(sub_root, &[], false);
+                self.walk(sub_root, &[], false, LimitContext::None);
             }
         }
 
         match plan {
             LogicalPlan::Join(join) => {
+                let next_limit = match limit_ctx {
+                    LimitContext::None => LimitContext::None,
+                    LimitContext::Direct | LimitContext::ThroughJoin => {
+                        LimitContext::ThroughJoin
+                    }
+                };
                 let mut left_sibs = Vec::with_capacity(outer_join_siblings.len() + 1);
                 left_sibs.extend_from_slice(outer_join_siblings);
                 left_sibs.push(&join.right);
-                self.walk(&join.left, &left_sibs, false);
+                self.walk(&join.left, &left_sibs, false, next_limit);
 
                 let mut right_sibs = Vec::with_capacity(outer_join_siblings.len() + 1);
                 right_sibs.extend_from_slice(outer_join_siblings);
                 right_sibs.push(&join.left);
-                self.walk(&join.right, &right_sibs, false);
+                self.walk(&join.right, &right_sibs, false, next_limit);
             }
             LogicalPlan::Aggregate(agg) => {
                 let sibs = if agg.group_expr.is_empty()
@@ -2686,13 +2851,18 @@ impl<'plan> MaximalCollector<'_, 'plan> {
                 } else {
                     outer_join_siblings
                 };
-                self.walk(&agg.input, sibs, false);
+                let next_limit = if agg.group_expr.is_empty() {
+                    LimitContext::None
+                } else {
+                    limit_ctx
+                };
+                self.walk(&agg.input, sibs, false, next_limit);
             }
             LogicalPlan::Window(window) => {
-                self.walk(&window.input, &[], false);
+                self.walk(&window.input, &[], false, LimitContext::None);
             }
             LogicalPlan::Distinct(Distinct::All(input)) => {
-                self.walk(input, outer_join_siblings, false);
+                self.walk(input, outer_join_siblings, false, limit_ctx);
             }
             LogicalPlan::Sort(sort) => {
                 let sibs = if sort.fetch.is_none() {
@@ -2700,18 +2870,35 @@ impl<'plan> MaximalCollector<'_, 'plan> {
                 } else {
                     &[]
                 };
-                self.walk(&sort.input, sibs, false);
+                let next_limit = if sort.fetch.is_some() {
+                    LimitContext::Direct
+                } else {
+                    limit_ctx
+                };
+                self.walk(&sort.input, sibs, false, next_limit);
             }
-            LogicalPlan::Limit(limit) => self.walk(&limit.input, &[], false),
-            LogicalPlan::Projection(proj) => {
-                self.walk(&proj.input, outer_join_siblings, next_in_join_rel_chain)
+            LogicalPlan::Limit(limit) => {
+                let has_fetch =
+                    !matches!(limit.get_fetch_type(), Ok(FetchType::Literal(None)));
+                let next_limit = if has_fetch {
+                    LimitContext::Direct
+                } else {
+                    limit_ctx
+                };
+                self.walk(&limit.input, &[], false, next_limit);
             }
+            LogicalPlan::Projection(proj) => self.walk(
+                &proj.input,
+                outer_join_siblings,
+                next_in_join_rel_chain,
+                limit_ctx,
+            ),
             LogicalPlan::Filter(filter) => {
-                self.walk(&filter.input, outer_join_siblings, false)
+                self.walk(&filter.input, outer_join_siblings, false, limit_ctx)
             }
             LogicalPlan::Union(union) => {
                 for input in &union.inputs {
-                    self.walk(input, outer_join_siblings, false);
+                    self.walk(input, outer_join_siblings, false, limit_ctx);
                 }
             }
             _ => {}
