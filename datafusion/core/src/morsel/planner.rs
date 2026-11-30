@@ -55,7 +55,9 @@ use super::aggregate::{
     MAX_LIMITED_AGG_TARGET, MAX_LIMITED_DISTINCT_TARGET,
 };
 use super::count::{self, CountSink};
-use super::cse::{CseOccurrence, CsePlan};
+use super::cse::{
+    CseKind, CseOccurrence, CsePlan, SharedScanBranchSpec, resolve_canon_expr_to_dfschema,
+};
 use super::dag::{
     ScalarSubquerySpec, ScalarSubqueryState, StageId, StageSource, StageSpec,
     collect_pipeline_stage_deps, collect_scalar_subqueries_post_order,
@@ -327,6 +329,47 @@ const CSE_MAX_OPEN_JOIN_KEY_MULTIPLICITY: usize = 8;
 /// Maximum internal selectivity (<= 30%) required to materialize a CSE
 /// candidate when consumers sit under filtered outer joins.
 const CSE_MAX_SELECTIVITY_UNDER_FILTERED_JOIN: f64 = 0.30;
+/// Per-saved-consumer materialized output budget (32 MiB per saved scan,
+/// capped at 256 MiB) for multi-consumer shared table scans.
+const CSE_SHARED_SCAN_PER_SAVED_CONSUMER_BYTES: u64 = 32 * 1024 * 1024;
+const CSE_SHARED_SCAN_MAX_BYTES: u64 = 256 * 1024 * 1024;
+/// Minimum ratio `unshared_scan_io / shared_scan_io` required to fuse
+/// independent scans of the same table into a shared scan stage.
+const CSE_SHARED_SCAN_MIN_IO_SAVINGS_RATIO: f64 = 1.5;
+
+fn estimate_field_bytes(data_type: &DataType) -> u64 {
+    match data_type {
+        DataType::Boolean | DataType::Int8 | DataType::UInt8 => 1,
+        DataType::Int16 | DataType::UInt16 | DataType::Float16 => 2,
+        DataType::Int32
+        | DataType::UInt32
+        | DataType::Float32
+        | DataType::Date32
+        | DataType::Time32(_) => 4,
+        DataType::Int64
+        | DataType::UInt64
+        | DataType::Float64
+        | DataType::Date64
+        | DataType::Time64(_)
+        | DataType::Timestamp(_, _)
+        | DataType::Duration(_) => 8,
+        DataType::Decimal128(_, _) | DataType::Interval(_) => 16,
+        DataType::Decimal256(_, _) => 32,
+        DataType::FixedSizeBinary(n) => (*n).max(1) as u64,
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => 24,
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => 24,
+        _ => 16,
+    }
+}
+
+fn estimate_projected_row_bytes(full_schema: &Schema, projection: &[usize]) -> u64 {
+    let bytes: u64 = projection
+        .iter()
+        .filter_map(|&idx| full_schema.fields().get(idx))
+        .map(|f| estimate_field_bytes(f.data_type()))
+        .sum();
+    bytes.max(1)
+}
 
 fn estimate_schema_row_bytes(schema: &SchemaRef) -> u64 {
     let bytes: u64 = schema
@@ -894,7 +937,7 @@ fn estimate_open_cse_materialization_async<'a>(
     })
 }
 
-impl DagBuilder<'_, '_> {
+impl<'plan> DagBuilder<'_, 'plan> {
     async fn estimate_cse_materialization(
         &self,
         node: &LoweredNode,
@@ -944,8 +987,22 @@ impl DagBuilder<'_, '_> {
             MemoryLimit::Infinite | MemoryLimit::Unknown => None,
         };
 
+        let widened_to_unfiltered = matches!(
+            occ.kind,
+            CseKind::FilterFactored {
+                widened_to_unfiltered: true,
+                ..
+            }
+        );
+
         match node {
             LoweredNode::Open(_) => {
+                // Never materialize an Open (non-blocking) filter-factored
+                // subplan widened to unfiltered (would materialize 100% of a
+                // streaming pipeline to save a filtered branch).
+                if widened_to_unfiltered {
+                    return None;
+                }
                 // Non-blocking joins materialize into `MorselStageOutput`
                 // (spill-backed when tmp files are enabled); require a known
                 // estimated size, respect finite pool limits, and attach a
@@ -984,10 +1041,34 @@ impl DagBuilder<'_, '_> {
                 if !occ.any_under_filtered_outer_join {
                     return Some(None);
                 }
-                // When at least one consumer of a blocking stage is unfiltered
-                // (e.g. TPC-DS Q1/Q30/Q81 `AVG` subquery), that consumer already
-                // scans and materializes 100% of the blocking result, so sharing
-                // never increases bytes scanned or peak memory.
+                let is_filter_factored =
+                    matches!(occ.kind, CseKind::FilterFactored { .. });
+                if is_filter_factored {
+                    // Unlike exact Structural CSE (where an unjoined consumer
+                    // already scans 100% of the identical subplan), a
+                    // filter-factored subplan widens `P_1 OR ... OR P_k`. If
+                    // only a subset of consumers sit under filtered outer joins,
+                    // outer dynamic join filters cannot bind universally and
+                    // sharing would destroy dynamic-filter pruning on the
+                    // outer-joined consumers.
+                    if !occ.all_under_filtered_outer_join || widened_to_unfiltered {
+                        return None;
+                    }
+                    let (est_bytes, sel) =
+                        self.estimate_cse_materialization(node).await?;
+                    let saved = occ.consumer_count.saturating_sub(1).max(1) as u64;
+                    let max_bytes = CSE_PER_SAVED_CONSUMER_BYTES
+                        .saturating_mul(saved)
+                        .min(CSE_MAX_UNDER_FILTERED_JOIN_BYTES);
+                    return (sel <= CSE_MAX_SELECTIVITY_UNDER_FILTERED_JOIN
+                        && est_bytes <= max_bytes)
+                        .then_some(None);
+                }
+                // Structural CSE: when at least one consumer of a blocking
+                // stage is unfiltered (e.g. TPC-DS Q1/Q30/Q81 `AVG` subquery),
+                // that consumer already scans and materializes 100% of the
+                // blocking result, so sharing never increases bytes scanned or
+                // peak memory.
                 if !occ.all_under_filtered_outer_join {
                     return Some(None);
                 }
@@ -995,11 +1076,147 @@ impl DagBuilder<'_, '_> {
                 if est_bytes <= CSE_TINY_BLOCKING_BYTES {
                     return Some(None);
                 }
-                (sel <= CSE_MAX_SELECTIVITY_UNDER_FILTERED_JOIN
-                    && est_bytes <= CSE_PER_SAVED_CONSUMER_BYTES)
+                let saved = occ.consumer_count.saturating_sub(1).max(1) as u64;
+                let max_bytes = CSE_PER_SAVED_CONSUMER_BYTES
+                    .saturating_mul(saved)
+                    .min(CSE_MAX_UNDER_FILTERED_JOIN_BYTES);
+                (sel <= CSE_MAX_SELECTIVITY_UNDER_FILTERED_JOIN && est_bytes <= max_bytes)
                     .then_some(None)
             }
         }
+    }
+
+    /// Cost, projection-bloat, RG-pruning, and memory guard for multi-consumer
+    /// shared table scans. Returns `Some(Some(spill_budget))` to admit sharing,
+    /// or `None` to reject and let each scan stream independently.
+    async fn should_share_scan_node(
+        &self,
+        node: &LoweredNode,
+        occ: &CseOccurrence<'_>,
+        branch_specs: &[SharedScanBranchSpec],
+        is_mem_table: bool,
+    ) -> Option<Option<usize>> {
+        let LoweredNode::Open(open) = node else {
+            return None;
+        };
+        #[cfg(not(feature = "parquet"))]
+        let _ = is_mem_table;
+        let (est_bytes, _sel) = self.estimate_cse_materialization(node).await?;
+        let finite_pool_cap = match self.session.runtime_env().memory_pool.memory_limit()
+        {
+            MemoryLimit::Finite(limit) => Some((limit as u64) / 4),
+            MemoryLimit::Infinite | MemoryLimit::Unknown => None,
+        };
+        if let Some(pool_cap) = finite_pool_cap
+            && est_bytes > pool_cap
+        {
+            return None;
+        }
+        let saved = occ.consumer_count.saturating_sub(1).max(1) as u64;
+        let admitted_cap = CSE_SHARED_SCAN_PER_SAVED_CONSUMER_BYTES
+            .saturating_mul(saved)
+            .min(CSE_SHARED_SCAN_MAX_BYTES);
+        if est_bytes > admitted_cap {
+            return None;
+        }
+
+        let union_row_bytes = estimate_schema_row_bytes(&open.schema).max(1) as f64;
+        match &open.source {
+            #[cfg(feature = "parquet")]
+            Source::Parquet(pq) if !is_mem_table => {
+                let file_schema = Arc::clone(pq.file_schema());
+                let full_df = DFSchema::try_from(Arc::clone(&file_schema)).ok()?;
+                let mut preds: Vec<Option<Arc<dyn PhysicalExpr>>> =
+                    Vec::with_capacity(branch_specs.len() + 1);
+                for spec in branch_specs {
+                    let phys = spec.predicate.as_ref().and_then(|canon| {
+                        let resolved = resolve_canon_expr_to_dfschema(canon, &full_df)?;
+                        create_physical_expr(
+                            &resolved,
+                            &full_df,
+                            self.session.execution_props(),
+                            &self.planning_ctx,
+                        )
+                        .ok()
+                    });
+                    preds.push(phys);
+                }
+                let shared_filters: Vec<Arc<dyn PhysicalExpr>> = open
+                    .operators
+                    .iter()
+                    .filter_map(|op| match op {
+                        Operator::Filter { predicate, .. } => Some(Arc::clone(predicate)),
+                        _ => None,
+                    })
+                    .collect();
+                let shared_pred = if shared_filters.is_empty() {
+                    None
+                } else {
+                    Some(datafusion_physical_expr::conjunction(shared_filters))
+                };
+                preds.push(shared_pred);
+
+                if let Some((total_rows, rg_rows)) = pq
+                    .estimate_pruned_row_group_rows(self.session, &preds)
+                    .await
+                {
+                    if total_rows > 0 {
+                        let shared_rg_rows = *rg_rows.last()? as f64;
+                        let shared_io = shared_rg_rows.max(1.0) * union_row_bytes;
+                        let unshared_io: f64 = branch_specs
+                            .iter()
+                            .zip(rg_rows.iter())
+                            .map(|(spec, &rows)| {
+                                (rows as f64)
+                                    * (estimate_projected_row_bytes(
+                                        &file_schema,
+                                        &spec.projection,
+                                    ) as f64)
+                            })
+                            .sum();
+                        if unshared_io < CSE_SHARED_SCAN_MIN_IO_SAVINGS_RATIO * shared_io
+                        {
+                            return None;
+                        }
+                    }
+                } else {
+                    let unshared_width: f64 = branch_specs
+                        .iter()
+                        .map(|spec| {
+                            estimate_projected_row_bytes(&file_schema, &spec.projection)
+                                as f64
+                        })
+                        .sum();
+                    if unshared_width
+                        < CSE_SHARED_SCAN_MIN_IO_SAVINGS_RATIO * union_row_bytes
+                    {
+                        return None;
+                    }
+                }
+            }
+            Source::Memory(_) => {
+                let LogicalPlan::TableScan(rep_scan) = occ.representative else {
+                    return None;
+                };
+                let full_schema = rep_scan.source.schema();
+                let unshared_width: f64 = branch_specs
+                    .iter()
+                    .map(|spec| {
+                        estimate_projected_row_bytes(&full_schema, &spec.projection)
+                            as f64
+                    })
+                    .sum();
+                if unshared_width < CSE_SHARED_SCAN_MIN_IO_SAVINGS_RATIO * union_row_bytes
+                {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+
+        let budget_u64 = admitted_cap.saturating_mul(CSE_OPEN_SPILL_BUDGET_MULTIPLIER);
+        let spill_budget = usize::try_from(budget_u64).unwrap_or(usize::MAX);
+        Some(Some(spill_budget))
     }
     fn ensure_expr_scalar_subqueries<'b>(
         &'b mut self,
@@ -1068,20 +1285,16 @@ impl DagBuilder<'_, '_> {
         })
     }
 
-    fn lower_node<'b>(
+    fn lower_cse_occurrence<'b>(
         &'b mut self,
-        plan: &'b LogicalPlan,
-        count_only: bool,
+        node: &'b LogicalPlan,
+        node_ptr: usize,
+        occ: CseOccurrence<'plan>,
+        post_nodes: Vec<&'b LogicalPlan>,
     ) -> BoxFuture<'b, Result<std::result::Result<LoweredNode, String>>> {
         Box::pin(async move {
-            let mut post_nodes: Vec<&'b LogicalPlan> = Vec::new();
-            let mut node = plan;
-            loop {
-                let node_ptr = std::ptr::from_ref(node).addr();
-                if self.bypass_cse_ptr != Some(node_ptr)
-                    && let Some(occ) = self.cse_plan.lookup(node).cloned()
-                    && !self.rejected_cse_groups.contains(&occ.group_id)
-                {
+            match occ.kind.clone() {
+                CseKind::Structural { col_mapping } => {
                     let binding = if let Some(existing) =
                         self.cse_stages.get(&occ.group_id).cloned()
                     {
@@ -1151,7 +1364,7 @@ impl DagBuilder<'_, '_> {
                     let mut out_schema = Arc::clone(&binding.schema);
                     let target_arrow = node.schema().as_arrow();
                     let rep_arrow = occ.representative.schema().as_arrow();
-                    if let Some(indices) = occ.col_mapping {
+                    if let Some(indices) = col_mapping {
                         let expressions: ProjectionExprs = indices
                             .iter()
                             .enumerate()
@@ -1207,6 +1420,257 @@ impl DagBuilder<'_, '_> {
                         ordering,
                     }));
                     return self.apply_post_nodes(base, post_nodes).await;
+                }
+                CseKind::FilterFactored {
+                    shared_plan,
+                    residual_filter,
+                    ..
+                } => {
+                    let binding = if let Some(existing) =
+                        self.cse_stages.get(&occ.group_id).cloned()
+                    {
+                        existing
+                    } else {
+                        let stages_before = self.stages.len();
+                        let sq_before = self.scalar_subquery_specs.len();
+                        let cse_before = self.cse_stages.len();
+                        let candidate_res =
+                            self.lower_node(shared_plan.as_ref(), false).await?;
+                        let candidate = match candidate_res {
+                            Ok(n) => n,
+                            Err(reason) => return Ok(Err(reason)),
+                        };
+                        match self.should_share_cse_node(&candidate, &occ).await {
+                            Some(spill_budget) => {
+                                let sealed = self.seal_into_stage_with_budget(
+                                    candidate,
+                                    Some(format!("cse_{}", occ.group_id)),
+                                    spill_budget,
+                                )?;
+                                self.cse_stages.insert(occ.group_id, sealed.clone());
+                                sealed
+                            }
+                            None => {
+                                self.rejected_cse_groups.insert(occ.group_id);
+                                if self.scalar_subquery_specs.len() == sq_before
+                                    && self.cse_stages.len() == cse_before
+                                {
+                                    self.stages.truncate(stages_before);
+                                    let prev_bypass =
+                                        self.bypass_cse_ptr.replace(node_ptr);
+                                    let fallback_res =
+                                        self.lower_node(node, false).await?;
+                                    self.bypass_cse_ptr = prev_bypass;
+                                    let fallback = match fallback_res {
+                                        Ok(n) => n,
+                                        Err(reason) => return Ok(Err(reason)),
+                                    };
+                                    return self
+                                        .apply_post_nodes(fallback, post_nodes)
+                                        .await;
+                                }
+                                let sealed = self.seal_into_stage_with_budget(
+                                    candidate,
+                                    Some(format!("cse_{}", occ.group_id)),
+                                    None,
+                                )?;
+                                self.cse_stages.insert(occ.group_id, sealed.clone());
+                                sealed
+                            }
+                        }
+                    };
+
+                    let source = Source::Stage(StageSource {
+                        stage_id: binding.stage_id,
+                        schema: Arc::clone(&binding.schema),
+                        ordered: binding.ordered,
+                    });
+                    let mut operators = Vec::new();
+                    let mut out_schema = Arc::clone(&binding.schema);
+
+                    if let Some(ref canon_pred) = residual_filter {
+                        let shared_df = shared_plan.schema();
+                        let Some(resolved) =
+                            resolve_canon_expr_to_dfschema(canon_pred, shared_df)
+                        else {
+                            return internal_err!(
+                                "failed to resolve filter-factored residual predicate"
+                            );
+                        };
+                        let predicate = create_physical_expr(
+                            &resolved,
+                            shared_df,
+                            self.session.execution_props(),
+                            &self.planning_ctx,
+                        )?;
+                        operators.push(Operator::Filter {
+                            predicate,
+                            projection: None,
+                        });
+                    }
+
+                    let target_arrow = node.schema().as_arrow();
+                    if target_arrow != binding.schema.as_ref()
+                        && target_arrow.fields().len() == binding.schema.fields().len()
+                    {
+                        let expressions: ProjectionExprs = binding
+                            .schema
+                            .fields()
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, src_field)| {
+                                let dst_field = target_arrow.field(idx);
+                                ProjectionExpr {
+                                    expr: Arc::new(Column::new(src_field.name(), idx)),
+                                    alias: dst_field.name().clone(),
+                                }
+                            })
+                            .collect();
+                        let projector = expressions.make_projector_with_schema_metadata(
+                            &binding.schema,
+                            target_arrow,
+                        )?;
+                        out_schema = Arc::clone(projector.output_schema());
+                        operators.push(Operator::Projection(projector));
+                    }
+
+                    let ordering =
+                        project_ordering(&binding.schema, binding.ordering, &operators)?;
+                    let base = LoweredNode::Open(Box::new(OpenPipeline {
+                        source,
+                        #[cfg(feature = "parquet")]
+                        parquet_scan_meta: None,
+                        operators,
+                        schema: out_schema,
+                        ordering,
+                    }));
+                    return self.apply_post_nodes(base, post_nodes).await;
+                }
+                CseKind::SharedScan {
+                    shared_scan_plan,
+                    col_mapping,
+                    branch_specs,
+                    redundant_filter_ptrs,
+                    is_mem_table,
+                } => {
+                    let binding = if let Some(existing) =
+                        self.cse_stages.get(&occ.group_id).cloned()
+                    {
+                        existing
+                    } else {
+                        let candidate_res =
+                            self.lower_node(shared_scan_plan.as_ref(), false).await?;
+                        let candidate = match candidate_res {
+                            Ok(n) => n,
+                            Err(reason) => return Ok(Err(reason)),
+                        };
+                        let Some(spill_budget) = self
+                            .should_share_scan_node(
+                                &candidate,
+                                &occ,
+                                &branch_specs,
+                                is_mem_table,
+                            )
+                            .await
+                        else {
+                            self.rejected_cse_groups.insert(occ.group_id);
+                            let prev_bypass = self.bypass_cse_ptr.replace(node_ptr);
+                            let fallback_res = self.lower_node(node, false).await?;
+                            self.bypass_cse_ptr = prev_bypass;
+                            let fallback = match fallback_res {
+                                Ok(n) => n,
+                                Err(reason) => return Ok(Err(reason)),
+                            };
+                            return self.apply_post_nodes(fallback, post_nodes).await;
+                        };
+                        let sealed = self.seal_into_stage_with_budget(
+                            candidate,
+                            Some(format!("cse_scan_{}", occ.group_id)),
+                            spill_budget,
+                        )?;
+                        self.cse_stages.insert(occ.group_id, sealed.clone());
+                        sealed
+                    };
+
+                    let source = Source::Stage(StageSource {
+                        stage_id: binding.stage_id,
+                        schema: Arc::clone(&binding.schema),
+                        ordered: binding.ordered,
+                    });
+                    let mut operators = Vec::new();
+                    let mut out_schema = Arc::clone(&binding.schema);
+                    let target_arrow = node.schema().as_arrow();
+                    let is_identity = col_mapping.len() == binding.schema.fields().len()
+                        && col_mapping.iter().enumerate().all(|(i, &src)| i == src)
+                        && target_arrow == binding.schema.as_ref();
+                    if !is_identity {
+                        let expressions: ProjectionExprs = col_mapping
+                            .iter()
+                            .enumerate()
+                            .map(|(out_idx, &src_idx)| {
+                                let src_field = binding.schema.field(src_idx);
+                                let dst_field = target_arrow.field(out_idx);
+                                ProjectionExpr {
+                                    expr: Arc::new(Column::new(
+                                        src_field.name(),
+                                        src_idx,
+                                    )),
+                                    alias: dst_field.name().clone(),
+                                }
+                            })
+                            .collect();
+                        let projector = expressions.make_projector_with_schema_metadata(
+                            &binding.schema,
+                            target_arrow,
+                        )?;
+                        out_schema = Arc::clone(projector.output_schema());
+                        operators.push(Operator::Projection(projector));
+                    }
+                    let ordering =
+                        project_ordering(&binding.schema, binding.ordering, &operators)?;
+                    let base = LoweredNode::Open(Box::new(OpenPipeline {
+                        source,
+                        #[cfg(feature = "parquet")]
+                        parquet_scan_meta: None,
+                        operators,
+                        schema: out_schema,
+                        ordering,
+                    }));
+                    let remaining_post: Vec<&LogicalPlan> =
+                        if redundant_filter_ptrs.is_empty() {
+                            post_nodes
+                        } else {
+                            post_nodes
+                                .into_iter()
+                                .filter(|p| {
+                                    !redundant_filter_ptrs
+                                        .contains(&std::ptr::from_ref(*p).addr())
+                                })
+                                .collect()
+                        };
+                    return self.apply_post_nodes(base, remaining_post).await;
+                }
+            }
+        })
+    }
+
+    fn lower_node<'b>(
+        &'b mut self,
+        plan: &'b LogicalPlan,
+        count_only: bool,
+    ) -> BoxFuture<'b, Result<std::result::Result<LoweredNode, String>>> {
+        Box::pin(async move {
+            let mut post_nodes: Vec<&'b LogicalPlan> = Vec::new();
+            let mut node = plan;
+            loop {
+                let node_ptr = std::ptr::from_ref(node).addr();
+                if self.bypass_cse_ptr != Some(node_ptr)
+                    && let Some(occ) = self.cse_plan.lookup(node).cloned()
+                    && !self.rejected_cse_groups.contains(&occ.group_id)
+                {
+                    return self
+                        .lower_cse_occurrence(node, node_ptr, occ, post_nodes)
+                        .await;
                 }
 
                 match node {

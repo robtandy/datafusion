@@ -27,8 +27,9 @@ use datafusion_datasource::morsel::Morselizer;
 use datafusion_datasource::source::{DataSource, DataSourceExec};
 use datafusion_datasource_parquet::{
     AdaptiveRowFilterConfig, AdaptiveRowFilterContext, AdaptiveRowFilterMode,
-    CachedParquetFileReaderFactory, DefaultParquetFileReaderFactory, ParquetSplitConfig,
-    RowFilterSkipPredicate, file_format::ParquetFormat, metadata::DFParquetMetadata,
+    CachedParquetFileReaderFactory, DefaultParquetFileReaderFactory, ParquetAccessPlan,
+    ParquetFileMetrics, ParquetSplitConfig, RowFilterSkipPredicate,
+    RowGroupAccessPlanFilter, file_format::ParquetFormat, metadata::DFParquetMetadata,
     source::ParquetSource,
 };
 use datafusion_execution::TaskContext;
@@ -47,6 +48,7 @@ use datafusion_physical_expr::{
     LexOrdering, PhysicalExpr, PhysicalSortExpr, conjunction, create_physical_expr,
 };
 use datafusion_physical_expr_common::physical_expr::is_volatile;
+use datafusion_physical_optimizer::pruning::{PruningPredicate, PruningPredicateBuilder};
 use datafusion_physical_plan::ExecutionPlan;
 use datafusion_physical_plan::empty::EmptyExec;
 use datafusion_physical_plan::filter_pushdown::PushedDown;
@@ -111,6 +113,20 @@ pub(in crate::morsel) struct FrozenGroupFilterBinding {
     pub(in crate::morsel) scan_schema: SchemaRef,
 }
 
+fn flatten_physical_or(
+    expr: &Arc<dyn PhysicalExpr>,
+    out: &mut Vec<Arc<dyn PhysicalExpr>>,
+) {
+    if let Some(bin) = expr.downcast_ref::<BinaryExpr>()
+        && *bin.op() == ExprOperator::Or
+    {
+        flatten_physical_or(bin.left(), out);
+        flatten_physical_or(bin.right(), out);
+    } else {
+        out.push(Arc::clone(expr));
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct ParquetScan {
     pub(super) table: String,
@@ -121,6 +137,9 @@ pub(super) struct ParquetScan {
     pushdown_filters: bool,
     bulk_scan_plan: Option<BulkScanPlan>,
     dynamic_join_filters: Vec<JoinFilterBinding>,
+    /// Dynamic join filter IDs proven universally valid across ALL consumers
+    /// of an enclosing shared CSE stage.
+    universal_shared_filter_ids: Vec<usize>,
     dynamic_topn_filter: Option<Box<TopNFilterBinding>>,
     dynamic_frozen_group_filter: Option<Box<FrozenGroupFilterBinding>>,
     pub(super) metrics: ExecutionPlanMetricsSet,
@@ -177,6 +196,7 @@ impl ParquetScan {
             pushdown_filters: false,
             bulk_scan_plan: None,
             dynamic_join_filters: Vec::new(),
+            universal_shared_filter_ids: Vec::new(),
             dynamic_topn_filter: None,
             dynamic_frozen_group_filter: None,
             metrics: ExecutionPlanMetricsSet::new(),
@@ -881,8 +901,8 @@ impl ParquetScan {
         }
         let mut interval_conjuncts = Vec::new();
         let mut other_conjuncts = Vec::new();
-        for c in &all_conjuncts {
-            let cols = collect_columns(c);
+        let is_interval_supported = |expr: &Arc<dyn PhysicalExpr>| -> bool {
+            let cols = collect_columns(expr);
             let cols_have_bounds = !cols.is_empty()
                 && cols.iter().all(|col| {
                     stats.column_statistics.get(col.index()).is_some_and(|cs| {
@@ -891,7 +911,7 @@ impl ParquetScan {
                     })
                 });
             let is_non_int_equality = allow_one
-                && c.downcast_ref::<BinaryExpr>().is_some_and(|bin| {
+                && expr.downcast_ref::<BinaryExpr>().is_some_and(|bin| {
                     *bin.op() == ExprOperator::Eq
                         && cols.iter().any(|col| {
                             file_schema.fields().get(col.index()).is_some_and(|f| {
@@ -904,47 +924,167 @@ impl ParquetScan {
                             })
                         })
                 });
-            if !is_non_int_equality
+            !is_non_int_equality
                 && cols_have_bounds
                 && datafusion_physical_expr::intervals::utils::check_support(
-                    c,
+                    expr,
                     file_schema,
                 )
-            {
+        };
+        for c in &all_conjuncts {
+            if is_interval_supported(c) {
                 interval_conjuncts.push(Arc::clone(c));
             } else {
                 other_conjuncts.push(Arc::clone(c));
             }
         }
-        if interval_conjuncts.is_empty() {
-            return (None, all_conjuncts);
-        }
-        let selectivity = datafusion_physical_expr::AnalysisContext::try_from_statistics(
-            file_schema,
-            &stats.column_statistics,
-        )
-        .ok()
-        .and_then(|ctx| {
-            datafusion_physical_expr::analyze(
-                &conjunction(interval_conjuncts),
-                ctx,
+        let mut combined_sel: Option<f64> = None;
+        if !interval_conjuncts.is_empty() {
+            let sel = datafusion_physical_expr::AnalysisContext::try_from_statistics(
                 file_schema,
+                &stats.column_statistics,
             )
             .ok()
-        })
-        .and_then(|res| res.selectivity)
-        .filter(|sel| {
-            sel.is_finite()
-                && if allow_one {
-                    (0.0..=1.0).contains(sel)
-                } else {
-                    (0.0..1.0).contains(sel)
-                }
-        });
-        match selectivity {
-            Some(sel) => (Some(sel.clamp(1e-6, 1.0)), other_conjuncts),
-            None => (None, all_conjuncts),
+            .and_then(|ctx| {
+                datafusion_physical_expr::analyze(
+                    &conjunction(interval_conjuncts),
+                    ctx,
+                    file_schema,
+                )
+                .ok()
+            })
+            .and_then(|res| res.selectivity)
+            .filter(|sel| sel.is_finite() && (0.0..=1.0).contains(sel));
+            if let Some(s) = sel {
+                combined_sel = Some(s.clamp(1e-6, 1.0));
+            }
         }
+
+        // Also analyze top-level OR disjunctions whose branches are each
+        // interval-supported (e.g. `d_year = 2001 OR d_year = 2002`) by summing
+        // branch interval selectivities (clamped to 1.0).
+        let mut remaining = Vec::with_capacity(other_conjuncts.len());
+        for c in other_conjuncts {
+            let mut or_branches = Vec::new();
+            flatten_physical_or(&c, &mut or_branches);
+            if or_branches.len() >= 2
+                && or_branches.len() <= 32
+                && or_branches.iter().all(|b| {
+                    let b_conjs = split_conjunction(b);
+                    !b_conjs.is_empty()
+                        && b_conjs.iter().all(|bc| is_interval_supported(bc))
+                })
+            {
+                let mut sum_sel = 0.0_f64;
+                let mut all_ok = true;
+                for b in &or_branches {
+                    let b_sel =
+                        datafusion_physical_expr::AnalysisContext::try_from_statistics(
+                            file_schema,
+                            &stats.column_statistics,
+                        )
+                        .ok()
+                        .and_then(|ctx| {
+                            datafusion_physical_expr::analyze(b, ctx, file_schema).ok()
+                        })
+                        .and_then(|res| res.selectivity)
+                        .filter(|s| s.is_finite() && (0.0..=1.0).contains(s));
+                    if let Some(s) = b_sel {
+                        sum_sel += s;
+                    } else {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if all_ok {
+                    let or_sel = sum_sel.clamp(1e-6, 1.0);
+                    combined_sel = Some(combined_sel.unwrap_or(1.0) * or_sel);
+                    continue;
+                }
+            }
+            remaining.push(c);
+        }
+
+        match combined_sel {
+            Some(sel) if allow_one || sel < 1.0 => {
+                (Some(sel.clamp(1e-6, 1.0)), remaining)
+            }
+            _ => (None, all_conjuncts),
+        }
+    }
+
+    /// Estimate `(total_rows, per_predicate_surviving_rg_rows)` using cached
+    /// Parquet footer metadata and row-group statistics pruning. Returns `None`
+    /// if metadata is unavailable or the scan spans more than 16 files.
+    pub(super) async fn estimate_pruned_row_group_rows(
+        &self,
+        session: &dyn Session,
+        predicates: &[Option<Arc<dyn PhysicalExpr>>],
+    ) -> Option<(usize, Vec<usize>)> {
+        let config = self.config.as_ref()?;
+        if self.files.is_empty() || self.files.len() > 16 {
+            return None;
+        }
+        let store = session
+            .runtime_env()
+            .object_store(&config.object_store_url)
+            .ok()?;
+        let cache = session
+            .runtime_env()
+            .cache_manager
+            .get_file_metadata_cache();
+        let file_schema = config.file_schema();
+
+        let pruning_preds: Vec<Option<PruningPredicate>> = predicates
+            .iter()
+            .map(|p| {
+                let expr = p.as_ref()?;
+                let rebound =
+                    reassign_expr_columns(Arc::clone(expr), file_schema).ok()?;
+                let pp = PruningPredicateBuilder::new()
+                    .with_file_schema(Arc::clone(file_schema))
+                    .try_build(rebound)
+                    .ok()?;
+                (!pp.always_true()).then_some(pp)
+            })
+            .collect();
+
+        let dummy_metrics = ExecutionPlanMetricsSet::new();
+        let file_metrics = ParquetFileMetrics::new(0, "cse_rg_est", &dummy_metrics);
+
+        let mut total_rows = 0usize;
+        let mut surviving = vec![0usize; predicates.len()];
+        for file in self.files.iter() {
+            let metadata = DFParquetMetadata::new(&store, &file.object_meta)
+                .with_file_metadata_cache(Some(Arc::clone(&cache)))
+                .fetch_metadata()
+                .await
+                .ok()?;
+            let rgs = metadata.row_groups();
+            let file_rows: usize = rgs.iter().map(|rg| rg.num_rows() as usize).sum();
+            total_rows = total_rows.saturating_add(file_rows);
+            for (idx, pp_opt) in pruning_preds.iter().enumerate() {
+                let Some(pp) = pp_opt else {
+                    surviving[idx] = surviving[idx].saturating_add(file_rows);
+                    continue;
+                };
+                let mut filter =
+                    RowGroupAccessPlanFilter::new(ParquetAccessPlan::new_all(rgs.len()));
+                filter.prune_by_statistics_with_metadata(
+                    file_schema.as_ref(),
+                    metadata.as_ref(),
+                    pp,
+                    &file_metrics,
+                );
+                let plan = filter.build();
+                let mut kept_rows = 0usize;
+                for rg_idx in plan.row_group_indexes() {
+                    kept_rows = kept_rows.saturating_add(rgs[rg_idx].num_rows() as usize);
+                }
+                surviving[idx] = surviving[idx].saturating_add(kept_rows);
+            }
+        }
+        Some((total_rows, surviving))
     }
 
     fn has_selective_dynamic_bloom(
@@ -2278,6 +2418,96 @@ pub(super) fn collect_pipeline_bound_filter_ids(
     }
 }
 
+pub(super) fn collect_pipeline_universal_filter_ids(
+    pipeline: &Pipeline,
+    stages: &[StageSpec],
+    out: &mut HashSet<usize>,
+) {
+    match &pipeline.source {
+        Source::Parquet(pq) => {
+            for &fid in &pq.universal_shared_filter_ids {
+                out.insert(fid);
+            }
+        }
+        Source::Stage(stage_src) => {
+            if let Some(spec) = stages.get(stage_src.stage_id.0) {
+                collect_pipeline_universal_filter_ids(&spec.pipeline, stages, out);
+            }
+        }
+        Source::Union(union_src) => {
+            for branch in &union_src.branches {
+                collect_pipeline_universal_filter_ids(branch, stages, out);
+            }
+        }
+        Source::Memory(_) | Source::MetadataValues(_) => {}
+    }
+    for op in &pipeline.operators {
+        if let Operator::HashProbe(probe) = op {
+            collect_pipeline_universal_filter_ids(&probe.build_pipeline, stages, out);
+        }
+    }
+}
+
+fn mark_pipeline_universal_filter_id(
+    pipeline: &mut Pipeline,
+    earlier_stages: &mut [StageSpec],
+    stage_ref_counts: &[usize],
+    filter_id: usize,
+) {
+    match &mut pipeline.source {
+        Source::Parquet(pq) => {
+            if pq
+                .dynamic_join_filters()
+                .iter()
+                .any(|b| b.filter_id == filter_id)
+                && !pq.universal_shared_filter_ids.contains(&filter_id)
+            {
+                pq.universal_shared_filter_ids.push(filter_id);
+            }
+        }
+        Source::Stage(stage_src)
+            if stage_src.stage_id.0 < earlier_stages.len()
+                && stage_ref_counts[stage_src.stage_id.0] == 1 =>
+        {
+            let (sub_earlier, rest) = earlier_stages.split_at_mut(stage_src.stage_id.0);
+            if let Some(sub_pipeline) = Arc::get_mut(&mut rest[0].pipeline) {
+                mark_pipeline_universal_filter_id(
+                    sub_pipeline,
+                    sub_earlier,
+                    stage_ref_counts,
+                    filter_id,
+                );
+            }
+        }
+        Source::Union(union_src) => {
+            for branch_arc in &mut union_src.branches {
+                if let Some(branch) = Arc::get_mut(branch_arc) {
+                    mark_pipeline_universal_filter_id(
+                        branch,
+                        earlier_stages,
+                        stage_ref_counts,
+                        filter_id,
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+    for op in &mut pipeline.operators {
+        if let Operator::HashProbe(probe_arc) = op
+            && let Some(probe) = Arc::get_mut(probe_arc)
+            && let Some(build_pipeline) = Arc::get_mut(&mut probe.build_pipeline)
+        {
+            mark_pipeline_universal_filter_id(
+                build_pipeline,
+                earlier_stages,
+                stage_ref_counts,
+                filter_id,
+            );
+        }
+    }
+}
+
 fn build_pipeline_is_filtered(pipeline: &Pipeline) -> bool {
     match &pipeline.source {
         Source::Stage(_) => return true,
@@ -2390,7 +2620,7 @@ fn bind_pipeline_dynamic_join_filters_with_stages(
 
         let key_opts: Vec<Option<Arc<dyn PhysicalExpr>>> =
             probe_keys.into_iter().map(Some).collect();
-        let (bound_any, any_pushdown) = push_filter_into_prefix(
+        let (mut bound_any, mut any_pushdown) = push_filter_into_prefix(
             source,
             &mut operators[..op_idx],
             &schemas[..=op_idx],
@@ -2399,6 +2629,17 @@ fn bind_pipeline_dynamic_join_filters_with_stages(
             stages_prefix,
             stage_ref_counts,
         )?;
+        let (univ_bound, univ_pushdown) = push_universal_filter_into_shared_stages(
+            source,
+            &operators[..op_idx],
+            &schemas[..=op_idx],
+            filter_id,
+            &key_opts,
+            stages_prefix,
+            stage_ref_counts,
+        )?;
+        bound_any |= univ_bound;
+        any_pushdown |= univ_pushdown;
         if bound_any {
             backward_bound.push((op_idx, any_pushdown));
         }
@@ -2848,6 +3089,194 @@ fn push_filter_into_prefix(
         // BuildSemi/BuildAnti only emit build columns; earlier probe columns do not survive.
         if kind != ProbeJoinKind::Inner {
             break;
+        }
+    }
+
+    Ok((bound_any, any_pushdown))
+}
+
+/// Push dynamic join filter `filter_id` (produced by an `Inner` or `ProbeSemi`
+/// join after `prefix_ops`) into any multi-consumer shared stage `S` whose
+/// **entire** set of DAG references (`stage_ref_counts[S]`) sits in this
+/// pipeline's `Inner`-joined prefix (`source` + `Inner` builds in `prefix_ops`)
+/// and equates the **exact same** output column(s) of `S` with `key_exprs`.
+///
+/// Because every consumer of `S` across the whole DAG must satisfy `filter_id`
+/// on the same output column(s) of `S`, and `filter_id`'s build pipeline sits
+/// strictly after all consumers of `S` (zero dependency cycles), pushing
+/// `filter_id` into `S` is 100% semantically exact for every consumer.
+fn push_universal_filter_into_shared_stages(
+    source: &Source,
+    prefix_ops: &[Operator],
+    schemas: &[SchemaRef],
+    filter_id: usize,
+    key_exprs: &[Option<Arc<dyn PhysicalExpr>>],
+    stages_prefix: &mut [StageSpec],
+    stage_ref_counts: &[usize],
+) -> Result<(bool, bool)> {
+    let mut stage_consumers: HashMap<usize, Vec<Vec<Option<usize>>>> = HashMap::new();
+    let mut all_inner = true;
+
+    for u in (0..prefix_ops.len()).rev() {
+        let Operator::HashProbe(p) = &prefix_ops[u] else {
+            continue;
+        };
+        if p.kind != ProbeJoinKind::Inner {
+            all_inner = false;
+            break;
+        }
+        if let Source::Stage(stage_src) = &p.build_pipeline.source
+            && stage_src.stage_id.0 < stages_prefix.len()
+            && stage_ref_counts[stage_src.stage_id.0] >= 2
+            && let Sink::HashJoinBuild(build_sink) = &p.build_pipeline.sink
+        {
+            let build_schemas = compute_pipeline_schemas(
+                &p.build_pipeline.source,
+                &p.build_pipeline.operators,
+            )?;
+            let build_sink_input_schema = build_schemas.last().unwrap();
+            let mut stage_cols: Vec<Option<usize>> = Vec::with_capacity(key_exprs.len());
+            for expr_opt in key_exprs {
+                let Some(e) = expr_opt else {
+                    stage_cols.push(None);
+                    continue;
+                };
+                // 1) Direct remap if the build column survived in `p.output_projection`.
+                let mut build_key = remap_probe_key_to_scan(
+                    Arc::clone(e),
+                    &prefix_ops[u + 1..],
+                    &schemas[u + 1..],
+                )?
+                .map(|mapped_to_u_out| {
+                    remap_expr_to_build_input(
+                        mapped_to_u_out,
+                        &p.output_projection,
+                        build_sink.payload_columns(),
+                        build_sink_input_schema,
+                    )
+                })
+                .transpose()?
+                .flatten();
+
+                // 2) Inner-join key equality (`p.probe_key[j] == p.build_key[j]`):
+                // even when `p.output_projection` kept only the probe key, any
+                // downstream filter on that probe key equally constrains the
+                // matching build key under `NullEqualsNothing`.
+                if build_key.is_none()
+                    && p.null_equality() == NullEquality::NullEqualsNothing
+                    && let Some(probe_in_expr) = remap_probe_key_to_scan(
+                        Arc::clone(e),
+                        &prefix_ops[u..],
+                        &schemas[u..],
+                    )?
+                    && let Some(probe_in_col) = probe_in_expr.downcast_ref::<Column>()
+                {
+                    for (j, pk) in p.probe_key_exprs().iter().enumerate() {
+                        if let Some(pk_col) = pk.downcast_ref::<Column>()
+                            && pk_col.index() == probe_in_col.index()
+                            && let Some(bk) = build_sink.key_exprs().get(j)
+                        {
+                            build_key = Some(Arc::clone(bk));
+                            break;
+                        }
+                    }
+                }
+
+                let stage_col = match build_key {
+                    Some(bk) => remap_probe_key_to_scan(
+                        bk,
+                        &p.build_pipeline.operators,
+                        &build_schemas,
+                    )?
+                    .and_then(|ex| ex.downcast_ref::<Column>().map(Column::index)),
+                    None => None,
+                };
+                stage_cols.push(stage_col);
+            }
+            stage_consumers
+                .entry(stage_src.stage_id.0)
+                .or_default()
+                .push(stage_cols);
+        }
+    }
+
+    if all_inner
+        && let Source::Stage(stage_src) = source
+        && stage_src.stage_id.0 < stages_prefix.len()
+        && stage_ref_counts[stage_src.stage_id.0] >= 2
+    {
+        let mut stage_cols: Vec<Option<usize>> = Vec::with_capacity(key_exprs.len());
+        for expr_opt in key_exprs {
+            let stage_col = match expr_opt {
+                Some(e) => remap_probe_key_to_scan(Arc::clone(e), prefix_ops, schemas)?
+                    .and_then(|ex| ex.downcast_ref::<Column>().map(Column::index)),
+                None => None,
+            };
+            stage_cols.push(stage_col);
+        }
+        stage_consumers
+            .entry(stage_src.stage_id.0)
+            .or_default()
+            .push(stage_cols);
+    }
+
+    let mut bound_any = false;
+    let mut any_pushdown = false;
+    let mut candidate_ids: Vec<usize> = stage_consumers.keys().copied().collect();
+    candidate_ids.sort_unstable();
+    for stage_id in candidate_ids {
+        let entries = &stage_consumers[&stage_id];
+        if entries.len() != stage_ref_counts[stage_id] {
+            continue;
+        }
+        let first = &entries[0];
+        if !first.iter().any(Option::is_some) || !entries[1..].iter().all(|e| e == first)
+        {
+            continue;
+        }
+        let (earlier_stages, rest) = stages_prefix.split_at_mut(stage_id);
+        let target_stage = &mut rest[0];
+        let stage_out_keys: Vec<Option<Arc<dyn PhysicalExpr>>> = first
+            .iter()
+            .map(|col_opt| {
+                col_opt.map(|idx| {
+                    let name = target_stage.output_schema.field(idx).name();
+                    Arc::new(Column::new(name, idx)) as Arc<dyn PhysicalExpr>
+                })
+            })
+            .collect();
+        if let Some(target_pipeline) = Arc::get_mut(&mut target_stage.pipeline) {
+            let target_schemas = compute_pipeline_schemas(
+                &target_pipeline.source,
+                &target_pipeline.operators,
+            )?;
+            let pre_sink_schema = target_schemas.last().expect("non-empty schemas");
+            if let Some(pre_sink_keys) = remap_keys_through_stage_sink(
+                &target_pipeline.sink,
+                pre_sink_schema,
+                &stage_out_keys,
+            )? && pre_sink_keys.iter().any(Option::is_some)
+            {
+                let (sub_bound, sub_pushdown) = push_filter_into_prefix(
+                    &mut target_pipeline.source,
+                    &mut target_pipeline.operators,
+                    &target_schemas,
+                    filter_id,
+                    &pre_sink_keys,
+                    earlier_stages,
+                    stage_ref_counts,
+                )?;
+                if sub_bound {
+                    mark_pipeline_universal_filter_id(
+                        target_pipeline,
+                        earlier_stages,
+                        stage_ref_counts,
+                        filter_id,
+                    );
+                    bound_any = true;
+                    any_pushdown |= sub_pushdown;
+                }
+            }
         }
     }
 
