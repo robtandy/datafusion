@@ -15,6 +15,7 @@ use arrow::array::{
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::row::{OwnedRow, RowConverter, SortField};
 use datafusion::common::config::MorselMode;
+use datafusion::common::hash_utils::{RandomState, create_hashes};
 use datafusion::datasource::MemTable;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::SessionStateBuilder;
@@ -684,8 +685,8 @@ async fn morsel_window_utf8view_many_partitions_and_skew_spill_parity() -> Resul
                FROM sv ORDER BY id";
     assert_window_parity(&stock, &morsel, sql, true).await?;
 
-    // Tight-memory spill on a skewed dataset (2 distinct partition keys, 1 large + 1 small)
-    // to exercise recursive split / sorted-run spill fallback and zero leaked memory.
+    // Tight-memory finalize-time spill on a skewed dataset (90% of rows in one
+    // partition key, 10% across 20 keys) verifying Stock parity and zero leaked memory.
     let skew_schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int32, false),
         Field::new("k", DataType::Int32, false),
@@ -950,6 +951,143 @@ async fn morsel_window_self_join_and_stacked_unpartitioned_no_memory_blowup() ->
             disk_pool.reserved(),
             0,
             "{label} (disk) memory pool must be fully released"
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn morsel_window_out_of_core_ingest_recursive_split_and_sorted_fallback_parity()
+-> Result<()> {
+    // Forces all three Window out-of-core spill paths under a tight GreedyMemoryPool:
+    // (a) ingestion-time spilling in `WindowPartitionStore::push_permuted_batch`,
+    // (b) recursive radix split in `finalize_spilled_partition` (L0 bits [51..57)
+    //     colliding, L1 bits [47..51) spread uniformly), and
+    // (c) `finalize_sorted_spill_fallback` (L0+L1 bits [47..57) all colliding so
+    //     L1 split makes no progress, while each individual PARTITION BY group is small).
+    const GROUP_HASH_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
+    let rs = RandomState::with_seed(GROUP_HASH_SEED);
+
+    let mine_keys = |count: usize, collide_l1: bool| -> Result<Vec<i64>> {
+        let mut out = Vec::with_capacity(count);
+        let mut base = 0i64;
+        let mut hashes = vec![0u64; 8192];
+        while out.len() < count {
+            let cands: Vec<i64> = (base..base + 8192).collect();
+            let arr: arrow::array::ArrayRef = Arc::new(Int64Array::from(cands.clone()));
+            hashes.fill(0);
+            create_hashes(&[arr], &rs, &mut hashes)?;
+            for (i, &h) in hashes.iter().enumerate() {
+                let matched = if collide_l1 {
+                    (h >> 47).trailing_zeros() >= 10
+                } else {
+                    (h >> 51).trailing_zeros() >= 6
+                };
+                if matched {
+                    out.push(cands[i]);
+                    if out.len() >= count {
+                        break;
+                    }
+                }
+            }
+            base += 8192;
+        }
+        Ok(out)
+    };
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, true),
+        Field::new("o", DataType::Int64, false),
+        Field::new("v", DataType::Int64, true),
+        Field::new("pad", DataType::Utf8, false),
+    ]));
+    let pad_str = "p".repeat(160);
+
+    let make_colliding_table = |keys: &[i64]| -> Result<Arc<MemTable>> {
+        let mut parts: Vec<Vec<RecordBatch>> = vec![Vec::new(); 4];
+        for rep in 0..3i64 {
+            for (chunk_idx, chunk) in keys.chunks(256).enumerate() {
+                let mut ks: Vec<Option<i64>> = Vec::with_capacity(chunk.len() + 1);
+                let mut os: Vec<i64> = Vec::with_capacity(chunk.len() + 1);
+                let mut vs: Vec<Option<i64>> = Vec::with_capacity(chunk.len() + 1);
+                let mut pads: Vec<String> = Vec::with_capacity(chunk.len() + 1);
+                // Include NULL partition keys alongside colliding keys.
+                ks.push(None);
+                os.push(rep * 100 + chunk_idx as i64);
+                vs.push(Some(rep + 1));
+                pads.push(format!("{pad_str}_null_{rep}_{chunk_idx:03}"));
+                for (j, &k) in chunk.iter().enumerate() {
+                    ks.push(Some(k));
+                    os.push(((j as i64) * 19 + rep * 11) % 251);
+                    vs.push(if (j + rep as usize).is_multiple_of(9) {
+                        None
+                    } else {
+                        Some(((j as i64) * 7 + rep * 3) % 100)
+                    });
+                    pads.push(format!("{pad_str}_{rep}_{j:04}"));
+                }
+                parts[(rep as usize * 8 + chunk_idx) % 4].push(RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int64Array::from(ks)),
+                        Arc::new(Int64Array::from(os)),
+                        Arc::new(Int64Array::from(vs)),
+                        Arc::new(StringArray::from(pads)),
+                    ],
+                )?);
+            }
+        }
+        Ok(Arc::new(MemTable::try_new(Arc::clone(&schema), parts)?))
+    };
+
+    let sql = "SELECT k, o, v, \
+                      ROW_NUMBER() OVER (PARTITION BY k ORDER BY o ASC, pad ASC) AS rn, \
+                      RANK() OVER (PARTITION BY k ORDER BY o ASC) AS rk, \
+                      SUM(v) OVER (PARTITION BY k ORDER BY o ASC, pad ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_sum, \
+                      LAG(v) OVER (PARTITION BY k ORDER BY o ASC, pad ASC) AS prev_v \
+               FROM t";
+
+    for (label, key_count, collide_l1) in [
+        ("ingest_and_recursive_l1_split", 1_500usize, false),
+        ("ingest_and_sorted_spill_fallback", 1_024usize, true),
+    ] {
+        let keys = mine_keys(key_count, collide_l1)?;
+        let table = make_colliding_table(&keys)?;
+
+        let stock = stock_context(4, 256);
+        stock.register_table("t", Arc::clone(&table) as _)?;
+        let expected = to_rows(
+            &collect(physical(&stock, sql).await?, stock.task_ctx()).await?,
+            true,
+        )?;
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256 * 1024));
+        let morsel = morsel_context_with_runtime(
+            4,
+            256,
+            Arc::clone(&pool),
+            DiskManagerMode::OsTmpDirectory,
+        )?;
+        morsel.register_table("t", Arc::clone(&table) as _)?;
+
+        let plan = physical(&morsel, sql).await?;
+        let actual_batches = collect(Arc::clone(&plan), morsel.task_ctx()).await?;
+        let actual = to_rows(&actual_batches, true)?;
+        assert_eq!(actual, expected, "{label}: parity mismatch");
+
+        let metrics = plan.metrics().expect("expected execution metrics");
+        let spill_count = metrics.spill_count().unwrap_or(0);
+        let spilled_bytes = metrics.spilled_bytes().unwrap_or(0);
+        assert!(
+            spill_count > 0 && spilled_bytes > 0,
+            "{label}: expected spill_count > 0 and spilled_bytes > 0, got count={spill_count}, bytes={spilled_bytes}"
+        );
+        drop(plan);
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "{label}: memory pool must be fully released"
         );
     }
 

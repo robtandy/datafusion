@@ -57,6 +57,13 @@ use super::{Operator, abort_and_drain, apply_operators, supported_expr};
 
 const SPILLED_FLUSH_CAP_BYTES: usize = 16 * 1024 * 1024;
 
+#[cfg(test)]
+pub(super) static TEST_INGEST_SPILL_COUNT: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+pub(super) static TEST_RECURSIVE_SPLIT_COUNT: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+pub(super) static TEST_SORTED_FALLBACK_COUNT: AtomicUsize = AtomicUsize::new(0);
+
 #[derive(Debug)]
 struct WindowSinkInner {
     input_schema: SchemaRef,
@@ -98,7 +105,7 @@ impl WindowSinkInner {
 pub(super) struct WindowSink {
     inner: Arc<WindowSinkInner>,
     #[cfg(test)]
-    pub(super) finalize_gate: Option<Arc<tokio::sync::Barrier>>,
+    pub(super) finalize_gate: Option<super::tests::FinalizeGate>,
 }
 
 impl WindowSink {
@@ -412,6 +419,8 @@ impl WindowPartitionStore {
             };
             self.spilled = true;
             spill_ctx.mark_spilled();
+            #[cfg(test)]
+            TEST_INGEST_SPILL_COUNT.fetch_add(1, Ordering::Relaxed);
             let num_parts = self.num_partitions();
             let writers =
                 spill_ctx.get_or_init_partition_writers(num_parts, "MorselWindowSpill");
@@ -793,6 +802,12 @@ impl FinalizedWindow {
                     drop(mem_chunks);
                     drop(input_res);
                     return Err(err);
+                }
+                Err(join_err) if join_err.is_panic() => {
+                    abort_and_drain(&mut join_set).await;
+                    drop(mem_chunks);
+                    drop(input_res);
+                    std::panic::resume_unwind(join_err.into_panic());
                 }
                 Err(join_err) => {
                     abort_and_drain(&mut join_set).await;
@@ -1389,6 +1404,8 @@ fn finalize_spilled_partition<'a>(
 
             let max_sub = sub_rows.iter().copied().max().unwrap_or(0);
             if total_rows > 0 && max_sub * 20 < total_rows * 19 {
+                #[cfg(test)]
+                TEST_RECURSIVE_SPLIT_COUNT.fetch_add(1, Ordering::Relaxed);
                 for files in sub_files {
                     if tx.is_closed() {
                         return Ok(());
@@ -1467,6 +1484,8 @@ async fn finalize_sorted_spill_fallback(
             "Window spill fallback requires non-empty sort keys"
         ));
     };
+    #[cfg(test)]
+    TEST_SORTED_FALLBACK_COUNT.fetch_add(1, Ordering::Relaxed);
 
     // Phase 1: Sort each buffered chunk in memory and write sorted spill runs.
     let run_res = MemoryConsumer::new("MorselWindowSortedFallback")
