@@ -360,6 +360,9 @@ impl ResultOpsRef {
                 super::Sink::Aggregate {
                     result_operators, ..
                 }
+                | super::Sink::Window {
+                    result_operators, ..
+                }
                 | super::Sink::LimitedAggregate {
                     result_operators, ..
                 }

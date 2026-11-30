@@ -3011,6 +3011,7 @@ fn remap_keys_through_stage_sink(
         }
         Sink::Result => Ok(Some(stage_out_keys.to_vec())),
         Sink::Count { .. }
+        | Sink::Window { .. }
         | Sink::TopN { .. }
         | Sink::Limit { .. }
         | Sink::LimitedDistinct { .. }
