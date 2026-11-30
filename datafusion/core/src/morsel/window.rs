@@ -10,7 +10,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use arrow::array::{ArrayRef, RecordBatch};
+use arrow::array::{Array, ArrayRef, BinaryViewArray, RecordBatch, StringViewArray};
 use arrow::compute::{
     SortColumn, SortOptions, concat, lexsort_to_indices, take_record_batch,
 };
@@ -833,6 +833,57 @@ async fn emit_processed_batch(
     Ok(sent)
 }
 
+/// Estimate the memory footprint of just the sliced rows in `batch`, without
+/// charging the full underlying buffer size of a parent `RadixChunk` (whose
+/// buffers are shared across all radix partitions and already accounted for in
+/// `input_res`).
+fn batch_slice_memory_size(batch: &RecordBatch) -> usize {
+    batch
+        .columns()
+        .iter()
+        .map(|col| match col.data_type() {
+            DataType::Utf8View => {
+                let arr = col
+                    .as_any()
+                    .downcast_ref::<StringViewArray>()
+                    .expect("Utf8View column");
+                let views_bytes = arr.len() * size_of::<u128>();
+                let null_bytes = arr.nulls().map_or(0, |n| n.len().div_ceil(8));
+                let data_bytes: usize = arr
+                    .views()
+                    .iter()
+                    .map(|&v| {
+                        let len = (v as u32) as usize;
+                        if len > 12 { len } else { 0 }
+                    })
+                    .sum();
+                views_bytes + null_bytes + data_bytes
+            }
+            DataType::BinaryView => {
+                let arr = col
+                    .as_any()
+                    .downcast_ref::<BinaryViewArray>()
+                    .expect("BinaryView column");
+                let views_bytes = arr.len() * size_of::<u128>();
+                let null_bytes = arr.nulls().map_or(0, |n| n.len().div_ceil(8));
+                let data_bytes: usize = arr
+                    .views()
+                    .iter()
+                    .map(|&v| {
+                        let len = (v as u32) as usize;
+                        if len > 12 { len } else { 0 }
+                    })
+                    .sum();
+                views_bytes + null_bytes + data_bytes
+            }
+            _ => col
+                .to_data()
+                .get_slice_memory_size()
+                .unwrap_or_else(|_| col.get_array_memory_size()),
+        })
+        .sum()
+}
+
 async fn evaluate_partition_batches(
     inner: &WindowSinkInner,
     mut batches: Vec<RecordBatch>,
@@ -849,7 +900,7 @@ async fn evaluate_partition_batches(
     let batch = if batches.len() == 1 {
         batches.pop().unwrap()
     } else {
-        let est_bytes: usize = batches.iter().map(get_record_batch_memory_size).sum();
+        let est_bytes: usize = batches.iter().map(batch_slice_memory_size).sum();
         reservation.try_resize(est_bytes)?;
         concat_batches_compact_views(&inner.input_schema, &batches)?
     };
@@ -858,7 +909,7 @@ async fn evaluate_partition_batches(
         return Ok(());
     }
 
-    let batch_bytes = get_record_batch_memory_size(&batch);
+    let batch_bytes = batch_slice_memory_size(&batch);
     let sorted = if inner.full_sort_exprs.is_empty() {
         reservation.try_resize(batch_bytes)?;
         batch
@@ -875,7 +926,7 @@ async fn evaluate_partition_batches(
         drop(sort_cols);
         drop(indices);
         drop(batch);
-        reservation.resize(get_record_batch_memory_size(&taken));
+        reservation.resize(batch_slice_memory_size(&taken));
         taken
     };
 
@@ -977,8 +1028,7 @@ async fn evaluate_sorted_groups(
                 let merged = concat_batches_compact_views(&single_schema, &batches)?;
                 combined_win.push(Arc::clone(merged.column(0)));
             } else {
-                let refs: Vec<&dyn arrow::array::Array> =
-                    col_parts.iter().map(Arc::as_ref).collect();
+                let refs: Vec<&dyn Array> = col_parts.iter().map(Arc::as_ref).collect();
                 let merged = concat(&refs)?;
                 col_parts.clear();
                 combined_win.push(merged);
@@ -1510,7 +1560,7 @@ async fn finalize_sorted_spill_fallback(
             if !same_as_cur {
                 cur_key = Some(row_key.owned());
             }
-            let s_bytes = get_record_batch_memory_size(&slice);
+            let s_bytes = batch_slice_memory_size(&slice);
             cur_group_bytes = cur_group_bytes.saturating_add(s_bytes);
             group_res.try_resize(cur_group_bytes)?;
             cur_group.push(slice);

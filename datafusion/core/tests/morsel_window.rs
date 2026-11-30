@@ -756,3 +756,84 @@ async fn morsel_window_utf8view_many_partitions_and_skew_spill_parity() -> Resul
 
     Ok(())
 }
+
+#[tokio::test]
+async fn morsel_window_many_small_batches_no_spurious_spill() -> Result<()> {
+    // Regression test for slice memory accounting in `evaluate_partition_batches`:
+    // `RadixChunk::part_slice` shares the permuted chunk's underlying buffers across
+    // all 64 radix partitions, so charging full buffer size per slice caused parallel
+    // workers to reserve ~W * total_input and trigger spurious spills even when the
+    // memory pool had plenty of headroom (2x-4x the input size).
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("p", DataType::Int64, false),
+        Field::new("o", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+
+    let rows_per_batch = 1024usize;
+    let num_batches = 128usize;
+    let mut batches = Vec::with_capacity(num_batches);
+    let mut input_bytes = 0usize;
+    for b in 0..num_batches {
+        let mut ps = Vec::with_capacity(rows_per_batch);
+        let mut os = Vec::with_capacity(rows_per_batch);
+        let mut vs = Vec::with_capacity(rows_per_batch);
+        for i in 0..rows_per_batch {
+            let row = (b * rows_per_batch + i) as i64;
+            ps.push((row * 37) % 1024);
+            os.push((row * 53) % 10_000);
+            vs.push(row);
+        }
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(ps)),
+                Arc::new(Int64Array::from(os)),
+                Arc::new(Int64Array::from(vs)),
+            ],
+        )?;
+        input_bytes += batch.get_array_memory_size();
+        batches.push(batch);
+    }
+
+    let table = Arc::new(MemTable::try_new(Arc::clone(&schema), vec![batches])?);
+    let sql = "SELECT p, o, v, ROW_NUMBER() OVER (PARTITION BY p ORDER BY o ASC, v ASC) AS rn \
+         FROM t";
+
+    let stock = stock_context(8, 1024);
+    stock.register_table("t", Arc::clone(&table) as _)?;
+    let expected = to_rows(
+        &collect(physical(&stock, sql).await?, stock.task_ctx()).await?,
+        true,
+    )?;
+
+    for mult in [2usize, 4] {
+        let pool: Arc<dyn MemoryPool> =
+            Arc::new(GreedyMemoryPool::new(input_bytes * mult));
+        let morsel = morsel_context_with_runtime(
+            8,
+            1024,
+            Arc::clone(&pool),
+            DiskManagerMode::OsTmpDirectory,
+        )?;
+        morsel.register_table("t", Arc::clone(&table) as _)?;
+
+        let plan = physical(&morsel, sql).await?;
+        let actual_batches = collect(Arc::clone(&plan), morsel.task_ctx()).await?;
+        let actual = to_rows(&actual_batches, true)?;
+        assert_eq!(actual, expected, "parity mismatch at {mult}x input pool");
+
+        let spill_count = plan.metrics().and_then(|m| m.spill_count()).unwrap_or(0);
+        assert_eq!(
+            spill_count, 0,
+            "expected zero spills at {mult}x input pool ({input_bytes} B input), got {spill_count}"
+        );
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "memory pool must be fully released after execution at {mult}x input pool"
+        );
+    }
+
+    Ok(())
+}
