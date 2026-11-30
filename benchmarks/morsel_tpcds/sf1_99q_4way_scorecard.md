@@ -58,9 +58,11 @@ natively in `MorselExec` after four operator milestones merged onto
   Sum, winning **`63 / 81`**) and **`stock_pushdown`** (`100.5 ms` GM /
   `11,529.7 ms` Sum — **`0.90×`** / **`1.12×` faster** GM, **`1.12×` faster**
   Sum, winning **`60 / 81`**), and narrowing the gap to **DuckDB `2.0.1`**
-  (`78.7 ms` GM / `7,835.9 ms` Sum) to **`1.14×`** GeoMean (down from
-  **`1.20×`** on the 47-query `#231` baseline) and **`1.31×`** Sum (winning
-  **`22 / 81`** queries plus 1 `0.1 ms` tie on `q03`).
+  (`78.7 ms` GM / `7,835.9 ms` Sum) to **`1.14×`** GeoMean (vs. **`1.20×`** on
+  the 47-query `#231` baseline; note that on those 47 queries roughly half of
+  the `1.20× → 1.14×` shift reflects a `+3.0%` DuckDB baseline drift, see
+  Stability section below) and **`1.31×`** Sum (winning **`22 / 81`** queries
+  plus 1 `0.1 ms` tie on `q03`).
 - **ClickHouse-Compatible Subsets (85 / 99 all, 70 / 99 non-degenerate):**
   **`morsel_pushdown`** beats **ClickHouse `26.11.1.833`** by **`2.35×`** on
   all 85 compatible queries (`79.2 ms` vs. `185.9 ms` GM = **`0.43×`**;
@@ -137,24 +139,47 @@ maintaining consistent `1.06–1.14×` proximity to DuckDB `2.0.1` and
 | **All 37 newly unlocked (`#245`–`#248`)**   |      37 |    117.8 ms (6,570.9 ms) |     106.0 ms (5,921.3 ms) |   **95.7 ms (5,080.3 ms)** |      86.9 ms (4,504.4 ms) |          **0.81×** (31/37) |         **0.90×** (25/37) |          1.10× (11/37) |  **0.45×** (32/33) |
 | **34 newly unlocked non-degenerate**        |      34 |    116.1 ms (5,213.5 ms) |     106.0 ms (4,922.7 ms) |   **96.3 ms (4,292.1 ms)** |      83.6 ms (3,473.2 ms) |          **0.83×** (28/34) |         **0.91×** (23/34) |           1.15× (8/34) |  **0.46×** (29/30) |
 
-### Stability & Improvements vs. the `#231` Baseline (Original 47 Non-Degenerate Queries)
+### Stability, Drift, and Deltas vs. the `#231` Baseline (Original 47 Non-Degenerate Queries)
 
 On the original 47 non-degenerate admitted queries from [README.md](README.md),
-unchanged baselines reproduced cleanly (`stock_default` `9,875.8 → 9,873.2 ms`
-Sum [`1.000×`], `stock_pushdown` `6,613.9 → 6,607.1 ms` [`0.999×`],
-`duckdb_default` `4,312.7 → 4,362.7 ms` [`1.012×`]), while **`morsel_pushdown`**
-improved from **`87.8 → 85.7 ms`** GeoMean (`−2.4%`) and **`6,170.0 → 6,005.4
-ms`** Sum (`−164.6 ms`, `−2.7%`), led by:
+unchanged baseline Sums were flat within `1.2%` while GeoMeans shifted upward
+by `1.8%–3.0%` between `#231` and `#249`:
+
+- `stock_default`: `105.4 → 107.3 ms` GM (`+1.8%`) / `9,875.8 → 9,873.2 ms` Sum
+  (`1.000×`)
+- `stock_pushdown`: `95.1 → 96.8 ms` GM (`+1.8%`) / `6,613.9 → 6,607.1 ms` Sum
+  (`0.999×`)
+- `duckdb_default`: `73.1 → 75.3 ms` GM (`+3.0%`) / `4,312.7 → 4,362.7 ms` Sum
+  (`1.012×`)
+- `morsel_pushdown`: **`87.8 → 85.7 ms`** GM (`−2.4%`) / **`6,170.0 → 6,005.4
+ms`** Sum (`−164.6 ms`, `−2.7%`)
+
+Roughly half of the `1.20× → 1.14×` Morsel-vs-DuckDB GeoMean narrowing on these
+47 queries comes from that `+3.0%` DuckDB baseline drift: comparing `#249`'s
+Morsel GeoMean (`85.7 ms`) against `#231`'s DuckDB baseline (`73.1 ms`) yields
+**`1.17×`**.
+
+Notable Morsel improvements since `#231`:
 
 - **`q88` (`227.7 → 80.5 ms`, `2.83×` faster):** Stage CSE
-  (`Stage cse_0 (shared, consumers=8)`) now shares the `store_sales × store ×
-household_demographics` scan across all 8 time-bucket scalar subqueries,
-  turning `q88` into a **`3.20×` win over DuckDB (`257.8 ms`)** and **`2.86×`
-  win over `stock_pushdown` (`230.5 ms`)**.
+  (`Stage cse_0 (shared, consumers=8)`) now shares the
+  `store_sales ⋈ household_demographics` probe across all 8 time-bucket
+  consumer stages (each consumer still builds its own `time_dim` and `store`
+  hash tables), turning `q88` into a **`3.20×` win over DuckDB (`257.8 ms`)**
+  and **`2.86×` win over `stock_pushdown` (`230.5 ms`)**.
 - **`q65` (`105.3 → 65.7 ms`, `1.60×` faster):** Now beats DuckDB (`80.2 ms`,
   `0.82×`) and `stock_pushdown` (`159.5 ms`, `2.43×` faster).
 - **`q04` (`833.0 → 785.6 ms`, `−47.5 ms`)** and **`q09` (`286.5 → 249.6 ms`,
   `−36.9 ms`)**.
+
+Notable Morsel regressions since `#231` (exceeding `stock_pushdown` movement):
+
+- **`q11` (`396.2 → 437.9 ms`, `+41.7 ms` / `+10.5%`):** `stock_pushdown` moved
+  `402.3 → 424.4 ms` (`+5.5%`).
+- **`q74` (`247.4 → 273.2 ms`, `+25.9 ms` / `+10.5%`):** `stock_pushdown` moved
+  `272.4 → 275.3 ms` (`+1.0%`).
+- **`q84` (`95.9 → 102.8 ms`, `+6.9 ms` / `+7.2%`):** `stock_pushdown` moved
+  `47.8 → 48.6 ms` (`+1.6%`).
 
 ### Standout Morsel Wins (Non-Degenerate 81 Queries)
 
@@ -241,38 +266,72 @@ execution gaps.
 
 ### Exact Reproduction Commands
 
+Self-contained reproduction using the same `$HOME/.cache/morsel-tpcds` layout
+as [README.md](README.md) (existing cached ClickHouse binaries, pinned venvs,
+and deterministic SF=1 Parquet directories can be reused in place):
+
 ```bash
 set -euo pipefail
-work="$HOME/.cache/issue249"
+b=benchmarks/morsel_tpcds
+work="$HOME/.cache/morsel-tpcds"
 mkdir -p "$work"
 rev=$(git rev-parse HEAD)
-ch_bin="$HOME/.cache/clickhouse/clickhouse"
-data_dir="$HOME/.cache/issue231/tpcds_sf1"
-py="$HOME/.cache/issue231/venv/bin/python"
 
-# 1. Build detached release-nonlto runner
+# 1. Reuse an existing ClickHouse static binary or install outside Git
+ch_bin="$HOME/.local/bin/clickhouse"
+if [ ! -x "$ch_bin" ] && [ -x "$HOME/.cache/clickhouse/clickhouse" ]; then
+  ch_bin="$HOME/.cache/clickhouse/clickhouse"
+fi
+if [ ! -x "$ch_bin" ]; then
+  mkdir -p "$HOME/.local/bin"
+  (cd "$HOME/.local/bin" && curl -fsSL https://clickhouse.com/ | sh)
+  ch_bin="$HOME/.local/bin/clickhouse"
+fi
+
+# 2. Build detached release-nonlto runner (zero workspace edits)
 git worktree add --detach "$work/pinned" "$rev"
 mkdir -p "$work/pinned/datafusion/core/examples"
-cp benchmarks/morsel_tpcds/tpcds_runner.rs    "$work/pinned/datafusion/core/examples/morsel_tpcds_runner.rs"
+cp "$b/tpcds_runner.rs" \
+  "$work/pinned/datafusion/core/examples/morsel_tpcds_runner.rs"
 (
   cd "$work/pinned"
-  MORSEL_BENCH_REVISION="$rev" CARGO_TARGET_DIR="$work/target"     RUSTC_WRAPPER=sccache     cargo build --locked --profile release-nonlto -j 10       -p datafusion --features math_expressions       --example morsel_tpcds_runner
+  MORSEL_BENCH_REVISION="$rev" CARGO_TARGET_DIR="$work/target" \
+    RUSTC_WRAPPER=sccache \
+    cargo build --locked --profile release-nonlto -j 10 \
+      -p datafusion --features math_expressions \
+      --example morsel_tpcds_runner
 )
 runner="$work/target/release-nonlto/examples/morsel_tpcds_runner"
 
-# 2. Verify unittest suite (--sf 0.01)
-MORSEL_TPCDS_RUNNER="$runner" MORSEL_BENCH_REVISION="$rev"   CLICKHOUSE_BIN="$ch_bin"   "$py" -B -m unittest discover -s benchmarks/morsel_tpcds -v
+# 3. Create the pinned Python environment (matches README.md Step 3)
+uv venv --python 3.12.10 "$work/venv"
+uv pip install --python "$work/venv/bin/python" -r "$b/requirements.txt"
+py="$work/venv/bin/python"
 
-# 3. Verify 99/99 admission and strict Stock parity at SF=1
-"$py" -B benchmarks/morsel_tpcds/harness.py audit "$data_dir"   --runner "$runner" --threads 8 --timeout 120 --format json   > "$work/audit_99_sf1.json"
+# 4. Verify unittest suite (--sf 0.01)
+MORSEL_TPCDS_RUNNER="$runner" MORSEL_BENCH_REVISION="$rev" \
+  CLICKHOUSE_BIN="$ch_bin" \
+  "$py" -B -m unittest discover -s "$b" -v
 
-# 4. Run quiet-host 99/99 SF=1 4-way warm-cache scorecard on 8 pinned cores
+# 5. Generate deterministic SF=1 TPC-DS Parquet tables (matches README.md Step 5)
+data_dir="$work/tpcds_sf1"
+"$py" -B "$b/harness.py" generate "$data_dir" --sf 1 --row-group-size 131072
+
+# 6. Verify 99/99 admission and strict Stock parity at SF=1
+"$py" -B "$b/harness.py" audit "$data_dir" \
+  --runner "$runner" --threads 8 --timeout 120 --format json \
+  > "$work/audit_99_sf1.json"
+
+# 7. Run quiet-host 99/99 SF=1 4-way warm-cache scorecard on 8 pinned cores
 vmstat -y 1 3
-taskset -c 0-7 "$py" -B benchmarks/morsel_tpcds/harness.py bench "$data_dir"   --runner "$runner" --revision "$rev" --clickhouse-bin "$ch_bin"   --threads 8 --timeout 120 --cache warm --warmups 1 --repeats 5   --queries all > "$work/sf1_99q_warm_4way.jsonl"
+taskset -c 0-7 "$py" -B "$b/harness.py" bench "$data_dir" \
+  --runner "$runner" --revision "$rev" --clickhouse-bin "$ch_bin" \
+  --threads 8 --timeout 120 --cache warm --warmups 1 --repeats 5 \
+  --queries all > "$work/sf1_99q_warm_4way.jsonl"
 vmstat -y 1 3
 
-# 5. Summarize and remove temporary worktree
-"$py" -B benchmarks/morsel_tpcds/harness.py summarize "$work/sf1_99q_warm_4way.jsonl"
+# 8. Summarize and remove temporary worktree
+"$py" -B "$b/harness.py" summarize "$work/sf1_99q_warm_4way.jsonl"
 git worktree remove --force "$work/pinned"
 ```
 
@@ -409,9 +468,18 @@ work/wait telemetry breaks execution down into:
   `q95`, `q18`).
 - **Sort & TopN finalize (`morsel_sort_finalize_work_ms` +
   `morsel_topn_finalize_work_ms`):** `1.5 + 7.6 = 9.1 ms` (negligible).
-- **Other Exec CPU (including parallel `WindowSink` partition sort/eval and
-  hash-aggregate finalize):** `~11.7 s` (`22.5%` of Exec CPU), dominated by
-  parallel Window evaluation on `q51`, `q67`, `q47`, `q57`, and `q70`.
+- **Unattributed Exec CPU (`exec_cpu` minus `decode`, `process`, and
+  join/sort/topn finalize counters):** `~11.7 s` (`22.5%` of Exec CPU;
+  `12.5 s` before subtracting join/sort/topn finalize). Most of this (`~8.8 s`,
+  or `9.5 s` before subtracting join/sort/topn finalize) comes from the **84
+  non-Window queries** — covering hash-aggregate finalization, stage
+  buffering/dispatch, and runtime overhead on queries such as `q23`
+  (`1,029 ms`), `q04` (`652 ms`), `q64` (`515 ms`; `770 ms` before subtracting
+  join combine+finalize), `q14` (`450 ms`), `q11` (`378 ms`), and `q22`
+  (`353 ms`). The remaining **`~2.9 s`** (`3.0 s` before subtracting
+  join/sort/topn finalize) comes from the **15 Window queries**, where it
+  combines parallel `WindowSink` partition sort/eval with upstream
+  hash-aggregate finalization (`q51`, `q67`, `q47`, `q57`, `q70`).
 - **Wait counters:** `morsel_ready_wait_ms` = `7,394.9 ms` (`morsel_pending_io_ms`
   = `8,395.4 ms`) across stage transitions; `morsel_output_wait_ms` = `305.9 ms`
   total (**`0.0 ms` on 96 / 99 queries** — `99.7%` concentrated in `q14`
@@ -432,16 +500,16 @@ gap (plus `q14` and `q02` for `Source::Union` backpressure):
 | `q28` |     300.4 |     175.0 |         +125.4 |       328.2 |   280.2 / 15.0 |        1971 |      1658.1 |        147.9 |                  0.0 |           101.0 |              0.0 |              110.9 | 6× unshared `store_sales` bucket scans (`1,658 ms` decode on `110.9 MB`)                             |
 | `q70` |     197.7 |      80.7 |         +117.0 |       227.6 |   181.2 / 11.1 |         644 |       421.7 |        119.9 |                 28.5 |            36.3 |              0.0 |               35.4 | 2× `store_sales` scan + `store_sales` join build (`27.7 ms` fin) + 2 Window stages                   |
 | `q31` |     217.4 |     102.6 |         +114.8 |       264.6 |   191.0 / 17.7 |        1118 |       853.6 |         60.1 |                  4.9 |           236.0 |              0.0 |               94.0 | 6× inlined `ss`/`ws` CTE scans (`cses=[]`; `854 ms` decode, `236 ms` `ready_wait`)                   |
-| `q47` |     223.0 |     118.7 |         +104.3 |       357.8 |   198.0 / 18.8 |        1212 |       429.7 |        339.0 |                 17.4 |            64.9 |              0.0 |               23.7 | 3 Window stages (`444 ms` Window/other CPU) + 2nd unshared `store_sales` scan                        |
+| `q47` |     223.0 |     118.7 |         +104.3 |       357.8 |   198.0 / 18.8 |        1212 |       429.7 |        339.0 |                 17.4 |            64.9 |              0.0 |               23.7 | 3 Window stages (`444 ms` unattributed CPU) + 2nd unshared `store_sales` scan                        |
 | `q74` |     273.2 |     177.1 |          +96.2 |       275.3 |   220.6 / 43.9 |        1231 |       502.5 |        484.1 |                 25.8 |           105.8 |              0.0 |               69.1 | 2-way UNION CTE inlined 4× (`cses=[]`); `43.9 ms` plan + `987 ms` dec+proc                           |
 | `q75` |     241.2 |     150.8 |          +90.4 |       224.3 |   193.6 / 34.6 |         972 |       639.0 |        111.6 |                 17.4 |           174.0 |              0.9 |              108.1 | Multi-branch `UNION` + self-join (`174 ms` `ready_wait`, `108.1 MB` scanned)                         |
 | `q78` |     262.1 |     186.2 |          +75.9 |       654.8 |   232.2 / 16.3 |        1446 |       671.1 |        544.8 |                 16.9 |            63.1 |              0.0 |               73.4 | Large outer-join + wide-key aggregate (`545 ms` proc, `671 ms` decode)                               |
 | `q93` |     137.1 |      61.7 |          +75.4 |       108.8 |    125.8 / 6.1 |         869 |       252.7 |        577.3 |                  3.8 |            19.8 |              0.0 |               31.8 | `store_sales LEFT JOIN store_returns` + `GROUP BY ss_customer_sk` (`577 ms` proc)                    |
 | `q95` |     166.0 |     104.3 |          +61.8 |       101.1 |   146.2 / 12.6 |         803 |       145.9 |        474.6 |                 43.9 |            90.4 |              0.0 |               25.0 | 4× `web_sales` build (`43.9 ms` comb+fin) + unpruned self-join (`452 ms` proc)                       |
-| `q51` |     256.3 |     195.1 |          +61.3 |       211.7 |   237.4 / 10.6 |        1543 |       220.8 |        202.6 |                  0.9 |            21.8 |              0.0 |               13.8 | 3 running-`SUM` Window stages (`1,119 ms` Window/other CPU = `72.6%` of CPU)                         |
+| `q51` |     256.3 |     195.1 |          +61.3 |       211.7 |   237.4 / 10.6 |        1543 |       220.8 |        202.6 |                  0.9 |            21.8 |              0.0 |               13.8 | 2 running-`SUM` + 1 running-`MAX` Window stages (`1,119 ms` unattributed CPU = `72.6%` of CPU)       |
 | `q84` |     102.8 |      42.1 |          +60.7 |        48.6 |     90.9 / 6.8 |         244 |       101.7 |         20.9 |                 50.7 |            72.5 |              0.0 |                9.2 | Unfiltered 1.92M `customer_demographics` build (`50.7 ms` comb+fin) vs. tiny probe                   |
-| `q57` |     128.6 |      70.6 |          +57.9 |       175.5 |   101.1 / 18.2 |         580 |       142.7 |        165.5 |                  7.6 |            68.2 |              0.0 |               12.4 | 3 Window stages (`272 ms` Window/other CPU) + 2nd unshared `catalog_sales` scan                      |
-| `q67` |     279.8 |     225.9 |          +53.9 |       260.4 |    264.0 / 9.5 |        1574 |       258.2 |        626.4 |                  0.7 |            18.6 |              0.0 |               14.5 | 8-key `ROLLUP` (`626 ms` proc) + full-partition `RANK() <= 100` (`689 ms` Window CPU)                |
+| `q57` |     128.6 |      70.6 |          +57.9 |       175.5 |   101.1 / 18.2 |         580 |       142.7 |        165.5 |                  7.6 |            68.2 |              0.0 |               12.4 | 3 Window stages (`272 ms` unattributed CPU) + 2nd unshared `catalog_sales` scan                      |
+| `q67` |     279.8 |     225.9 |          +53.9 |       260.4 |    264.0 / 9.5 |        1574 |       258.2 |        626.4 |                  0.7 |            18.6 |              0.0 |               14.5 | 9-set `ROLLUP` (`626 ms` proc) + `RANK() <= 100` (`689 ms` unattributed CPU: ROLLUP fin + Window)    |
 | `q14` |     443.8 |     467.9 |          -24.1 |       699.0 |   341.7 / 89.5 |        2095 |      1070.7 |        545.8 |                 28.1 |           430.2 |            194.2 |              119.8 | `Source::Union` child backpressure (`194.2 ms` `output_wait`, `430 ms` `ready_wait`, `89.5 ms` plan) |
 | `q02` |      85.9 |      63.3 |          +22.6 |       127.5 |    62.7 / 14.8 |         320 |       187.0 |         76.8 |                  0.1 |           104.1 |            110.8 |               25.3 | `Source::Union` child backpressure (`110.8 ms` `output_wait`, `104 ms` `ready_wait`)                 |
 
@@ -484,17 +552,22 @@ gap (plus `q14` and `q02` for `Source::Union` backpressure):
    Window Evaluation, and `#138` Window Instrumentation (`q67`, `q51`, `q47`,
    `q57`, `q70`, `q49` — `+394.4 ms` vs. DuckDB on the top 5):**
    Comparing `exec_cpu_seconds` against `decode_work_ms + process_work_ms`
-   isolates substantial CPU inside parallel `WindowSink` finalization
-   (`1,119.3 ms` on `q51` across 3 running-sum Window stages, `689.4 ms` on
-   `q67`, `443.8 ms` on `q47`, `272.2 ms` on `q57`, `102.1 ms` on `q70`).
-   First, implementing bounded per-partition **`WindowTopN`** (`RANK() /
-DENSE_RANK() / ROW_NUMBER() <= K`) directly eliminates full-partition
-   sorting and materialization on `q67` (`WHERE rk <= 100`), `q49`
-   (`return_rank <= 10 OR currency_rank <= 10`), and `q44` (`rnk < 11`).
-   Second, optimizing running-frame `SUM(...) OVER (ROWS BETWEEN UNBOUNDED
-PRECEDING AND CURRENT ROW)` (`q51`) and exposing a dedicated `#138`
-   `morsel_window_finalize_work_ms` metric will make Window partition sort vs.
-   evaluator hot spots directly visible.
+   exposes substantial **unattributed CPU** on the heaviest Window queries —
+   covering parallel `WindowSink` finalization together with upstream
+   hash-aggregate finalization (`1,119.3 ms` on `q51` across 2 running-`SUM`
+   stages [`web_v1`, `store_v1`] and 1 running-`MAX` stage
+   [`web_cumulative`/`store_cumulative`]; `689.4 ms` on `q67` spanning both its
+   9-set `ROLLUP` aggregate finalization and its `RANK()` Window stage;
+   `443.8 ms` on `q47`; `272.2 ms` on `q57`; `102.1 ms` on `q70`). First,
+   implementing bounded per-partition **`WindowTopN`** (`RANK() / DENSE_RANK()
+/ ROW_NUMBER() <= K`) directly eliminates full-partition sorting and
+   materialization on `q67` (`WHERE rk <= 100`), `q49` (`return_rank <= 10 OR
+currency_rank <= 10`), and `q44` (`rnk < 11`). Second, optimizing
+   running-frame `SUM` / `MAX` `OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND
+CURRENT ROW)` (`q51`) and exposing dedicated `#138`
+   `morsel_window_finalize_work_ms` and aggregate-finalize metrics will
+   separate Window partition sort/evaluation from upstream aggregate
+   finalization cleanly.
 4. **Hierarchical `ROLLUP` & High-Cardinality Aggregate Execution (`q22`,
    `q67`, `q93`):**
    On `q22` (`272.7 ms` vs. DuckDB `73.9 ms`, `3.69×`), Morsel scans only
@@ -521,8 +594,8 @@ PRECEDING AND CURRENT ROW)` (`q51`) and exposing a dedicated `#138`
 - **Stock DataFusion parity (`morsel_pushdown == stock_default` and
   `stock_pushdown == stock_default`):** **`99 / 99`** queries pass strict
   lossless Arrow IPC parity across every statement (exact Decimals, matching
-  column names, exact integers, `1e-10` float tolerance, including
-  multi-statement `q14`, `q23`, `q24`, `q39`).
+  column names, exact integers, `math.isclose(rel_tol=1e-9, abs_tol=1e-9)`
+  float tolerance, including multi-statement `q14`, `q23`, `q24`, `q39`).
 - **DuckDB `2.0.1` parity:** **`96 / 99`** queries match DuckDB identically;
   the 3 remaining queries (`q21`, `q78`, `q83`) have the documented PostgreSQL
   truncating `INT / INT` vs. DuckDB floating-point `INT / INT` division
