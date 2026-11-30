@@ -1093,3 +1093,431 @@ async fn morsel_window_out_of_core_ingest_recursive_split_and_sorted_fallback_pa
 
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn morsel_window_top_n_sql_parity_and_edge_cases() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("p", DataType::Int32, true),
+        Field::new("p2", DataType::Utf8, true),
+        Field::new("o", DataType::Int32, true),
+        Field::new("id", DataType::Int64, false),
+        Field::new("v", DataType::Float64, true),
+    ]));
+
+    // Build 4 partitions of batches with NULL partition keys, NULL order keys,
+    // and heavy ties crossing K across multiple partitions and workers.
+    let mut parts: Vec<Vec<RecordBatch>> = vec![Vec::new(); 4];
+    let mut next_id = 1i64;
+    for b in 0..8 {
+        let mut ps = Vec::new();
+        let mut p2s = Vec::new();
+        let mut os = Vec::new();
+        let mut ids = Vec::new();
+        let mut vs = Vec::new();
+        for i in 0..80 {
+            let g = (b * 80 + i) as i32;
+            let p = match g % 7 {
+                0 => None,
+                k => Some(k),
+            };
+            let p2 = match g % 3 {
+                0 => None,
+                1 => Some("alpha"),
+                _ => Some("beta"),
+            };
+            // Heavy ties on `o` (only 6 distinct values + NULL)
+            let o = match (g * 31 + b as i32 * 17) % 7 {
+                0 => None,
+                k => Some((k * 10) - 20),
+            };
+            let v = if g % 11 == 0 {
+                None
+            } else {
+                Some(((g * 13) % 97) as f64 / 3.0)
+            };
+            ps.push(p);
+            p2s.push(p2);
+            os.push(o);
+            ids.push(next_id);
+            vs.push(v);
+            next_id += 1;
+        }
+        parts[b % 4].push(RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(ps)),
+                Arc::new(StringArray::from(p2s)),
+                Arc::new(Int32Array::from(os)),
+                Arc::new(Int64Array::from(ids)),
+                Arc::new(Float64Array::from(vs)),
+            ],
+        )?);
+    }
+
+    let table = Arc::new(MemTable::try_new(Arc::clone(&schema), parts)?);
+    let stock = stock_context(4, 64);
+    let morsel = morsel_context(4, 64, MorselMode::Required);
+    stock.register_table("t", Arc::clone(&table) as _)?;
+    morsel.register_table("t", Arc::clone(&table) as _)?;
+
+    // Queries that MUST fuse `top_n=...` into WindowSink:
+    let top_n_queries: &[(&str, &str)] = &[
+        // ROW_NUMBER <= K with total order (tie-broken by unique `id`)
+        (
+            "SELECT p, o, id, rn FROM ( \
+                SELECT p, o, id, ROW_NUMBER() OVER (PARTITION BY p ORDER BY o ASC NULLS FIRST, id ASC) AS rn FROM t \
+             ) s WHERE rn <= 5",
+            "top_n=row_number(5)",
+        ),
+        // ROW_NUMBER < K with DESC NULLS LAST
+        (
+            "SELECT p, o, id, rn FROM ( \
+                SELECT p, o, id, ROW_NUMBER() OVER (PARTITION BY p ORDER BY o DESC NULLS LAST, id DESC) AS rn FROM t \
+             ) s WHERE rn < 4",
+            "top_n=row_number(3)",
+        ),
+        // ROW_NUMBER = 1 (multi-column PARTITION BY including NULLs)
+        (
+            "SELECT p, p2, o, id, rn FROM ( \
+                SELECT p, p2, o, id, ROW_NUMBER() OVER (PARTITION BY p, p2 ORDER BY o ASC NULLS LAST, id ASC) AS rn FROM t \
+             ) s WHERE rn = 1",
+            "top_n=row_number(1)",
+        ),
+        // Reversed comparison: 3 >= rn
+        (
+            "SELECT p, o, id, rn FROM ( \
+                SELECT p, o, id, ROW_NUMBER() OVER (PARTITION BY p ORDER BY o ASC, id ASC) AS rn FROM t \
+             ) s WHERE 3 >= rn",
+            "top_n=row_number(3)",
+        ),
+        // RANK <= K with heavy ties crossing K (no tie-breaker!)
+        (
+            "SELECT p, o, id, rk FROM ( \
+                SELECT p, o, id, RANK() OVER (PARTITION BY p ORDER BY o ASC NULLS FIRST) AS rk FROM t \
+             ) s WHERE rk <= 3",
+            "top_n=rank(3)",
+        ),
+        // RANK < K with DESC NULLS FIRST and heavy ties
+        (
+            "SELECT p, o, id, rk FROM ( \
+                SELECT p, o, id, RANK() OVER (PARTITION BY p ORDER BY o DESC NULLS FIRST) AS rk FROM t \
+             ) s WHERE rk < 6",
+            "top_n=rank(5)",
+        ),
+        // RANK = 1 (all tied leaders)
+        (
+            "SELECT p, o, id, rk FROM ( \
+                SELECT p, o, id, RANK() OVER (PARTITION BY p ORDER BY o ASC NULLS LAST) AS rk FROM t \
+             ) s WHERE rk = 1",
+            "top_n=rank(1)",
+        ),
+        // DENSE_RANK <= K with heavy ties
+        (
+            "SELECT p, o, id, dr FROM ( \
+                SELECT p, o, id, DENSE_RANK() OVER (PARTITION BY p ORDER BY o ASC NULLS FIRST) AS dr FROM t \
+             ) s WHERE dr <= 3",
+            "top_n=dense_rank(3)",
+        ),
+        // DENSE_RANK < K with DESC NULLS LAST
+        (
+            "SELECT p, o, id, dr FROM ( \
+                SELECT p, o, id, DENSE_RANK() OVER (PARTITION BY p ORDER BY o DESC NULLS LAST) AS dr FROM t \
+             ) s WHERE dr < 3",
+            "top_n=dense_rank(2)",
+        ),
+        // K = 0 variants (<= 0, < 1, = 0)
+        (
+            "SELECT p, o, id, rn FROM ( \
+                SELECT p, o, id, ROW_NUMBER() OVER (PARTITION BY p ORDER BY o ASC, id ASC) AS rn FROM t \
+             ) s WHERE rn <= 0",
+            "top_n=row_number(0)",
+        ),
+        (
+            "SELECT p, o, id, rk FROM ( \
+                SELECT p, o, id, RANK() OVER (PARTITION BY p ORDER BY o ASC) AS rk FROM t \
+             ) s WHERE rk < 1",
+            "top_n=rank(0)",
+        ),
+        (
+            "SELECT p, o, id, dr FROM ( \
+                SELECT p, o, id, DENSE_RANK() OVER (PARTITION BY p ORDER BY o ASC) AS dr FROM t \
+             ) s WHERE dr = 0",
+            "top_n=dense_rank(0)",
+        ),
+        // AND combined with lower bound (OFFSET-like) + extra post-window predicate
+        (
+            "SELECT p, o, id, v, rn FROM ( \
+                SELECT p, o, id, v, ROW_NUMBER() OVER (PARTITION BY p ORDER BY o ASC, id ASC) AS rn FROM t \
+             ) s WHERE rn >= 3 AND rn <= 8 AND (v IS NULL OR v > 5.0)",
+            "top_n=row_number(8)",
+        ),
+        // BETWEEN + extra predicate on RANK with ties
+        (
+            "SELECT p, o, id, rk FROM ( \
+                SELECT p, o, id, RANK() OVER (PARTITION BY p ORDER BY o ASC) AS rk FROM t \
+             ) s WHERE rk BETWEEN 2 AND 10 AND p IS NOT NULL",
+            "top_n=rank(10)",
+        ),
+        // IN list on DENSE_RANK
+        (
+            "SELECT p, o, id, dr FROM ( \
+                SELECT p, o, id, DENSE_RANK() OVER (PARTITION BY p ORDER BY o DESC) AS dr FROM t \
+             ) s WHERE dr IN (1, 3)",
+            "top_n=dense_rank(3)",
+        ),
+        // Unpartitioned OVER (ORDER BY ...) for ROW_NUMBER, RANK, DENSE_RANK
+        (
+            "SELECT p, o, id, rn FROM ( \
+                SELECT p, o, id, ROW_NUMBER() OVER (ORDER BY o ASC NULLS FIRST, id ASC) AS rn FROM t \
+             ) s WHERE rn <= 10",
+            "top_n=row_number(10)",
+        ),
+        (
+            "SELECT p, o, id, rk FROM ( \
+                SELECT p, o, id, RANK() OVER (ORDER BY o ASC NULLS LAST) AS rk FROM t \
+             ) s WHERE rk <= 15",
+            "top_n=rank(15)",
+        ),
+        (
+            "SELECT p, o, id, dr FROM ( \
+                SELECT p, o, id, DENSE_RANK() OVER (ORDER BY o DESC NULLS FIRST) AS dr FROM t \
+             ) s WHERE dr <= 2",
+            "top_n=dense_rank(2)",
+        ),
+        // Multiple ranking window functions + prefix-safe ROWS running sum
+        (
+            "SELECT p, o, id, rn, rk, rsum FROM ( \
+                SELECT p, o, id, \
+                       ROW_NUMBER() OVER (PARTITION BY p ORDER BY o ASC, id ASC) AS rn, \
+                       RANK() OVER (PARTITION BY p ORDER BY o ASC, id ASC) AS rk, \
+                       SUM(v) OVER (PARTITION BY p ORDER BY o ASC, id ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS rsum \
+                FROM t \
+             ) s WHERE rn <= 4",
+            "top_n=row_number(4)",
+        ),
+        // RANK <= K alongside RANGE running sum (safe because RANK preserves all peer ties)
+        (
+            "SELECT p, o, id, rk, rsum FROM ( \
+                SELECT p, o, id, \
+                       RANK() OVER (PARTITION BY p ORDER BY o ASC) AS rk, \
+                       SUM(id) OVER (PARTITION BY p ORDER BY o ASC) AS rsum \
+                FROM t \
+             ) s WHERE rk <= 5",
+            "top_n=rank(5)",
+        ),
+    ];
+
+    for (sql, expected_tag) in top_n_queries {
+        let plan = physical(&morsel, sql).await?;
+        let plan_str = displayable(plan.as_ref()).indent(true).to_string();
+        assert!(
+            plan_str.contains(expected_tag),
+            "expected '{expected_tag}' in plan for:\n{sql}\ngot:\n{plan_str}"
+        );
+        assert_window_parity(&stock, &morsel, sql, false).await?;
+    }
+
+    // Queries that MUST NOT unsafely fuse Top-N (and must still match Stock 100%):
+    let non_top_n_queries = [
+        // OR predicate: rows with rn > 5 must survive if p = 1
+        "SELECT p, o, id, rn FROM ( \
+            SELECT p, o, id, ROW_NUMBER() OVER (PARTITION BY p ORDER BY o ASC, id ASC) AS rn FROM t \
+         ) s WHERE rn <= 3 OR p = 1",
+        // LEAD looks ahead past K
+        "SELECT p, o, id, rn, nxt FROM ( \
+            SELECT p, o, id, \
+                   ROW_NUMBER() OVER (PARTITION BY p ORDER BY o ASC, id ASC) AS rn, \
+                   LEAD(id, 1) OVER (PARTITION BY p ORDER BY o ASC, id ASC) AS nxt \
+            FROM t \
+         ) s WHERE rn <= 3",
+        // PERCENT_RANK requires total partition row count
+        "SELECT p, o, id, rk, pr FROM ( \
+            SELECT p, o, id, \
+                   RANK() OVER (PARTITION BY p ORDER BY o ASC) AS rk, \
+                   PERCENT_RANK() OVER (PARTITION BY p ORDER BY o ASC) AS pr \
+            FROM t \
+         ) s WHERE rk <= 3",
+        // ROW_NUMBER with default RANGE frame SUM (cutting ties would corrupt RANGE sum)
+        "SELECT p, o, rn, rsum FROM ( \
+            SELECT p, o, \
+                   ROW_NUMBER() OVER (PARTITION BY p ORDER BY o ASC) AS rn, \
+                   SUM(o) OVER (PARTITION BY p ORDER BY o ASC) AS rsum \
+            FROM t \
+         ) s WHERE rn <= 3",
+        // UNBOUNDED FOLLOWING frame requires all rows in partition
+        "SELECT p, o, id, rn, tot FROM ( \
+            SELECT p, o, id, \
+                   ROW_NUMBER() OVER (PARTITION BY p ORDER BY o ASC, id ASC) AS rn, \
+                   SUM(v) OVER (PARTITION BY p ORDER BY o ASC, id ASC ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS tot \
+            FROM t \
+         ) s WHERE rn <= 3",
+    ];
+
+    for sql in non_top_n_queries {
+        let plan = physical(&morsel, sql).await?;
+        let plan_str = displayable(plan.as_ref()).indent(true).to_string();
+        assert!(
+            !plan_str.contains("top_n="),
+            "did not expect top_n fusion for:\n{sql}\ngot:\n{plan_str}"
+        );
+        assert_window_parity(&stock, &morsel, sql, false).await?;
+    }
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn morsel_window_top_n_reduced_memory_and_tight_spill_parity() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("p", DataType::Int32, false),
+        Field::new("o", DataType::Int64, false),
+        Field::new("id", DataType::Int64, false),
+        Field::new("pad", DataType::Utf8, false),
+    ]));
+
+    // 10 partitions x 4,000 rows = 40,000 rows with 128-byte payload (~6 MiB total).
+    let mut parts: Vec<Vec<RecordBatch>> = vec![Vec::new(); 4];
+    let mut id = 0i64;
+    for chunk in 0..40 {
+        let mut ps = Vec::with_capacity(1_000);
+        let mut os = Vec::with_capacity(1_000);
+        let mut ids = Vec::with_capacity(1_000);
+        let mut pads = Vec::with_capacity(1_000);
+        for i in 0..1_000 {
+            let idx = chunk * 1_000 + i;
+            let p = (idx % 10) as i32;
+            // Deterministic pseudo-random order key with controlled ties for RANK/DENSE_RANK
+            let o = ((idx as i64 * 2654435761_i64) & 0x3FFF) - 8192;
+            ps.push(p);
+            os.push(o);
+            ids.push(id);
+            pads.push(format!("{:0120}", id));
+            id += 1;
+        }
+        parts[chunk % 4].push(RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(ps)),
+                Arc::new(Int64Array::from(os)),
+                Arc::new(Int64Array::from(ids)),
+                Arc::new(StringArray::from(pads)),
+            ],
+        )?);
+    }
+    let table = Arc::new(MemTable::try_new(Arc::clone(&schema), parts)?);
+
+    let top_n_sql = "SELECT p, o, id, pad, rn FROM ( \
+                         SELECT p, o, id, pad, ROW_NUMBER() OVER (PARTITION BY p ORDER BY o ASC, id ASC) AS rn \
+                         FROM t \
+                     ) s WHERE rn <= 5";
+    let full_sort_sql = "SELECT p, o, id, pad, rn FROM ( \
+                             SELECT p, o, id, pad, ROW_NUMBER() OVER (PARTITION BY p ORDER BY o ASC, id ASC) AS rn \
+                             FROM t \
+                         ) s WHERE rn <= 5 OR id = -1";
+
+    // Proof of reduced memory vs. full sort:
+    // Under a 1.5 MiB GreedyMemoryPool with spilling DISABLED:
+    // - Full sort (`OR id = -1` disables Top-N) buffers ~6 MiB and MUST OOM.
+    // - Top-N (`rn <= 5`) pre-prunes to 50 rows total and SUCCEEDS with 100% Stock parity!
+    let stock = stock_context(4, 1_024);
+    stock.register_table("t", Arc::clone(&table) as _)?;
+    let expected_top_n = to_rows(
+        &collect(physical(&stock, top_n_sql).await?, stock.task_ctx()).await?,
+        true,
+    )?;
+    assert_eq!(expected_top_n.len(), 50);
+
+    let full_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1_536 * 1024));
+    let morsel_full = morsel_context_with_runtime(
+        4,
+        1_024,
+        Arc::clone(&full_pool),
+        DiskManagerMode::Disabled,
+    )?;
+    morsel_full.register_table("t", Arc::clone(&table) as _)?;
+    let full_plan = physical(&morsel_full, full_sort_sql).await?;
+    let full_err = collect(full_plan, morsel_full.task_ctx())
+        .await
+        .expect_err("full-sort window without Top-N should exceed 1.5 MiB pool");
+    assert!(
+        matches!(full_err, DataFusionError::ResourcesExhausted(_)),
+        "expected ResourcesExhausted, got: {full_err}"
+    );
+    assert_eq!(full_pool.reserved(), 0);
+
+    let topn_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1_536 * 1024));
+    let morsel_topn = morsel_context_with_runtime(
+        4,
+        1_024,
+        Arc::clone(&topn_pool),
+        DiskManagerMode::Disabled,
+    )?;
+    morsel_topn.register_table("t", Arc::clone(&table) as _)?;
+    let topn_plan = physical(&morsel_topn, top_n_sql).await?;
+    let actual_top_n = to_rows(
+        &collect(Arc::clone(&topn_plan), morsel_topn.task_ctx()).await?,
+        true,
+    )?;
+    assert_eq!(actual_top_n, expected_top_n);
+    drop(topn_plan);
+    assert_eq!(topn_pool.reserved(), 0);
+
+    // Tight-memory spilling parity for:
+    // 1. Partitioned ROW_NUMBER <= 5
+    // 2. Partitioned RANK <= 5 (with ties!)
+    // 3. Partitioned DENSE_RANK <= 3 (with ties!)
+    // 4. Unpartitioned ROW_NUMBER <= 10 & RANK <= 10 (with heavy ties forcing spill!)
+    for (label, sql) in [
+        ("spill_part_rn", top_n_sql),
+        (
+            "spill_part_rank",
+            "SELECT p, o, id, rk FROM ( \
+                SELECT p, o, id, RANK() OVER (PARTITION BY p ORDER BY (o % 50) ASC) AS rk FROM t \
+             ) s WHERE rk <= 5",
+        ),
+        (
+            "spill_part_dense_rank",
+            "SELECT p, o, id, dr FROM ( \
+                SELECT p, o, id, DENSE_RANK() OVER (PARTITION BY p ORDER BY (o % 50) ASC) AS dr FROM t \
+             ) s WHERE dr <= 3",
+        ),
+        (
+            "spill_unpart_rn",
+            "SELECT p, o, id, rn FROM ( \
+                SELECT p, o, id, ROW_NUMBER() OVER (ORDER BY o ASC, id ASC) AS rn FROM t \
+             ) s WHERE rn <= 10",
+        ),
+        (
+            "spill_unpart_rank_heavy_ties",
+            "SELECT p, o, id, rk FROM ( \
+                SELECT p, o, id, RANK() OVER (ORDER BY (o % 5) ASC) AS rk FROM t \
+             ) s WHERE rk <= 2",
+        ),
+    ] {
+        let expected = to_rows(
+            &collect(physical(&stock, sql).await?, stock.task_ctx()).await?,
+            true,
+        )?;
+        let spill_pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(256 * 1024));
+        let morsel_spill = morsel_context_with_runtime(
+            4,
+            256,
+            Arc::clone(&spill_pool),
+            DiskManagerMode::OsTmpDirectory,
+        )?;
+        morsel_spill.register_table("t", Arc::clone(&table) as _)?;
+        let plan = physical(&morsel_spill, sql).await?;
+        let actual = to_rows(
+            &collect(Arc::clone(&plan), morsel_spill.task_ctx()).await?,
+            true,
+        )?;
+        assert_eq!(
+            actual, expected,
+            "{label}: tight-memory spill parity mismatch"
+        );
+        drop(plan);
+        assert_eq!(spill_pool.reserved(), 0, "{label}: reservation leak");
+    }
+
+    Ok(())
+}
