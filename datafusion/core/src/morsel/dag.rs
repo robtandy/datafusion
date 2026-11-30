@@ -752,6 +752,11 @@ fn validate_shared_stage_dynamic_filters(
         }
         let mut allowed_ids = HashSet::new();
         collect_pipeline_defined_filter_ids(&stage.pipeline, stages, &mut allowed_ids);
+        super::parquet::collect_pipeline_universal_filter_ids(
+            &stage.pipeline,
+            stages,
+            &mut allowed_ids,
+        );
         let mut bound_ids = HashSet::new();
         super::parquet::collect_pipeline_bound_filter_ids(
             &stage.pipeline,
@@ -834,9 +839,31 @@ pub(super) fn ensure_stage<'a>(
         // Phase 1: run any join build pipelines and ensure upstream stage
         // dependencies before spawning the streaming producer task.
         // Shared stages (consumer_count > 1) must never inherit a single
-        // consumer's dynamic join filters.
+        // consumer's dynamic join filters, EXCEPT filter IDs proven universally
+        // valid across every consumer of the shared stage.
         let mut stage_filters = if dag.is_shared_stage(stage_id) {
-            HashMap::new()
+            #[cfg(feature = "parquet")]
+            {
+                let mut universal_ids = HashSet::new();
+                super::parquet::collect_pipeline_universal_filter_ids(
+                    &stage_pipeline,
+                    dag.stages(),
+                    &mut universal_ids,
+                );
+                if universal_ids.is_empty() {
+                    HashMap::new()
+                } else {
+                    published_filters
+                        .iter()
+                        .filter(|(fid, _)| universal_ids.contains(fid))
+                        .map(|(&fid, data)| (fid, Arc::clone(data)))
+                        .collect()
+                }
+            }
+            #[cfg(not(feature = "parquet"))]
+            {
+                HashMap::new()
+            }
         } else {
             published_filters.clone()
         };
