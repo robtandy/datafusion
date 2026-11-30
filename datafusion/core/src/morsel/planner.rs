@@ -75,7 +75,7 @@ use super::parquet::{
     bind_dag_dynamic_topn_filters,
 };
 use super::sort::{SortSink, TopNSink};
-use super::window::WindowSink;
+use super::window::{WindowSink, WindowTopNKind};
 use super::{
     BoxFuture, Lowering, MemorySource, MorselExec, MorselQueryPlanner, Operator,
     Pipeline, PostSort, Sink, Source, UnionSource, assign_join_build_ids,
@@ -4842,16 +4842,18 @@ impl<'plan> DagBuilder<'_, 'plan> {
             &self.stages,
             default_sel,
         );
-        let sink = match WindowSink::try_new_with_context(
+        let sink = match WindowSink::try_new_with_post_nodes(
             window,
             &open.schema,
             self.session,
             &self.planning_ctx,
+            &post_nodes,
         )? {
             Ok(sink) => sink,
             Err(reason) => return Ok(Err(reason)),
         };
 
+        let top_n = sink.top_n();
         let (result_operators, out_schema) = match self
             .lower_operators(post_nodes, Arc::clone(sink.schema()))
             .await?
@@ -4862,10 +4864,27 @@ impl<'plan> DagBuilder<'_, 'plan> {
 
         let mut win_domains = input_details.col_domains;
         win_domains.resize(sink.schema().fields().len(), None);
+        let mut win_card = input_details
+            .cardinality
+            .project(&open.schema, sink.schema());
+        if let Some(tn) = top_n {
+            if tn.limit == 0 {
+                win_card = EstimatedCardinality {
+                    num_rows: Precision::Exact(0),
+                    total_byte_size: Precision::Exact(0),
+                };
+            } else if window.window_expr.first().is_some_and(|e| {
+                matches!(
+                    e.clone().unalias_nested().data,
+                    Expr::WindowFunction(wf) if wf.params.partition_by.is_empty()
+                )
+            }) && tn.kind == WindowTopNKind::RowNumber
+            {
+                win_card = win_card.apply_limit(0, Some(tn.limit), sink.schema());
+            }
+        }
         let win_est = PipelineEstimate {
-            cardinality: input_details
-                .cardinality
-                .project(&open.schema, sink.schema()),
+            cardinality: win_card,
             selectivity: 1.0,
             col_domains: win_domains,
             schema: Arc::clone(sink.schema()),
