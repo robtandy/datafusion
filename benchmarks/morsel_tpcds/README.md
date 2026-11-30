@@ -16,6 +16,10 @@ identical deterministic SF=1 Parquet files (#231). It lives strictly under
 `benchmarks/morsel_tpch/` with zero edits to workspace `Cargo.toml` or
 production crates.
 
+See [sf1_99q_4way_scorecard.md](sf1_99q_4way_scorecard.md) for the full
+**99 / 99** SF=1 4-way warm-cache scorecard (`#249`); the initial **62 / 99**
+`#231` baseline report is preserved intact below.
+
 ## Dataset Generation and Layout
 
 `harness.py generate` uses DuckDB's built-in `tpcds` extension
