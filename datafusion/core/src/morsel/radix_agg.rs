@@ -163,6 +163,31 @@ impl RadixPartitionStore {
         let (perm, ranges) = radix_permute_indices(hashes, self.shift, self.radix_bits);
         let permuted = take_record_batch(&partial_batch, &perm)?;
         drop(partial_batch);
+        self.push_permuted_partial_batch(
+            permuted,
+            &ranges,
+            extra_bytes,
+            reservation,
+            spill,
+            tx,
+        )
+    }
+
+    /// Push a batch already permuted by `(self.shift, self.radix_bits)` into
+    /// this partition store (either retaining a [`RadixChunk`] in memory or
+    /// spilling on OOM).
+    pub(super) fn push_permuted_partial_batch(
+        &mut self,
+        permuted: RecordBatch,
+        ranges: &[(usize, usize)],
+        extra_bytes: usize,
+        reservation: &MemoryReservation,
+        spill: Option<&SpillContext>,
+        tx: &mpsc::Sender<RecordBatch>,
+    ) -> Result<()> {
+        if permuted.num_rows() == 0 {
+            return Ok(());
+        }
 
         // If we are already spilling (or trying to grow fails), spill cleanly.
         let batch_bytes = get_record_batch_memory_size(&permuted);
@@ -241,7 +266,7 @@ impl RadixPartitionStore {
             }
         }
         self.mem_chunks
-            .push(RadixChunk::from_permuted(permuted, &ranges));
+            .push(RadixChunk::from_permuted(permuted, ranges));
         self.total_mem_bytes = self.total_mem_bytes.saturating_add(batch_bytes);
         Ok(())
     }
