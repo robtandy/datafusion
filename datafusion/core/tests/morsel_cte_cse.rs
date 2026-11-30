@@ -1360,9 +1360,16 @@ async fn trivially_true_union_tag_filter_does_not_materialize_unfiltered_join_un
 
     let (union_plan, _) = assert_parity(&stock, &native, union_cte_sql, true).await?;
     let union_explain = displayable(union_plan.as_ref()).indent(false).to_string();
+    // Wave 7A filter-factored Stage CSE shares the `Aggregate` stage under the
+    // combined `date_dim` predicate (`d_year >= 2001 AND d_year <= 2002`)
+    // rather than materializing the unfiltered inner `customer ⋈ store_sales`
+    // join, preserving dynamic-filter RG pruning on `store_sales` while
+    // eliminating the duplicate `customer` + `date_dim` scans.
     assert!(
-        !union_explain.contains("(shared, consumers="),
-        "trivially-true UNION ALL tag filter must not create a shared stage over unfiltered fact⋈dim join, got:\n{union_explain}"
+        union_explain.contains("(shared, consumers=2)")
+            && union_explain.contains("AggregateSink")
+            && union_explain.matches("NativeParquet[store_sales").count() == 1,
+        "expected filter-factored Aggregate stage (not unfiltered inner join), got:\n{union_explain}"
     );
     let union_runs = metrics.take_runs();
     assert_eq!(union_runs.len(), 1);
@@ -1371,17 +1378,20 @@ async fn trivially_true_union_tag_filter_does_not_materialize_unfiltered_join_un
         .map_or(0, |v| v.as_usize());
 
     let (direct_plan, _) = assert_parity(&stock, &native, direct_sql, true).await?;
+    let direct_explain = displayable(direct_plan.as_ref()).indent(false).to_string();
+    assert!(
+        !direct_explain.contains("(shared, consumers="),
+        "direct query without d_year in GROUP BY must not materialize unfiltered inner fact⋈dim join, got:\n{direct_explain}"
+    );
     let direct_runs = metrics.take_runs();
     assert_eq!(direct_runs.len(), 1);
     let direct_claims: usize = direct_runs[0]
         .sum_by_name("morsels_claimed")
         .map_or(0, |v| v.as_usize());
 
-    assert_eq!(
-        union_claims,
-        direct_claims,
-        "UNION ALL tagged CTE must preserve the exact same dynamic-filter RG pruning as direct query (union={union_claims}, direct={direct_claims})\nunion plan:\n{union_explain}\ndirect plan:\n{}",
-        displayable(direct_plan.as_ref()).indent(false)
+    assert!(
+        union_claims < direct_claims,
+        "filter-factored UNION ALL tagged CTE must preserve dynamic-filter RG pruning and claim strictly fewer morsels than unshared direct query (union={union_claims}, direct={direct_claims})\nunion plan:\n{union_explain}\ndirect plan:\n{direct_explain}"
     );
     let union_bytes = union_plan
         .metrics()
@@ -1391,9 +1401,9 @@ async fn trivially_true_union_tag_filter_does_not_materialize_unfiltered_join_un
         .metrics()
         .and_then(|m| m.sum_by_name("bytes_scanned"))
         .map_or(0, |v| v.as_usize());
-    assert_eq!(
-        union_bytes, direct_bytes,
-        "expected identical bytes_scanned with dynamic filter pruning preserved"
+    assert!(
+        union_bytes <= direct_bytes,
+        "expected filter-factored UNION ALL CTE bytes_scanned ({union_bytes}) <= direct ({direct_bytes}) with dynamic filter pruning preserved"
     );
 
     wait_for_zero_reserved(&pool).await;
@@ -2057,7 +2067,8 @@ async fn selective_duplicated_sibling_still_guards_fact_aggregate_cross_pushdown
 
     assert!(
         shared_claims <= base_claims,
-        "fact aggregate with duplicated selective sibling claimed more morsels ({shared_claims}) than baseline ({base_claims})"
+        "fact aggregate with duplicated selective sibling claimed more morsels ({shared_claims}) than baseline ({base_claims})\nshared plan:\n{explain}\nbase plan:\n{}",
+        displayable(base_plan.as_ref()).indent(false)
     );
     assert!(
         shared_bytes <= base_bytes,
@@ -2663,6 +2674,959 @@ async fn open_join_cse_utf8_no_filter_and_float_eq_do_not_spill_under_default_po
         spills2, 0,
         "float-equality Open-join CSE on 400K Utf8 rows must not spill under default unbounded pool (got {spills2})"
     );
+
+    Ok(())
+}
+
+// =============================================================================
+// Wave 7A (#256): Filter-Factored Stage CSE & Multi-Consumer Shared Table Scans
+// =============================================================================
+
+#[tokio::test]
+async fn wave7a_filter_factored_yoy_and_quarterly_cte_self_join() -> Result<()> {
+    let dir = TempDir::new()?;
+
+    // 40 customers across 2 countries ('US', 'CA').
+    let cust_schema = Arc::new(Schema::new(vec![
+        Field::new("c_sk", DataType::Int64, false),
+        Field::new("c_id", DataType::Utf8, false),
+        Field::new("c_country", DataType::Utf8, false),
+    ]));
+    let cust_batch = RecordBatch::try_new(
+        cust_schema,
+        vec![
+            Arc::new(Int64Array::from((1..=40i64).collect::<Vec<_>>())) as ArrayRef,
+            Arc::new(StringArray::from(
+                (1..=40).map(|i| format!("C{i:03}")).collect::<Vec<_>>(),
+            )),
+            Arc::new(StringArray::from(
+                (1..=40)
+                    .map(|i| if i % 2 == 0 { "US" } else { "CA" })
+                    .collect::<Vec<_>>(),
+            )),
+        ],
+    )?;
+
+    // 40 dates spanning 10 years (2015..2024), 4 quarters per year.
+    let date_schema = Arc::new(Schema::new(vec![
+        Field::new("d_sk", DataType::Int64, false),
+        Field::new("d_year", DataType::Int32, false),
+        Field::new("d_qtr", DataType::Int32, false),
+    ]));
+    let mut d_sks = Vec::new();
+    let mut d_years = Vec::new();
+    let mut d_qtrs = Vec::new();
+    for yr in 2015..2025i32 {
+        for q in 1..=4i32 {
+            d_sks.push(i64::from((yr - 2015) * 4 + q));
+            d_years.push(yr);
+            d_qtrs.push(q);
+        }
+    }
+    let date_batch = RecordBatch::try_new(
+        date_schema,
+        vec![
+            Arc::new(Int64Array::from(d_sks)) as ArrayRef,
+            Arc::new(Int32Array::from(d_years)),
+            Arc::new(Int32Array::from(d_qtrs)),
+        ],
+    )?;
+
+    // 2 fact tables (channel_a, channel_b) across 8 row groups.
+    let make_facts = |scale: i64, cust_mod: i64| -> Result<RecordBatch> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("f_c_sk", DataType::Int64, false),
+            Field::new("f_d_sk", DataType::Int64, false),
+            Field::new("f_amt", DataType::Int64, false),
+        ]));
+        let mut csk = Vec::new();
+        let mut dsk = Vec::new();
+        let mut amt = Vec::new();
+        for i in 0..1600i64 {
+            csk.push((i % cust_mod) + 1);
+            dsk.push(((i / cust_mod) % 40) + 1);
+            amt.push(scale * ((i % 17) + 1));
+        }
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(csk)) as ArrayRef,
+                Arc::new(Int64Array::from(dsk)),
+                Arc::new(Int64Array::from(amt)),
+            ],
+        )
+        .map_err(Into::into)
+    };
+    let fa_batch = make_facts(10, 40)?;
+    let fb_batch = make_facts(25, 12)?; // selective customer subset for universal pushdown
+
+    let cust_path = write_parquet_table(&dir, "dim_cust", &[cust_batch], 40)?;
+    let date_path = write_parquet_table(&dir, "dim_date", &[date_batch], 40)?;
+    let fa_path = write_parquet_table(&dir, "facts_a", &[fa_batch], 100)?;
+    let fb_path = write_parquet_table(&dir, "facts_b", &[fb_batch], 100)?;
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+    let stock = stock_context(4, 64);
+    let native = morsel_context(4, 64, true, Some(Arc::clone(&pool)), None);
+    for ctx in [&stock, &native] {
+        ctx.register_parquet("dim_cust", &cust_path, ParquetReadOptions::default())
+            .await?;
+        ctx.register_parquet("dim_date", &date_path, ParquetReadOptions::default())
+            .await?;
+        ctx.register_parquet("facts_a", &fa_path, ParquetReadOptions::default())
+            .await?;
+        ctx.register_parquet("facts_b", &fb_path, ParquetReadOptions::default())
+            .await?;
+    }
+
+    // 1. YoY CTE self-join with common pinned non-group-key filter (`c_country = 'US'`)
+    //    and varying group-key filter (`d_year = 2021` vs `d_year = 2022`).
+    let yoy_sql = "
+        WITH yearly AS (
+            SELECT c.c_id, d.d_year, SUM(f.f_amt) AS total
+            FROM facts_a f
+            JOIN dim_cust c ON f.f_c_sk = c.c_sk
+            JOIN dim_date d ON f.f_d_sk = d.d_sk
+            WHERE c.c_country = 'US'
+            GROUP BY c.c_id, d.d_year
+        )
+        SELECT a.c_id, a.total AS y21, b.total AS y22
+        FROM yearly a
+        JOIN yearly b ON a.c_id = b.c_id
+        WHERE a.d_year = 2021
+          AND b.d_year = 2022
+          AND a.total > 0
+        ORDER BY a.c_id
+    ";
+    let (yoy_plan, yoy_batches) = assert_parity(&stock, &native, yoy_sql, true).await?;
+    assert!(!yoy_batches.is_empty());
+    let yoy_explain = displayable(yoy_plan.as_ref()).indent(false).to_string();
+    assert!(
+        yoy_explain.contains("(shared, consumers=2)"),
+        "expected filter-factored shared stage for YoY CTE, got:\n{yoy_explain}"
+    );
+    assert_eq!(
+        yoy_explain.matches("NativeParquet[facts_a").count(),
+        1,
+        "facts_a must be scanned ONCE in YoY self-join, got:\n{yoy_explain}"
+    );
+
+    // 2. 3-way quarterly cohort self-join (common `d_year = 2020`, varying `d_qtr = 1, 2, 3`).
+    let qtr_sql = "
+        WITH qtr_sales AS (
+            SELECT c.c_id, d.d_year, d.d_qtr, SUM(f.f_amt) AS total
+            FROM facts_a f
+            JOIN dim_cust c ON f.f_c_sk = c.c_sk
+            JOIN dim_date d ON f.f_d_sk = d.d_sk
+            GROUP BY c.c_id, d.d_year, d.d_qtr
+        )
+        SELECT q1.c_id, q1.total AS t1, q2.total AS t2, q3.total AS t3
+        FROM qtr_sales q1
+        JOIN qtr_sales q2 ON q1.c_id = q2.c_id
+        JOIN qtr_sales q3 ON q2.c_id = q3.c_id
+        WHERE q1.d_year = 2020 AND q1.d_qtr = 1
+          AND q2.d_year = 2020 AND q2.d_qtr = 2
+          AND q3.d_year = 2020 AND q3.d_qtr = 3
+        ORDER BY q1.c_id
+    ";
+    let (qtr_plan, _) = assert_parity(&stock, &native, qtr_sql, true).await?;
+    let qtr_explain = displayable(qtr_plan.as_ref()).indent(false).to_string();
+    assert!(
+        qtr_explain.contains("(shared, consumers=3)"),
+        "expected 3-consumer filter-factored stage for quarterly CTE, got:\n{qtr_explain}"
+    );
+    assert_eq!(
+        qtr_explain.matches("NativeParquet[facts_a").count(),
+        1,
+        "facts_a must be scanned ONCE across 3 quarterly refs, got:\n{qtr_explain}"
+    );
+
+    // 3. Multi-channel YoY self-join exercising universal multi-consumer
+    //    dynamic filter pushdown from `facts_b` CTE into `facts_a` CTE.
+    let multi_channel_sql = "
+        WITH combined AS (
+            SELECT c.c_id, d.d_year, SUM(f.f_amt) AS total, 'a' AS ch
+            FROM facts_a f
+            JOIN dim_cust c ON f.f_c_sk = c.c_sk
+            JOIN dim_date d ON f.f_d_sk = d.d_sk
+            GROUP BY c.c_id, d.d_year
+            UNION ALL
+            SELECT c.c_id, d.d_year, SUM(f.f_amt) AS total, 'b' AS ch
+            FROM facts_b f
+            JOIN dim_cust c ON f.f_c_sk = c.c_sk
+            JOIN dim_date d ON f.f_d_sk = d.d_sk
+            GROUP BY c.c_id, d.d_year
+        )
+        SELECT a1.c_id, a1.total AS a21, a2.total AS a22, b1.total AS b21, b2.total AS b22
+        FROM combined a1
+        JOIN combined a2 ON a1.c_id = a2.c_id
+        JOIN combined b1 ON a1.c_id = b1.c_id
+        JOIN combined b2 ON a1.c_id = b2.c_id
+        WHERE a1.ch = 'a' AND a1.d_year = 2021
+          AND a2.ch = 'a' AND a2.d_year = 2022
+          AND b1.ch = 'b' AND b1.d_year = 2021
+          AND b2.ch = 'b' AND b2.d_year = 2022
+        ORDER BY a1.c_id
+    ";
+    let (mc_plan, _) = assert_parity(&stock, &native, multi_channel_sql, true).await?;
+    let mc_explain = displayable(mc_plan.as_ref()).indent(false).to_string();
+    assert_eq!(
+        mc_explain.matches("NativeParquet[facts_a").count(),
+        1,
+        "facts_a must be scanned ONCE in multi-channel YoY query, got:\n{mc_explain}"
+    );
+    assert_eq!(
+        mc_explain.matches("NativeParquet[facts_b").count(),
+        1,
+        "facts_b must be scanned ONCE in multi-channel YoY query, got:\n{mc_explain}"
+    );
+
+    drop((yoy_plan, qtr_plan, mc_plan));
+    wait_for_zero_reserved(&pool).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn wave7a_filter_factored_union_all_and_window_cte_reuse() -> Result<()> {
+    let dir = TempDir::new()?;
+
+    let make_src = |offset: i64| -> Result<RecordBatch> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("yr", DataType::Int32, false),
+            Field::new("region", DataType::Utf8, false),
+            Field::new("amt", DataType::Int64, false),
+        ]));
+        let mut ks = Vec::new();
+        let mut yrs = Vec::new();
+        let mut regs = Vec::new();
+        let mut amts = Vec::new();
+        for i in 0..160i64 {
+            ks.push((i % 10) + 1);
+            yrs.push(2020 + (i % 4) as i32);
+            regs.push(match i % 4 {
+                0 => "North",
+                1 => "South",
+                2 => "East",
+                _ => "West",
+            });
+            amts.push(offset + (i % 13) + 1);
+        }
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(ks)) as ArrayRef,
+                Arc::new(Int32Array::from(yrs)),
+                Arc::new(StringArray::from(regs)),
+                Arc::new(Int64Array::from(amts)),
+            ],
+        )
+        .map_err(Into::into)
+    };
+    let p1 = write_parquet_table(&dir, "src1", &[make_src(10)?], 40)?;
+    let p2 = write_parquet_table(&dir, "src2", &[make_src(50)?], 40)?;
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+    let stock = stock_context(4, 32);
+    let native = morsel_context(4, 32, true, Some(Arc::clone(&pool)), None);
+    for ctx in [&stock, &native] {
+        ctx.register_parquet("src1", &p1, ParquetReadOptions::default())
+            .await?;
+        ctx.register_parquet("src2", &p2, ParquetReadOptions::default())
+            .await?;
+    }
+
+    // 1. Full unpruned UNION ALL CTE reused with different `yr` filters pushed
+    //    into BOTH union branches simultaneously.
+    let union_sql = "
+        WITH u AS (
+            SELECT k, yr, SUM(amt) AS total FROM src1 GROUP BY k, yr
+            UNION ALL
+            SELECT k, yr, SUM(amt) AS total FROM src2 GROUP BY k, yr
+        )
+        SELECT a.k, SUM(a.total) AS y21, SUM(b.total) AS y22
+        FROM u a
+        JOIN u b ON a.k = b.k
+        WHERE a.yr = 2021 AND b.yr = 2022
+        GROUP BY a.k
+        ORDER BY a.k
+    ";
+    let (u_plan, _) = assert_parity(&stock, &native, union_sql, true).await?;
+    let u_explain = displayable(u_plan.as_ref()).indent(false).to_string();
+    assert!(
+        u_explain.contains("(shared, consumers=2)"),
+        "expected filter-factored shared UNION ALL stage, got:\n{u_explain}"
+    );
+    assert_eq!(
+        u_explain.matches("NativeParquet[src1").count(),
+        1,
+        "src1 should be scanned once inside shared UNION ALL stage, got:\n{u_explain}"
+    );
+    assert_eq!(
+        u_explain.matches("NativeParquet[src2").count(),
+        1,
+        "src2 should be scanned once inside shared UNION ALL stage, got:\n{u_explain}"
+    );
+
+    // 2. Filter-factored Window CTE where filter column (`region`) is in
+    //    `PARTITION BY` -> safe to factor and share once.
+    let win_part_sql = "
+        WITH ranked AS (
+            SELECT
+                k,
+                region,
+                yr,
+                SUM(amt) OVER (PARTITION BY region ORDER BY k, yr ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_sum
+            FROM src1
+        )
+        SELECT a.k, a.running_sum AS east_sum, b.running_sum AS west_sum
+        FROM ranked a
+        JOIN ranked b ON a.k = b.k AND a.yr = b.yr
+        WHERE a.region = 'East' AND b.region = 'West'
+        ORDER BY a.k, a.running_sum, b.running_sum
+    ";
+    let (w_plan, _) = assert_parity(&stock, &native, win_part_sql, true).await?;
+    let w_explain = displayable(w_plan.as_ref()).indent(false).to_string();
+    assert!(
+        w_explain.contains("(shared, consumers=2)"),
+        "expected filter-factored shared Window stage for PARTITION BY filter, got:\n{w_explain}"
+    );
+
+    // 3. Window CTE with non-PARTITION BY filter (`yr` is NOT in PARTITION BY):
+    //    must preserve exact parity (filter cannot be wrongly pulled past Window).
+    let win_nonpart_sql = "
+        WITH w AS (
+            SELECT k, region, yr, ROW_NUMBER() OVER (PARTITION BY region ORDER BY amt, k) AS rn
+            FROM src1
+            WHERE yr = 2021
+        ),
+        w2 AS (
+            SELECT k, region, yr, ROW_NUMBER() OVER (PARTITION BY region ORDER BY amt, k) AS rn
+            FROM src1
+            WHERE yr = 2022
+        )
+        SELECT w.region, w.rn, w.k AS k1, w2.k AS k2
+        FROM w
+        JOIN w2 ON w.region = w2.region AND w.rn = w2.rn
+        ORDER BY w.region, w.rn
+    ";
+    let (wnp_plan, _) = assert_parity(&stock, &native, win_nonpart_sql, true).await?;
+    let wnp_explain = displayable(wnp_plan.as_ref()).indent(false).to_string();
+    assert_eq!(
+        wnp_explain.matches("WindowSink").count(),
+        2,
+        "non-PARTITION BY filter must NOT be factored through Window, got:\n{wnp_explain}"
+    );
+
+    drop((u_plan, w_plan, wnp_plan));
+    wait_for_zero_reserved(&pool).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn wave7a_shared_multi_consumer_table_scan_overlapping_and_disjoint_predicates()
+-> Result<()> {
+    let dir = TempDir::new()?;
+    let n = 4_000i64;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("qty", DataType::Int32, false),
+        Field::new("price", DataType::Int64, false),
+        Field::new("tax", DataType::Int64, false),
+        Field::new("net", DataType::Int64, false),
+        Field::new("bucket", DataType::Int32, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(
+                (0..n)
+                    .map(|i| ((i * 7) % 100) as i32 + 1)
+                    .collect::<Vec<_>>(),
+            )) as ArrayRef,
+            Arc::new(Int64Array::from(
+                (0..n).map(|i| (i * 13) % 500).collect::<Vec<_>>(),
+            )),
+            Arc::new(Int64Array::from(
+                (0..n).map(|i| (i * 3) % 50).collect::<Vec<_>>(),
+            )),
+            Arc::new(Int64Array::from(
+                (0..n).map(|i| (i * 11) % 300).collect::<Vec<_>>(),
+            )),
+            Arc::new(Int32Array::from(
+                (0..n).map(|i| (i % 10) as i32).collect::<Vec<_>>(),
+            )),
+        ],
+    )?;
+    let pq_path =
+        write_parquet_table(&dir, "sales_pq", std::slice::from_ref(&batch), 500)?;
+    let mem: Arc<dyn datafusion::datasource::TableProvider> =
+        Arc::new(MemTable::try_new(schema, vec![vec![batch]])?);
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+    let stock = stock_context(4, 256);
+    let native = morsel_context(4, 256, true, Some(Arc::clone(&pool)), None);
+    for ctx in [&stock, &native] {
+        ctx.register_parquet("sales_pq", &pq_path, ParquetReadOptions::default())
+            .await?;
+        ctx.register_table("sales_mem", Arc::clone(&mem))?;
+    }
+
+    // 1. Multi-KPI scalar subqueries with disjoint ranges & differing narrow
+    //    column subsets -> fused into ONE shared Parquet scan stage.
+    let multi_kpi_sq_sql = "
+        SELECT
+            (SELECT COUNT(*) FROM sales_pq WHERE qty BETWEEN 1 AND 25) AS c1,
+            (SELECT AVG(tax) FROM sales_pq WHERE qty BETWEEN 1 AND 25) AS t1,
+            (SELECT AVG(net) FROM sales_pq WHERE qty BETWEEN 1 AND 25) AS n1,
+            (SELECT COUNT(*) FROM sales_pq WHERE qty BETWEEN 26 AND 50) AS c2,
+            (SELECT AVG(tax) FROM sales_pq WHERE qty BETWEEN 26 AND 50) AS t2,
+            (SELECT AVG(net) FROM sales_pq WHERE qty BETWEEN 26 AND 50) AS n2,
+            (SELECT COUNT(*) FROM sales_pq WHERE qty BETWEEN 51 AND 75) AS c3,
+            (SELECT AVG(tax) FROM sales_pq WHERE qty BETWEEN 51 AND 75) AS t3,
+            (SELECT AVG(net) FROM sales_pq WHERE qty BETWEEN 51 AND 75) AS n3
+    ";
+    let (sq_plan, _) = assert_parity(&stock, &native, multi_kpi_sq_sql, false).await?;
+    let sq_explain = displayable(sq_plan.as_ref()).indent(false).to_string();
+    assert!(
+        sq_explain.contains("cse_scan_") && sq_explain.contains("(shared, consumers=9)"),
+        "expected 9-consumer shared table scan stage, got:\n{sq_explain}"
+    );
+    assert_eq!(
+        sq_explain.matches("NativeParquet[sales_pq").count(),
+        1,
+        "sales_pq must be scanned ONCE across all 9 KPI subqueries, got:\n{sq_explain}"
+    );
+
+    // 2. Overlapping compound predicates across cross-joined bucket aggregates.
+    let overlap_sql = "
+        SELECT *
+        FROM
+            (SELECT COUNT(*) AS c1, SUM(price) AS s1 FROM sales_pq
+             WHERE qty BETWEEN 1 AND 40 AND (price < 100 OR tax < 10)) b1,
+            (SELECT COUNT(*) AS c2, SUM(price) AS s2 FROM sales_pq
+             WHERE qty BETWEEN 20 AND 60 AND (price > 300 OR net < 50)) b2,
+            (SELECT COUNT(*) AS c3, AVG(net) AS a3 FROM sales_pq
+             WHERE qty BETWEEN 40 AND 80 AND (tax > 30 OR net > 200)) b3
+    ";
+    let (ov_plan, _) = assert_parity(&stock, &native, overlap_sql, false).await?;
+    let ov_explain = displayable(ov_plan.as_ref()).indent(false).to_string();
+    assert!(
+        ov_explain.contains("cse_scan_") && ov_explain.contains("(shared, consumers=3)"),
+        "expected 3-consumer shared scan for overlapping compound KPIs, got:\n{ov_explain}"
+    );
+    assert_eq!(
+        ov_explain.matches("NativeParquet[sales_pq").count(),
+        1,
+        "sales_pq must be scanned ONCE for overlapping KPIs, got:\n{ov_explain}"
+    );
+
+    // 3. MemTable multi-KPI filtered scan sharing.
+    let mem_sql = "
+        SELECT
+            (SELECT SUM(price) FROM sales_mem WHERE qty BETWEEN 1 AND 30) AS p1,
+            (SELECT AVG(price) FROM sales_mem WHERE qty BETWEEN 20 AND 50) AS p2,
+            (SELECT COUNT(price) FROM sales_mem WHERE qty BETWEEN 40 AND 80) AS p3
+    ";
+    let (mem_plan, _) = assert_parity(&stock, &native, mem_sql, false).await?;
+    let mem_explain = displayable(mem_plan.as_ref()).indent(false).to_string();
+    assert!(
+        mem_explain.contains("cse_scan_")
+            && mem_explain.contains("(shared, consumers=3)"),
+        "expected 3-consumer shared MemTable scan stage, got:\n{mem_explain}"
+    );
+
+    // 4. Identical filter predicates across multiple consumers (redundant filter skip).
+    let ident_sql = "
+        SELECT
+            (SELECT SUM(price) FROM sales_pq WHERE qty BETWEEN 10 AND 30) AS s_p,
+            (SELECT AVG(price) FROM sales_pq WHERE qty BETWEEN 10 AND 30) AS a_p,
+            (SELECT MAX(price) FROM sales_pq WHERE qty BETWEEN 10 AND 30) AS m_p
+    ";
+    let (id_plan, _) = assert_parity(&stock, &native, ident_sql, false).await?;
+    let id_explain = displayable(id_plan.as_ref()).indent(false).to_string();
+    assert!(
+        id_explain.contains("cse_scan_") && id_explain.contains("(shared, consumers=3)"),
+        "expected shared scan for identical-predicate consumers, got:\n{id_explain}"
+    );
+
+    drop((sq_plan, ov_plan, mem_plan, id_plan));
+    wait_for_zero_reserved(&pool).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn wave7a_null_three_valued_logic_edge_cases() -> Result<()> {
+    let dir = TempDir::new()?;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, true),
+        Field::new("yr", DataType::Int32, true),
+        Field::new("flag", DataType::Int32, true),
+        Field::new("amt", DataType::Int64, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(vec![
+                Some(1),
+                Some(1),
+                Some(2),
+                Some(2),
+                Some(3),
+                Some(3),
+                None,
+                None,
+                Some(4),
+                Some(4),
+            ])) as ArrayRef,
+            Arc::new(Int32Array::from(vec![
+                Some(2021),
+                Some(2022),
+                Some(2021),
+                None,
+                None,
+                Some(2022),
+                Some(2021),
+                None,
+                Some(2023),
+                Some(2021),
+            ])),
+            Arc::new(Int32Array::from(vec![
+                Some(1),
+                None,
+                Some(0),
+                Some(1),
+                None,
+                Some(0),
+                Some(1),
+                None,
+                Some(2),
+                None,
+            ])),
+            Arc::new(Int64Array::from(vec![
+                Some(10),
+                Some(20),
+                Some(30),
+                Some(40),
+                None,
+                Some(60),
+                Some(70),
+                Some(80),
+                Some(90),
+                None,
+            ])),
+        ],
+    )?;
+    let path = write_parquet_table(&dir, "null_sales", &[batch], 5)?;
+
+    let stock = stock_context(4, 16);
+    let native = morsel_context(4, 16, true, None, None);
+    for ctx in [&stock, &native] {
+        ctx.register_parquet("null_sales", &path, ParquetReadOptions::default())
+            .await?;
+    }
+
+    // 1. Filter-factored CTE with `yr = 2021` vs `yr IS NULL` (nullable group key!).
+    let cte_null_sql = "
+        WITH g AS (
+            SELECT k, yr, SUM(amt) AS s, COUNT(*) AS cnt
+            FROM null_sales
+            GROUP BY k, yr
+        )
+        SELECT a.k, a.s AS s_2021, b.s AS s_null, b.cnt AS c_null
+        FROM g a
+        JOIN g b ON a.k = b.k
+        WHERE a.yr = 2021 AND b.yr IS NULL
+        ORDER BY a.k
+    ";
+    let (p1, _) = assert_parity(&stock, &native, cte_null_sql, true).await?;
+    let e1 = displayable(p1.as_ref()).indent(false).to_string();
+    assert!(
+        e1.contains("(shared, consumers=2)"),
+        "expected filter-factored CSE on nullable group key, got:\n{e1}"
+    );
+
+    // 2. Shared table scan with 3VL NULL predicates (`=`, `!=`, `IS NULL`,
+    //    `IS NOT NULL`, `OR` with NULL-producing branches).
+    let scan_null_sql = "
+        SELECT
+            (SELECT COUNT(*) FROM null_sales WHERE yr = 2021) AS c_eq,
+            (SELECT COUNT(*) FROM null_sales WHERE yr != 2021) AS c_neq,
+            (SELECT COUNT(*) FROM null_sales WHERE yr IS NULL) AS c_null,
+            (SELECT SUM(amt) FROM null_sales WHERE yr IS NOT NULL AND flag = 1) AS s_nn_f1,
+            (SELECT SUM(amt) FROM null_sales WHERE yr = 2021 OR flag IS NULL) AS s_or_null
+    ";
+    let (p2, _) = assert_parity(&stock, &native, scan_null_sql, false).await?;
+    let e2 = displayable(p2.as_ref()).indent(false).to_string();
+    assert!(
+        e2.contains("cse_scan_") && e2.contains("(shared, consumers=5)"),
+        "expected 5-consumer shared scan with 3VL predicates, got:\n{e2}"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn wave7a_volatile_function_exclusion() -> Result<()> {
+    let dir = TempDir::new()?;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("yr", DataType::Int32, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(
+                (0..200).map(|i| i % 8).collect::<Vec<_>>(),
+            )) as ArrayRef,
+            Arc::new(Int32Array::from(
+                (0..200).map(|i| 2020 + (i % 4)).collect::<Vec<_>>(),
+            )),
+            Arc::new(Int64Array::from((0..200).collect::<Vec<_>>())),
+        ],
+    )?;
+    let path = write_parquet_table(&dir, "vol_t", &[batch], 50)?;
+    let native = morsel_context(4, 32, true, None, None);
+    native
+        .register_parquet("vol_t", &path, ParquetReadOptions::default())
+        .await?;
+
+    // 1. Volatile predicate inside a repeated aggregated CTE must NOT be factored.
+    let vol_cte_sql = "
+        WITH agg AS (
+            SELECT k, yr, SUM(v) AS s
+            FROM vol_t
+            WHERE random() >= 0.0
+            GROUP BY k, yr
+        )
+        SELECT a.k, a.s AS s1, b.s AS s2
+        FROM agg a
+        JOIN agg b ON a.k = b.k
+        WHERE a.yr = 2021 AND b.yr = 2022
+    ";
+    let p1 = native
+        .sql(vol_cte_sql)
+        .await?
+        .create_physical_plan()
+        .await?;
+    let e1 = displayable(p1.as_ref()).indent(false).to_string();
+    assert!(
+        !e1.contains("(shared, consumers="),
+        "volatile filter inside CTE must NOT be deduplicated, got:\n{e1}"
+    );
+    let _ = collect(Arc::clone(&p1), native.task_ctx()).await?;
+
+    // 2. Volatile predicate on repeated table scans must NOT fuse into shared scan.
+    let vol_scan_sql = "
+        SELECT
+            (SELECT COUNT(*) FROM vol_t WHERE yr = 2021 AND random() >= 0.0) AS c1,
+            (SELECT COUNT(*) FROM vol_t WHERE yr = 2022 AND random() >= 0.0) AS c2
+    ";
+    let p2 = native
+        .sql(vol_scan_sql)
+        .await?
+        .create_physical_plan()
+        .await?;
+    let e2 = displayable(p2.as_ref()).indent(false).to_string();
+    assert!(
+        !e2.contains("cse_scan_"),
+        "volatile table-scan filters must NOT fuse into a shared scan, got:\n{e2}"
+    );
+    let _ = collect(Arc::clone(&p2), native.task_ctx()).await?;
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn wave7a_shared_scan_wide_vs_narrow_and_rg_pruning_guards() -> Result<()> {
+    let dir = TempDir::new()?;
+
+    // 1. Wide table with 52 columns (1 filter key + 51 payload columns).
+    let mut fields = vec![Field::new("k", DataType::Int32, false)];
+    for c in 0..51 {
+        fields.push(Field::new(format!("c{c}"), DataType::Int64, false));
+    }
+    let wide_schema = Arc::new(Schema::new(fields));
+    let mut cols: Vec<ArrayRef> = vec![Arc::new(Int32Array::from(
+        (0..400i32).map(|i| i % 20).collect::<Vec<_>>(),
+    ))];
+    for c in 0..51i64 {
+        cols.push(Arc::new(Int64Array::from(
+            (0..400i64).map(|i| i + c).collect::<Vec<_>>(),
+        )));
+    }
+    let wide_batch = RecordBatch::try_new(wide_schema, cols)?;
+    let wide_path = write_parquet_table(&dir, "wide_t", &[wide_batch], 100)?;
+
+    // 2. Sorted table across 8 row groups (`rg_key` 0..7, 100 rows per RG) for
+    //    exact Parquet row-group pruning guard verification.
+    let sorted_schema = Arc::new(Schema::new(vec![
+        Field::new("rg_key", DataType::Int32, false),
+        Field::new("val", DataType::Int64, false),
+    ]));
+    let mut rg_keys = Vec::with_capacity(800);
+    let mut vals = Vec::with_capacity(800);
+    for rg in 0..8i32 {
+        for r in 0..100i64 {
+            rg_keys.push(rg);
+            vals.push(i64::from(rg) * 100 + r);
+        }
+    }
+    let sorted_batch = RecordBatch::try_new(
+        sorted_schema,
+        vec![
+            Arc::new(Int32Array::from(rg_keys)) as ArrayRef,
+            Arc::new(Int64Array::from(vals)),
+        ],
+    )?;
+    let sorted_path = write_parquet_table(&dir, "sorted_t", &[sorted_batch], 100)?;
+
+    let stock = stock_context(4, 64);
+    let native = morsel_context(4, 64, true, None, None);
+    for ctx in [&stock, &native] {
+        ctx.register_parquet("wide_t", &wide_path, ParquetReadOptions::default())
+            .await?;
+        ctx.register_parquet("sorted_t", &sorted_path, ParquetReadOptions::default())
+            .await?;
+    }
+
+    // Guard A: Wide (50 cols) vs Narrow (2 cols) projection bloat guard.
+    let wide_sum_expr: String = (0..50)
+        .map(|c| format!("c{c}"))
+        .collect::<Vec<_>>()
+        .join(" + ");
+    let wide_vs_narrow_sql = format!(
+        "
+        SELECT
+            (SELECT SUM(c0) FROM wide_t WHERE k BETWEEN 0 AND 5) AS narrow_s,
+            (SELECT SUM({wide_sum_expr}) FROM wide_t WHERE k BETWEEN 6 AND 10) AS wide_s
+        "
+    );
+    let (wn_plan, _) = assert_parity(&stock, &native, &wide_vs_narrow_sql, false).await?;
+    let wn_explain = displayable(wn_plan.as_ref()).indent(false).to_string();
+    assert!(
+        !wn_explain.contains("cse_scan_"),
+        "wide-vs-narrow (50 cols vs 2 cols) scans must NOT fuse, got:\n{wn_explain}"
+    );
+
+    // Guard B: Selective RG-pruning predicate vs unfiltered branch guard.
+    let sel_vs_unfiltered_sql = "
+        SELECT
+            (SELECT SUM(val) FROM sorted_t WHERE rg_key = 0) AS selective_rg,
+            (SELECT SUM(val) FROM sorted_t) AS full_scan
+    ";
+    let (su_plan, _) =
+        assert_parity(&stock, &native, sel_vs_unfiltered_sql, false).await?;
+    let su_explain = displayable(su_plan.as_ref()).indent(false).to_string();
+    assert!(
+        !su_explain.contains("cse_scan_"),
+        "selective RG-pruned scan + unfiltered scan must NOT fuse, got:\n{su_explain}"
+    );
+
+    // Guard C: Disjoint RG-pruned ranges on sorted Parquet (`rg_key = 0` vs
+    // `rg_key = 7` -> 1 RG each = 2 RGs unshared vs 2 RGs shared = 1.0x ratio).
+    let disjoint_rg_sql = "
+        SELECT
+            (SELECT SUM(val) FROM sorted_t WHERE rg_key = 0) AS first_rg,
+            (SELECT SUM(val) FROM sorted_t WHERE rg_key = 7) AS last_rg
+    ";
+    let (drg_plan, _) = assert_parity(&stock, &native, disjoint_rg_sql, false).await?;
+    let drg_explain = displayable(drg_plan.as_ref()).indent(false).to_string();
+    assert!(
+        !drg_explain.contains("cse_scan_"),
+        "disjoint RG-pruned ranges with zero I/O savings must NOT fuse, got:\n{drg_explain}"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn wave7a_empty_branches_and_zero_row_tables() -> Result<()> {
+    let dir = TempDir::new()?;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("yr", DataType::Int32, false),
+        Field::new("amt", DataType::Int64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(
+                (0..100).map(|i| i % 5).collect::<Vec<_>>(),
+            )) as ArrayRef,
+            Arc::new(Int32Array::from(
+                (0..100).map(|i| 2020 + (i % 2)).collect::<Vec<_>>(),
+            )),
+            Arc::new(Int64Array::from((1..=100i64).collect::<Vec<_>>())),
+        ],
+    )?;
+    let path = write_parquet_table(&dir, "eb_t", &[batch], 50)?;
+
+    let stock = stock_context(4, 32);
+    let native = morsel_context(4, 32, true, None, None);
+    for ctx in [&stock, &native] {
+        ctx.register_parquet("eb_t", &path, ParquetReadOptions::default())
+            .await?;
+    }
+
+    // 1. Filter-factored CTE with one empty branch (`yr = 9999`) via LEFT JOIN.
+    let one_empty_cte = "
+        WITH agg AS (
+            SELECT k, yr, SUM(amt) AS s FROM eb_t GROUP BY k, yr
+        )
+        SELECT a.k, a.s AS s20, b.s AS s99
+        FROM (SELECT k, s FROM agg WHERE yr = 2020) a
+        LEFT JOIN (SELECT k, s FROM agg WHERE yr = 9999) b ON a.k = b.k
+        ORDER BY a.k
+    ";
+    let (_, b1) = assert_parity(&stock, &native, one_empty_cte, true).await?;
+    assert_eq!(b1.iter().map(RecordBatch::num_rows).sum::<usize>(), 5);
+
+    // 2. Filter-factored CTE where ALL branches match 0 rows.
+    let all_empty_cte = "
+        WITH agg AS (
+            SELECT k, yr, SUM(amt) AS s FROM eb_t GROUP BY k, yr
+        )
+        SELECT a.k, a.s, b.s AS s2
+        FROM agg a
+        JOIN agg b ON a.k = b.k
+        WHERE a.yr = 9998 AND b.yr = 9999
+    ";
+    let (_, b2) = assert_parity(&stock, &native, all_empty_cte, false).await?;
+    assert_eq!(b2.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+
+    // 3. Shared table scan with mix of matching and empty buckets, plus all-empty buckets.
+    let mixed_scan = "
+        SELECT
+            (SELECT COUNT(*) FROM eb_t WHERE yr = 2020) AS c_hit,
+            (SELECT SUM(amt) FROM eb_t WHERE yr = 9999) AS s_empty,
+            (SELECT COUNT(*) FROM eb_t WHERE yr = 9999) AS c_empty
+    ";
+    assert_parity(&stock, &native, mixed_scan, false).await?;
+
+    let all_empty_scan = "
+        SELECT
+            (SELECT COUNT(*) FROM eb_t WHERE yr = 9998) AS c1,
+            (SELECT AVG(amt) FROM eb_t WHERE yr = 9999) AS a2
+    ";
+    assert_parity(&stock, &native, all_empty_scan, false).await?;
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn wave7a_oom_and_cancellation_cleanup() -> Result<()> {
+    let dir = TempDir::new()?;
+    let n = 4_000i64;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("yr", DataType::Int32, false),
+        Field::new("payload", DataType::Utf8, false),
+        Field::new("amt", DataType::Int64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from((0..n).collect::<Vec<_>>())) as ArrayRef,
+            Arc::new(Int32Array::from(
+                (0..n).map(|i| 2020 + (i % 4) as i32).collect::<Vec<_>>(),
+            )),
+            Arc::new(StringArray::from(
+                (0..n)
+                    .map(|i| format!("payload_{i:06}_{:x>64}", ""))
+                    .collect::<Vec<_>>(),
+            )),
+            Arc::new(Int64Array::from((0..n).collect::<Vec<_>>())),
+        ],
+    )?;
+    let path = write_parquet_table(&dir, "oom_t", &[batch], 500)?;
+
+    // 1. Mid-stream cancellation on filter-factored Stage CSE frees 100% of MemoryPool.
+    let cancel_pool: Arc<dyn MemoryPool> =
+        Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+    let cancel_ctx = morsel_context(4, 32, true, Some(Arc::clone(&cancel_pool)), None);
+    cancel_ctx
+        .register_parquet("oom_t", &path, ParquetReadOptions::default())
+        .await?;
+    let cancel_sql = "
+        WITH agg AS (
+            SELECT k, yr, MAX(payload) AS p, SUM(amt) AS s
+            FROM oom_t
+            GROUP BY k, yr
+        )
+        SELECT a.k, a.p, b.s
+        FROM agg a
+        JOIN agg b ON a.k + 1 = b.k
+        WHERE a.yr = 2020 AND b.yr = 2021
+    ";
+    let cancel_plan = cancel_ctx
+        .sql(cancel_sql)
+        .await?
+        .create_physical_plan()
+        .await?;
+    let mut stream = execute_stream(Arc::clone(&cancel_plan), cancel_ctx.task_ctx())?;
+    let _first = stream.next().await;
+    drop(stream);
+    drop(cancel_plan);
+    wait_for_zero_reserved(&cancel_pool).await;
+
+    // 2. Shared table scan mid-stream cancellation frees 100% of MemoryPool.
+    let scan_cancel_sql = "
+        SELECT a.k, a.s1, b.s2
+        FROM (SELECT k, SUM(amt) AS s1 FROM oom_t WHERE yr = 2020 GROUP BY k) a
+        JOIN (SELECT k, SUM(amt) AS s2 FROM oom_t WHERE yr = 2021 GROUP BY k) b
+          ON a.k + 1 = b.k
+    ";
+    let scan_plan = cancel_ctx
+        .sql(scan_cancel_sql)
+        .await?
+        .create_physical_plan()
+        .await?;
+    let mut scan_stream = execute_stream(Arc::clone(&scan_plan), cancel_ctx.task_ctx())?;
+    let _first = scan_stream.next().await;
+    drop(scan_stream);
+    drop(scan_plan);
+    wait_for_zero_reserved(&cancel_pool).await;
+
+    // 3. Tight OOM pool (no spill / tiny 32 KB limit) returns clean ResourcesExhausted
+    //    error (or succeeds safely) with 0 bytes leaked in MemoryPool.
+    let tiny_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 * 1024));
+    let mut config = SessionConfig::new()
+        .with_target_partitions(4)
+        .with_batch_size(64);
+    config.options_mut().execution.morsel_mode = MorselMode::Required;
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&tiny_pool))
+        .with_disk_manager_builder(
+            datafusion::execution::disk_manager::DiskManagerBuilder::default().with_mode(
+                datafusion::execution::disk_manager::DiskManagerMode::Disabled,
+            ),
+        )
+        .build_arc()?;
+    let oom_ctx = SessionContext::new_with_state(
+        SessionStateBuilder::new_with_default_features()
+            .with_config(config)
+            .with_runtime_env(runtime)
+            .with_query_planner(Arc::new(MorselQueryPlanner::new(
+                NonZeroUsize::new(4).unwrap(),
+            )))
+            .build(),
+    );
+    oom_ctx
+        .register_parquet("oom_t", &path, ParquetReadOptions::default())
+        .await?;
+    let oom_plan = oom_ctx
+        .sql(cancel_sql)
+        .await?
+        .create_physical_plan()
+        .await?;
+    let res = collect(Arc::clone(&oom_plan), oom_ctx.task_ctx()).await;
+    assert!(
+        matches!(res, Err(DataFusionError::ResourcesExhausted(_))),
+        "expected ResourcesExhausted under 32 KB no-spill pool, got: {res:?}"
+    );
+    drop(oom_plan);
+    wait_for_zero_reserved(&tiny_pool).await;
 
     Ok(())
 }
