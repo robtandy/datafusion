@@ -74,6 +74,16 @@ class QueryParsingTests(unittest.TestCase):
             )
         )
 
+    def test_extract_referenced_tables_ignores_aliases(self):
+        # q49 aliases a column `AS item` and a subquery `) store` without scanning those tables.
+        self.assertNotIn("item", harness.WORKLOADS["q49"].tables)
+        self.assertNotIn("store", harness.WORKLOADS["q49"].tables)
+        # q51 aliases CTE `store_v1` as `store` without scanning the `store` table.
+        self.assertEqual(
+            harness.WORKLOADS["q51"].tables,
+            ("date_dim", "store_sales", "web_sales"),
+        )
+
 
 class RejectionClassificationTests(unittest.TestCase):
     def test_classify_morsel_rejection_categories(self):
