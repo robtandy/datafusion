@@ -10,9 +10,12 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use arrow::array::{Array, ArrayRef, BinaryViewArray, RecordBatch, StringViewArray};
+use arrow::array::{
+    Array, ArrayRef, BinaryViewArray, RecordBatch, StringViewArray, UInt32Array,
+};
 use arrow::compute::{
-    SortColumn, SortOptions, concat, lexsort_to_indices, take_record_batch,
+    SortColumn, SortOptions, concat, lexsort_to_indices, take as arrow_take,
+    take_record_batch,
 };
 use arrow::datatypes::{DataType, SchemaBuilder, SchemaRef};
 use arrow::row::{OwnedRow, RowConverter, SortField};
@@ -389,7 +392,7 @@ impl WindowPartitionStore {
         if num_rows == 0 {
             return Ok(());
         }
-        let batch_bytes = get_record_batch_memory_size(&permuted);
+        let batch_bytes = batch_slice_memory_size(&permuted);
         let target_bytes = self.total_mem_bytes.saturating_add(batch_bytes);
 
         let in_spill_mode = self.spilled || spill.is_some_and(SpillContext::is_spilled);
@@ -1034,23 +1037,111 @@ async fn evaluate_sorted_groups(
                 combined_win.push(merged);
             }
         }
-        // Zero-copy slice of `sorted` input columns paired with the newly
-        // computed window columns, avoiding any StringView/BinaryView buffer
-        // copying across partition boundaries.
+        // Compact each emitted chunk into exact-sized arrays so downstream
+        // consumers (e.g. `HashJoinBuild`, stacked `WindowSink`) do not charge
+        // the full sorted partition's buffer size on every `batch_size` slice.
+        fn compact_column_range(
+            col: &ArrayRef,
+            pos: usize,
+            len: usize,
+            indices: Option<&UInt32Array>,
+        ) -> Result<ArrayRef> {
+            let compact_views = |arr_ref: ArrayRef| -> ArrayRef {
+                match arr_ref.data_type() {
+                    DataType::Utf8View => {
+                        let arr = arr_ref
+                            .as_any()
+                            .downcast_ref::<StringViewArray>()
+                            .expect("Utf8View column");
+                        let total_buf: usize =
+                            arr.data_buffers().iter().map(|b| b.len()).sum();
+                        if total_buf > arr.total_buffer_bytes_used() {
+                            Arc::new(arr.gc())
+                        } else {
+                            arr_ref
+                        }
+                    }
+                    DataType::BinaryView => {
+                        let arr = arr_ref
+                            .as_any()
+                            .downcast_ref::<BinaryViewArray>()
+                            .expect("BinaryView column");
+                        let total_buf: usize =
+                            arr.data_buffers().iter().map(|b| b.len()).sum();
+                        if total_buf > arr.total_buffer_bytes_used() {
+                            Arc::new(arr.gc())
+                        } else {
+                            arr_ref
+                        }
+                    }
+                    _ => arr_ref,
+                }
+            };
+
+            let has_buffer_overhang =
+                !matches!(col.data_type(), DataType::Utf8View | DataType::BinaryView)
+                    && col.get_array_memory_size()
+                        > col
+                            .to_data()
+                            .get_slice_memory_size()
+                            .unwrap_or(usize::MAX)
+                            .saturating_add(64);
+            if pos == 0
+                && len == col.len()
+                && col.to_data().offset() == 0
+                && !has_buffer_overhang
+            {
+                return Ok(compact_views(Arc::clone(col)));
+            }
+            let taken = match indices {
+                Some(idx) => arrow_take(col.as_ref(), idx, None)?,
+                None => {
+                    let idx =
+                        UInt32Array::from_iter_values((pos as u32)..((pos + len) as u32));
+                    arrow_take(col.as_ref(), &idx, None)?
+                }
+            };
+            Ok(compact_views(taken))
+        }
+
         let mut offset = 0;
         while offset < total_len {
             if tx.is_closed() {
                 return Ok(false);
             }
-            let take = (total_len - offset).min(chunk_size);
-            let input_slice = sorted.slice(start + offset, take);
+            let take_len = (total_len - offset).min(chunk_size);
+            let input_pos = start + offset;
+            let input_indices =
+                (input_pos > 0 || take_len < sorted.num_rows()).then(|| {
+                    UInt32Array::from_iter_values(
+                        (input_pos as u32)..((input_pos + take_len) as u32),
+                    )
+                });
+            let win_indices = (offset > 0 || take_len < total_len).then(|| {
+                UInt32Array::from_iter_values(
+                    (offset as u32)..((offset + take_len) as u32),
+                )
+            });
+
             let mut out_cols =
-                Vec::with_capacity(input_slice.num_columns() + combined_win.len());
-            out_cols.extend_from_slice(input_slice.columns());
-            for wcol in &combined_win {
-                out_cols.push(wcol.slice(offset, take));
+                Vec::with_capacity(sorted.num_columns() + combined_win.len());
+            for col in sorted.columns() {
+                out_cols.push(compact_column_range(
+                    col,
+                    input_pos,
+                    take_len,
+                    input_indices.as_ref(),
+                )?);
             }
-            offset += take;
+            for wcol in &combined_win {
+                out_cols.push(compact_column_range(
+                    wcol,
+                    offset,
+                    take_len,
+                    win_indices.as_ref(),
+                )?);
+            }
+            offset += take_len;
             let out_batch =
                 RecordBatch::try_new(Arc::clone(&inner.output_schema), out_cols)?;
             if !emit_processed_batch(out_batch, result_ops, tx, measurement).await? {

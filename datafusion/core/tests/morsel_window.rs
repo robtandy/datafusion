@@ -837,3 +837,121 @@ async fn morsel_window_many_small_batches_no_spurious_spill() -> Result<()> {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn morsel_window_self_join_and_stacked_unpartitioned_no_memory_blowup() -> Result<()>
+{
+    // Regression tests for:
+    // 1. Downstream memory overcounting when `flush_window_chunk` emitted zero-copy
+    //    slices of a large sorted partition into `MorselHashJoinBuild`.
+    // 2. Unpartitioned `WindowPartitionStore` (`radix_bits == 0`) overcounting
+    //    zero-copy input slices in stacked unpartitioned (`q49`-shaped) windows.
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("p", DataType::Int64, false),
+        Field::new("o", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+
+    let rows_per_batch = 1024usize;
+    let num_batches = 128usize; // 131,072 rows
+    let mut batches = Vec::with_capacity(num_batches);
+    let mut input_bytes = 0usize;
+    for b in 0..num_batches {
+        let mut ps = Vec::with_capacity(rows_per_batch);
+        let mut os = Vec::with_capacity(rows_per_batch);
+        let mut vs = Vec::with_capacity(rows_per_batch);
+        for i in 0..rows_per_batch {
+            let row = (b * rows_per_batch + i) as i64;
+            ps.push((row * 37) % 4);
+            os.push((row * 53) % 10_000);
+            vs.push(row);
+        }
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(ps)),
+                Arc::new(Int64Array::from(os)),
+                Arc::new(Int64Array::from(vs)),
+            ],
+        )?;
+        input_bytes += batch.get_array_memory_size();
+        batches.push(batch);
+    }
+
+    let table = Arc::new(MemTable::try_new(Arc::clone(&schema), vec![batches])?);
+    let stock = stock_context(8, 1024);
+    stock.register_table("t", Arc::clone(&table) as _)?;
+
+    let cases = [
+        (
+            "window_self_join",
+            "WITH w AS (SELECT p, v, RANK() OVER (PARTITION BY p ORDER BY o, v) rk FROM t) \
+             SELECT a.v, a.rk, b.rk FROM w a JOIN w b ON a.p = b.p AND a.rk = b.rk + 1",
+        ),
+        (
+            "stacked_unpartitioned_q49",
+            "SELECT v, r1, r2 FROM ( \
+                SELECT v, RANK() OVER (ORDER BY o, v) r1, RANK() OVER (ORDER BY v DESC) r2 \
+                FROM t \
+             ) x WHERE r1 <= 10 OR r2 <= 10",
+        ),
+    ];
+
+    for (label, sql) in cases {
+        let expected = to_rows(
+            &collect(physical(&stock, sql).await?, stock.task_ctx()).await?,
+            true,
+        )?;
+
+        // 1. Disk disabled: must succeed cleanly without ResourcesExhausted
+        let nodisk_pool: Arc<dyn MemoryPool> =
+            Arc::new(GreedyMemoryPool::new(input_bytes * 8));
+        let morsel_nodisk = morsel_context_with_runtime(
+            8,
+            1024,
+            Arc::clone(&nodisk_pool),
+            DiskManagerMode::Disabled,
+        )?;
+        morsel_nodisk.register_table("t", Arc::clone(&table) as _)?;
+        let plan = physical(&morsel_nodisk, sql).await?;
+        let actual = to_rows(
+            &collect(Arc::clone(&plan), morsel_nodisk.task_ctx()).await?,
+            true,
+        )?;
+        assert_eq!(actual, expected, "{label} (no-disk) parity mismatch");
+        assert_eq!(
+            nodisk_pool.reserved(),
+            0,
+            "{label} (no-disk) memory pool must be fully released"
+        );
+
+        // 2. Disk enabled: must succeed with 0 spills
+        let disk_pool: Arc<dyn MemoryPool> =
+            Arc::new(GreedyMemoryPool::new(input_bytes * 8));
+        let morsel_disk = morsel_context_with_runtime(
+            8,
+            1024,
+            Arc::clone(&disk_pool),
+            DiskManagerMode::OsTmpDirectory,
+        )?;
+        morsel_disk.register_table("t", Arc::clone(&table) as _)?;
+        let plan = physical(&morsel_disk, sql).await?;
+        let actual = to_rows(
+            &collect(Arc::clone(&plan), morsel_disk.task_ctx()).await?,
+            true,
+        )?;
+        assert_eq!(actual, expected, "{label} (disk) parity mismatch");
+        let spill_count = plan.metrics().and_then(|m| m.spill_count()).unwrap_or(0);
+        assert_eq!(
+            spill_count, 0,
+            "{label}: expected 0 spills at 8x input pool, got {spill_count}"
+        );
+        assert_eq!(
+            disk_pool.reserved(),
+            0,
+            "{label} (disk) memory pool must be fully released"
+        );
+    }
+
+    Ok(())
+}
