@@ -32,8 +32,9 @@ use tokio::sync::mpsc;
 
 use super::join_filter::DynamicJoinFilterData;
 use super::metrics::RunMetrics;
+use super::planner::EstimatedCardinality;
 use super::spill::{SpillContext, SyncSpillWriter};
-use super::{BoxFuture, Operator, Pipeline, SideEstimate, Source};
+use super::{BoxFuture, Operator, Pipeline, Source};
 
 /// Identifier of an upstream materialized stage in a morsel DAG.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -54,7 +55,9 @@ pub(super) struct StageSpec {
     pub(super) label: String,
     pub(super) pipeline: Arc<Pipeline>,
     pub(super) output_schema: SchemaRef,
-    pub(super) estimate: SideEstimate,
+    pub(super) estimate: EstimatedCardinality,
+    /// Per-column upper-bound distinct domain estimates aligned with `output_schema`.
+    pub(super) col_domains: Vec<Option<usize>>,
     /// Deduplicated direct upstream stages referenced by `pipeline` (including
     /// its nested hash join build pipelines).
     pub(super) dependencies: Vec<StageId>,

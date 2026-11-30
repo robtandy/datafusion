@@ -754,7 +754,6 @@ impl HashJoinBuildSink {
         }
     }
 
-    #[cfg(feature = "parquet")]
     pub(super) fn payload_columns(&self) -> &[usize] {
         &self.payload_columns
     }
@@ -4955,9 +4954,12 @@ impl HashJoinProbe {
         self.kind.needs_build_emission()
     }
 
-    #[cfg(any(feature = "parquet", test))]
     pub(super) fn probe_key_exprs(&self) -> &[Arc<dyn PhysicalExpr>] {
         &self.probe_key_exprs
+    }
+
+    pub(super) fn filter_expr(&self) -> Option<&Arc<dyn PhysicalExpr>> {
+        self.filter.as_ref().map(|f| &f.expr)
     }
 
     #[cfg(feature = "parquet")]

@@ -4,7 +4,7 @@
 
 //! Experimental, opt-in morsel execution for in-memory and Parquet queries.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arrow::array::{BooleanArray, RecordBatch, UInt32Array};
 use arrow::compute::{filter_record_batch, take_record_batch};
-#[cfg(any(feature = "parquet", test))]
+#[cfg(test)]
 use arrow::datatypes::DataType;
 use arrow::datatypes::{Schema, SchemaRef};
 use async_trait::async_trait;
@@ -26,12 +26,11 @@ use datafusion_common_runtime::{JoinSet, SpawnedTask};
 use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion_execution::spill_file::SpillFile;
 use datafusion_execution::{SendableRecordBatchStream, TaskContext};
-use datafusion_expr::{Expr, LogicalPlan, Operator as ExprOperator};
-use datafusion_physical_expr::expressions::{BinaryExpr, Column};
+use datafusion_expr::{Expr, LogicalPlan};
+use datafusion_physical_expr::expressions::Column;
 #[cfg(test)]
 use datafusion_physical_expr::projection::ProjectionExpr;
 use datafusion_physical_expr::projection::{ProjectionExprs, Projector};
-use datafusion_physical_expr::utils::{collect_columns, split_conjunction};
 use datafusion_physical_expr::{EquivalenceProperties, LexOrdering, PhysicalExpr};
 use datafusion_physical_plan::coalesce::LimitedBatchCoalescer;
 use datafusion_physical_plan::execution_plan::{
@@ -108,6 +107,7 @@ pub use metrics::MorselMetrics;
 use metrics::{RunMetrics, WorkerMetrics};
 #[cfg(feature = "parquet")]
 use parquet::{ClaimedWork, ParquetScan, ReadyReaders};
+use planner::EstimatedCardinality;
 use radix_agg::ResultOpsRef;
 use radix_join::{LocalProbeSpill, ProbeSpillEnv, unpack_build_spill_batch};
 use sort::{
@@ -210,349 +210,6 @@ fn unsupported_provider_reason(table: &datafusion_common::TableReference) -> Str
     format!("unsupported table provider for {table}")
 }
 
-#[derive(Debug, Clone, Copy)]
-struct SideEstimate {
-    is_empty: bool,
-    mem_rows: Option<usize>,
-    approx_bytes: u64,
-}
-
-fn estimate_side_size(
-    source: &Source,
-    operators: &[Operator],
-    stages: &[StageSpec],
-) -> SideEstimate {
-    let base = match source {
-        Source::Memory(mem) => {
-            let rows = mem.batches.iter().map(RecordBatch::num_rows).sum::<usize>();
-            let bytes = mem
-                .batches
-                .iter()
-                .map(get_record_batch_memory_size)
-                .fold(0usize, usize::saturating_add) as u64;
-            SideEstimate {
-                is_empty: rows == 0,
-                mem_rows: Some(rows),
-                approx_bytes: bytes,
-            }
-        }
-        Source::MetadataValues(_) => SideEstimate {
-            is_empty: false,
-            mem_rows: Some(1),
-            approx_bytes: 64,
-        },
-        #[cfg(feature = "parquet")]
-        Source::Parquet(pq) => {
-            let col_width = |f: &Arc<arrow::datatypes::Field>| match f.data_type() {
-                DataType::Utf8
-                | DataType::LargeUtf8
-                | DataType::Utf8View
-                | DataType::Binary
-                | DataType::LargeBinary
-                | DataType::BinaryView => 4u64,
-                DataType::Decimal128(_, _) | DataType::Decimal256(_, _) => 2u64,
-                _ => 1u64,
-            };
-            let file_bytes = pq.total_file_bytes();
-            let proj_width: u64 =
-                pq.schema.fields().iter().map(col_width).sum::<u64>().max(1);
-            let file_width: u64 = pq
-                .file_schema()
-                .fields()
-                .iter()
-                .map(col_width)
-                .sum::<u64>()
-                .max(proj_width);
-            let approx_bytes =
-                file_bytes.saturating_mul(4).saturating_mul(proj_width) / file_width;
-            SideEstimate {
-                is_empty: pq.is_empty(),
-                mem_rows: None,
-                approx_bytes: if pq.is_empty() {
-                    0
-                } else {
-                    approx_bytes.max(1)
-                },
-            }
-        }
-        Source::Stage(stage_src) => stages[stage_src.stage_id.0].estimate,
-        Source::Union(union_src) => {
-            let is_empty = union_src.branch_estimates.iter().all(|e| e.is_empty);
-            let mem_rows = union_src
-                .branch_estimates
-                .iter()
-                .try_fold(0usize, |acc, e| e.mem_rows.map(|r| acc.saturating_add(r)));
-            let approx_bytes = union_src
-                .branch_estimates
-                .iter()
-                .fold(0u64, |acc, e| acc.saturating_add(e.approx_bytes));
-            SideEstimate {
-                is_empty,
-                mem_rows,
-                approx_bytes,
-            }
-        }
-    };
-    let mut is_empty = base.is_empty;
-    for op in operators {
-        if let Operator::HashProbe(probe) = op {
-            let build_est = estimate_side_size(
-                &probe.build_pipeline.source,
-                &probe.build_pipeline.operators,
-                stages,
-            );
-            if build_est.is_empty && probe.empty_build_short_circuits() {
-                is_empty = true;
-            } else if !build_est.is_empty && probe.needs_build_emission() {
-                is_empty = false;
-            }
-        }
-    }
-    SideEstimate { is_empty, ..base }
-}
-
-fn is_equality_with_constant(expr: &Arc<dyn PhysicalExpr>) -> bool {
-    let Some(bin) = expr.downcast_ref::<BinaryExpr>() else {
-        return false;
-    };
-    if *bin.op() != ExprOperator::Eq {
-        return false;
-    }
-    let left_cols = collect_columns(bin.left()).len();
-    let right_cols = collect_columns(bin.right()).len();
-    (left_cols == 1 && right_cols == 0) || (left_cols == 0 && right_cols == 1)
-}
-
-/// Returns `(is_lower_bound, is_upper_bound)` for a single-column comparison
-/// against a constant expression (e.g. `col >= c` -> `(true, false)`).
-fn constant_range_bound(expr: &Arc<dyn PhysicalExpr>) -> (bool, bool) {
-    let Some(bin) = expr.downcast_ref::<BinaryExpr>() else {
-        return (false, false);
-    };
-    let left_cols = collect_columns(bin.left()).len();
-    let right_cols = collect_columns(bin.right()).len();
-    if left_cols == 1 && right_cols == 0 {
-        match bin.op() {
-            ExprOperator::Gt | ExprOperator::GtEq => (true, false),
-            ExprOperator::Lt | ExprOperator::LtEq => (false, true),
-            _ => (false, false),
-        }
-    } else if left_cols == 0 && right_cols == 1 {
-        match bin.op() {
-            ExprOperator::Lt | ExprOperator::LtEq => (true, false),
-            ExprOperator::Gt | ExprOperator::GtEq => (false, true),
-            _ => (false, false),
-        }
-    } else {
-        (false, false)
-    }
-}
-
-fn record_conjunct_groups(
-    distinct_groups: &mut BTreeMap<Vec<String>, (u32, bool, bool)>,
-    pred: &Arc<dyn PhysicalExpr>,
-) {
-    for conjunct in split_conjunction(pred) {
-        let mut cols: Vec<String> = collect_columns(conjunct)
-            .into_iter()
-            .map(|c| c.name().to_owned())
-            .collect();
-        cols.sort_unstable();
-        cols.dedup();
-        if !cols.is_empty() {
-            let weight = if is_equality_with_constant(conjunct) {
-                2
-            } else {
-                1
-            };
-            let (has_lo, has_hi) = if cols.len() == 1 {
-                constant_range_bound(conjunct)
-            } else {
-                (false, false)
-            };
-            distinct_groups
-                .entry(cols)
-                .and_modify(|(w, lo, hi)| {
-                    *lo |= has_lo;
-                    *hi |= has_hi;
-                    *w = (*w).max(weight);
-                    if *lo && *hi {
-                        *w = (*w).max(2);
-                    }
-                })
-                .or_insert((weight, has_lo, has_hi));
-        }
-    }
-}
-
-fn pipeline_filter_shift(source: &Source, operators: &[Operator]) -> u32 {
-    if matches!(source, Source::Stage(_)) {
-        return 0;
-    }
-    let mut distinct_groups: BTreeMap<Vec<String>, (u32, bool, bool)> = BTreeMap::new();
-    #[cfg(feature = "parquet")]
-    if let Source::Parquet(pq) = source
-        && let Some(pred) = pq.pushed_predicate()
-    {
-        record_conjunct_groups(&mut distinct_groups, &pred);
-    }
-    let mut join_shift = 0u32;
-    for op in operators {
-        match op {
-            Operator::Filter { predicate, .. } => {
-                record_conjunct_groups(&mut distinct_groups, predicate);
-            }
-            Operator::HashProbe(probe)
-                if matches!(
-                    probe.kind,
-                    hash_join::ProbeJoinKind::Inner | hash_join::ProbeJoinKind::ProbeSemi
-                ) =>
-            {
-                join_shift = join_shift.saturating_add(pipeline_filter_shift(
-                    &probe.build_pipeline.source,
-                    &probe.build_pipeline.operators,
-                ));
-            }
-            _ => {}
-        }
-    }
-    let own_shift: u32 = distinct_groups.values().map(|&(w, _, _)| w).sum();
-    own_shift.saturating_add(join_shift).min(6)
-}
-
-/// Join-specific cardinality estimate used only by [`choose_build_side`].
-///
-/// Uses Parquet footer column-statistics interval selectivity (matching Stock
-/// `FilterExec`) when available on `Source::Parquet`, falling back to
-/// [`pipeline_filter_shift`] for non-interval conjuncts (e.g. string equality,
-/// `LIKE`, `IN`) and non-Parquet inputs, while propagating filter selectivity
-/// across probe-filtering joins (`Inner`/`ProbeSemi`) and bounding
-/// `BuildSemi`/`BuildAnti` outputs by their build side. `StageSource` estimates
-/// (which already carry aggregate reduction) are never double-discounted.
-fn estimate_join_side_size(
-    source: &Source,
-    operators: &[Operator],
-    stages: &[StageSpec],
-) -> SideEstimate {
-    let base = estimate_side_size(source, operators, stages);
-    if base.is_empty {
-        return base;
-    }
-    #[cfg(feature = "parquet")]
-    let mut est = if let Source::Parquet(pq) = source {
-        let mut leading_filters = Vec::new();
-        let mut leading_end = 0usize;
-        for (idx, op) in operators.iter().enumerate() {
-            match op {
-                Operator::Filter { predicate, .. } => {
-                    leading_filters.push(Arc::clone(predicate));
-                    leading_end = idx + 1;
-                }
-                _ => break,
-            }
-        }
-        let (interval_sel, remaining) = pq.analyze_interval_selectivity(&leading_filters);
-        if let Some(sel) = interval_sel {
-            let mut distinct_groups: BTreeMap<Vec<String>, (u32, bool, bool)> =
-                BTreeMap::new();
-            for pred in &remaining {
-                record_conjunct_groups(&mut distinct_groups, pred);
-            }
-            let mut join_shift = 0u32;
-            for op in &operators[leading_end..] {
-                match op {
-                    Operator::Filter { predicate, .. } => {
-                        record_conjunct_groups(&mut distinct_groups, predicate);
-                    }
-                    Operator::HashProbe(probe)
-                        if matches!(
-                            probe.kind,
-                            hash_join::ProbeJoinKind::Inner
-                                | hash_join::ProbeJoinKind::ProbeSemi
-                        ) =>
-                    {
-                        join_shift = join_shift.saturating_add(pipeline_filter_shift(
-                            &probe.build_pipeline.source,
-                            &probe.build_pipeline.operators,
-                        ));
-                    }
-                    _ => {}
-                }
-            }
-            let rem_shift = distinct_groups
-                .values()
-                .map(|&(w, _, _)| w)
-                .sum::<u32>()
-                .saturating_add(join_shift)
-                .min(6);
-            let scaled = ((base.approx_bytes as f64) * sel).max(1.0) as u64;
-            SideEstimate {
-                is_empty: base.is_empty,
-                mem_rows: base.mem_rows,
-                approx_bytes: (scaled >> rem_shift).max(1),
-            }
-        } else {
-            let shift = pipeline_filter_shift(source, operators);
-            if shift == 0 {
-                base
-            } else {
-                SideEstimate {
-                    is_empty: base.is_empty,
-                    mem_rows: base.mem_rows.map(|rows| (rows >> shift).max(1)),
-                    approx_bytes: (base.approx_bytes >> shift).max(1),
-                }
-            }
-        }
-    } else {
-        let shift = pipeline_filter_shift(source, operators);
-        if shift == 0 {
-            base
-        } else {
-            SideEstimate {
-                is_empty: base.is_empty,
-                mem_rows: base.mem_rows.map(|rows| (rows >> shift).max(1)),
-                approx_bytes: (base.approx_bytes >> shift).max(1),
-            }
-        }
-    };
-    #[cfg(not(feature = "parquet"))]
-    let mut est = {
-        let shift = pipeline_filter_shift(source, operators);
-        if shift == 0 {
-            base
-        } else {
-            SideEstimate {
-                is_empty: base.is_empty,
-                mem_rows: base.mem_rows.map(|rows| (rows >> shift).max(1)),
-                approx_bytes: (base.approx_bytes >> shift).max(1),
-            }
-        }
-    };
-    for op in operators {
-        if let Operator::HashProbe(probe) = op
-            && matches!(
-                probe.kind,
-                hash_join::ProbeJoinKind::BuildSemi
-                    | hash_join::ProbeJoinKind::BuildAnti
-                    | hash_join::ProbeJoinKind::BuildMark
-            )
-        {
-            let build_est = estimate_join_side_size(
-                &probe.build_pipeline.source,
-                &probe.build_pipeline.operators,
-                stages,
-            );
-            est.approx_bytes = est.approx_bytes.min(build_est.approx_bytes);
-            est.mem_rows = match (est.mem_rows, build_est.mem_rows) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (None, Some(b)) => Some(b),
-                (a, None) => a,
-            };
-        }
-    }
-    est
-}
-
 async fn drop_finalized_tables_parallel(
     tables: Option<Arc<Vec<Arc<FinalizedHashTable>>>>,
     workers: usize,
@@ -587,54 +244,6 @@ async fn drop_finalized_tables_parallel(
         });
     }
     while tasks.join_next().await.is_some() {}
-}
-
-fn choose_build_side(
-    left: SideEstimate,
-    right: SideEstimate,
-    left_is_stage: bool,
-    right_is_stage: bool,
-) -> hash_join::BuildSide {
-    use hash_join::BuildSide;
-    if left.is_empty && !right.is_empty {
-        return BuildSide::Left;
-    }
-    if right.is_empty && !left.is_empty {
-        return BuildSide::Right;
-    }
-    let tie_side = if !left_is_stage && right_is_stage {
-        BuildSide::Left
-    } else {
-        BuildSide::Right
-    };
-    if let (Some(l_rows), Some(r_rows)) = (left.mem_rows, right.mem_rows) {
-        return match l_rows.cmp(&r_rows) {
-            std::cmp::Ordering::Less => BuildSide::Left,
-            std::cmp::Ordering::Greater => BuildSide::Right,
-            std::cmp::Ordering::Equal => tie_side,
-        };
-    }
-    // When one side is a materialized `Stage` (e.g. grouped aggregate) and the
-    // non-stage side is within 2x of the stage's byte estimate, keep the stage
-    // on the probe side so cross-stage dynamic filters and empty-build
-    // short-circuits can prune or skip the stage scan completely.
-    if !left_is_stage
-        && right_is_stage
-        && left.approx_bytes <= right.approx_bytes.saturating_mul(2)
-    {
-        return BuildSide::Left;
-    }
-    if left_is_stage
-        && !right_is_stage
-        && right.approx_bytes <= left.approx_bytes.saturating_mul(2)
-    {
-        return BuildSide::Right;
-    }
-    match left.approx_bytes.cmp(&right.approx_bytes) {
-        std::cmp::Ordering::Less => BuildSide::Left,
-        std::cmp::Ordering::Greater => BuildSide::Right,
-        std::cmp::Ordering::Equal => tie_side,
-    }
 }
 
 fn assign_join_build_ids(
@@ -784,7 +393,7 @@ impl Source {
 struct UnionSource {
     branches: Vec<Arc<Pipeline>>,
     branch_schemas: Vec<SchemaRef>,
-    branch_estimates: Vec<SideEstimate>,
+    branch_estimates: Vec<EstimatedCardinality>,
     schema: SchemaRef,
 }
 

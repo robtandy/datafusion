@@ -4,7 +4,7 @@
 
 //! Recursive logical-to-morsel-DAG planner (`MorselQueryPlanner`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -14,7 +14,6 @@ use arrow::row::{OwnedRow, RowConverter, SortField};
 #[cfg(feature = "parquet")]
 use datafusion_common::DFSchemaRef;
 use datafusion_common::metadata::merge_metadata_for_union;
-#[cfg(feature = "parquet")]
 use datafusion_common::stats::Precision;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::utils::combine_limit;
@@ -36,7 +35,9 @@ use datafusion_expr::{
     Subquery,
 };
 use datafusion_physical_expr::aggregate::LoweredAggregateBuilder;
-use datafusion_physical_expr::expressions::{BinaryExpr, Column, InListExpr, Literal};
+use datafusion_physical_expr::expressions::{
+    BinaryExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr, LikeExpr, Literal,
+};
 use datafusion_physical_expr::projection::{ProjectionExpr, ProjectionExprs};
 use datafusion_physical_expr::utils::{collect_columns, split_conjunction};
 use datafusion_physical_expr::{
@@ -76,10 +77,173 @@ use super::sort::{SortSink, TopNSink};
 use super::window::WindowSink;
 use super::{
     BoxFuture, Lowering, MemorySource, MorselExec, MorselQueryPlanner, Operator,
-    Pipeline, PostSort, SideEstimate, Sink, Source, UnionSource, assign_join_build_ids,
-    choose_build_side, estimate_join_side_size, estimate_side_size, prune_filter_input,
-    result_capacity, sink_result_capacity, supported_expr, unsupported_provider_reason,
+    Pipeline, PostSort, Sink, Source, UnionSource, assign_join_build_ids,
+    prune_filter_input, result_capacity, sink_result_capacity, supported_expr,
+    unsupported_provider_reason,
 };
+
+/// Bottom-up relational cardinality and byte-size estimate over lowered morsel
+/// pipelines and DAG stages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct EstimatedCardinality {
+    pub(super) num_rows: Precision<usize>,
+    pub(super) total_byte_size: Precision<usize>,
+}
+
+impl EstimatedCardinality {
+    #[cfg(test)]
+    pub(super) const fn absent() -> Self {
+        Self {
+            num_rows: Precision::Absent,
+            total_byte_size: Precision::Absent,
+        }
+    }
+
+    pub(super) const fn empty() -> Self {
+        Self {
+            num_rows: Precision::Exact(0),
+            total_byte_size: Precision::Exact(0),
+        }
+    }
+
+    pub(super) const fn exact(num_rows: usize, total_byte_size: usize) -> Self {
+        Self {
+            num_rows: Precision::Exact(num_rows),
+            total_byte_size: Precision::Exact(total_byte_size),
+        }
+    }
+
+    pub(super) const fn inexact(num_rows: usize, total_byte_size: usize) -> Self {
+        Self {
+            num_rows: Precision::Inexact(num_rows),
+            total_byte_size: Precision::Inexact(total_byte_size),
+        }
+    }
+
+    pub(super) fn is_definitely_empty(&self) -> bool {
+        self.num_rows == Precision::Exact(0)
+    }
+
+    pub(super) fn add(self, other: Self) -> Self {
+        Self {
+            num_rows: self.num_rows.add(&other.num_rows),
+            total_byte_size: self.total_byte_size.add(&other.total_byte_size),
+        }
+    }
+
+    pub(super) fn scale(self, selectivity: f64) -> Self {
+        if selectivity <= 0.0 {
+            return if self.num_rows.is_exact() == Some(true)
+                || self.num_rows == Precision::Absent
+            {
+                Self::empty()
+            } else {
+                Self::inexact(0, 0)
+            };
+        }
+        if selectivity >= 1.0 || self.is_definitely_empty() {
+            return self;
+        }
+        let scale_val = |p: Precision<usize>| match p {
+            Precision::Exact(0) => Precision::Exact(0),
+            Precision::Inexact(0) => Precision::Inexact(0),
+            Precision::Exact(v) | Precision::Inexact(v) => {
+                Precision::Inexact(((v as f64) * selectivity).round().max(1.0) as usize)
+            }
+            Precision::Absent => Precision::Absent,
+        };
+        Self {
+            num_rows: scale_val(self.num_rows),
+            total_byte_size: scale_val(self.total_byte_size),
+        }
+    }
+
+    pub(super) fn project(self, in_schema: &SchemaRef, out_schema: &SchemaRef) -> Self {
+        if self.is_definitely_empty() {
+            return Self::empty();
+        }
+        if in_schema == out_schema {
+            return self;
+        }
+        let out_row_bytes = estimate_schema_row_bytes(out_schema) as usize;
+        let in_row_bytes = estimate_schema_row_bytes(in_schema) as usize;
+        let total_byte_size = match (self.total_byte_size, self.num_rows.get_value()) {
+            (Precision::Exact(0), _) => Precision::Exact(0),
+            (Precision::Exact(b) | Precision::Inexact(b), _) => {
+                let scaled = ((b as u128) * (out_row_bytes as u128))
+                    .div_ceil(in_row_bytes.max(1) as u128);
+                Precision::Inexact(usize::try_from(scaled.max(1)).unwrap_or(usize::MAX))
+            }
+            (Precision::Absent, Some(&rows)) => {
+                Precision::Inexact(rows.saturating_mul(out_row_bytes))
+            }
+            (Precision::Absent, None) => Precision::Absent,
+        };
+        Self {
+            num_rows: self.num_rows,
+            total_byte_size,
+        }
+    }
+
+    pub(super) fn apply_limit(
+        self,
+        skip: usize,
+        fetch: Option<usize>,
+        out_schema: &SchemaRef,
+    ) -> Self {
+        if self.is_definitely_empty() || fetch == Some(0) {
+            return Self::empty();
+        }
+        let after_skip = match self.num_rows {
+            Precision::Exact(n) => Precision::Exact(n.saturating_sub(skip)),
+            Precision::Inexact(n) => Precision::Inexact(n.saturating_sub(skip)),
+            Precision::Absent => Precision::Absent,
+        };
+        let out_rows = match fetch {
+            Some(k) => match after_skip {
+                Precision::Exact(n) => Precision::Exact(n.min(k)),
+                Precision::Inexact(n) => Precision::Inexact(n.min(k)),
+                Precision::Absent => Precision::Inexact(k),
+            },
+            None => after_skip,
+        };
+        if out_rows == Precision::Exact(0) {
+            return Self::empty();
+        }
+        let row_bytes = estimate_schema_row_bytes(out_schema) as usize;
+        let total_byte_size = match (
+            self.num_rows.get_value(),
+            self.total_byte_size.get_value(),
+            out_rows.get_value(),
+        ) {
+            (Some(&in_r), Some(&in_b), Some(&out_r)) if in_r > 0 => {
+                if out_r >= in_r {
+                    self.total_byte_size
+                } else if out_r == 0 {
+                    Precision::Inexact(0)
+                } else {
+                    let scaled = ((in_b as u128) * (out_r as u128)) / (in_r as u128);
+                    Precision::Inexact(
+                        usize::try_from(scaled.max(1)).unwrap_or(usize::MAX),
+                    )
+                }
+            }
+            (_, Some(&in_b), Some(&out_r)) => {
+                let capped = out_r.saturating_mul(row_bytes).min(in_b);
+                Precision::Inexact(capped.max(usize::from(out_r > 0)))
+            }
+            (_, None, Some(&out_r)) => {
+                Precision::Inexact(out_r.saturating_mul(row_bytes))
+            }
+            (_, Some(_), None) => self.total_byte_size,
+            (_, None, None) => Precision::Absent,
+        };
+        Self {
+            num_rows: out_rows,
+            total_byte_size,
+        }
+    }
+}
 
 #[cfg(feature = "parquet")]
 struct ParquetScanMeta {
@@ -102,7 +266,8 @@ struct BlockingPipeline {
     sink: Sink,
     schema: SchemaRef,
     ordering: Option<LexOrdering>,
-    estimate: SideEstimate,
+    estimate: EstimatedCardinality,
+    col_domains: Vec<Option<usize>>,
 }
 
 enum LoweredNode {
@@ -337,7 +502,7 @@ const CSE_SHARED_SCAN_MAX_BYTES: u64 = 256 * 1024 * 1024;
 /// independent scans of the same table into a shared scan stage.
 const CSE_SHARED_SCAN_MIN_IO_SAVINGS_RATIO: f64 = 1.5;
 
-fn estimate_field_bytes(data_type: &DataType) -> u64 {
+pub(super) fn estimate_field_bytes(data_type: &DataType) -> u64 {
     match data_type {
         DataType::Boolean | DataType::Int8 | DataType::UInt8 => 1,
         DataType::Int16 | DataType::UInt16 | DataType::Float16 => 2,
@@ -456,6 +621,1149 @@ fn estimate_non_interval_conjunct_selectivity(expr: &Arc<dyn PhysicalExpr>) -> f
     } else {
         0.50
     }
+}
+
+fn is_trivially_false_physical_expr(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    if let Some(lit) = expr.downcast_ref::<Literal>() {
+        return matches!(
+            lit.value(),
+            ScalarValue::Boolean(Some(false)) | ScalarValue::Boolean(None)
+        );
+    }
+    false
+}
+
+#[cfg(feature = "parquet")]
+pub(super) fn extract_const_equality_col_name(
+    expr: &Arc<dyn PhysicalExpr>,
+) -> Option<&str> {
+    let bin = expr.downcast_ref::<BinaryExpr>()?;
+    if *bin.op() != ExprOperator::Eq {
+        return None;
+    }
+    if let Some(col) = bin.left().downcast_ref::<Column>()
+        && collect_columns(bin.right()).is_empty()
+    {
+        return Some(col.name());
+    }
+    if let Some(col) = bin.right().downcast_ref::<Column>()
+        && collect_columns(bin.left()).is_empty()
+    {
+        return Some(col.name());
+    }
+    None
+}
+
+fn extract_const_equality_col_and_lit(
+    expr: &Arc<dyn PhysicalExpr>,
+) -> Option<(&Column, Option<&ScalarValue>)> {
+    let bin = expr.downcast_ref::<BinaryExpr>()?;
+    if *bin.op() != ExprOperator::Eq {
+        return None;
+    }
+    if let Some(col) = bin.left().downcast_ref::<Column>()
+        && collect_columns(bin.right()).is_empty()
+    {
+        let lit = bin.right().downcast_ref::<Literal>().map(Literal::value);
+        return Some((col, lit));
+    }
+    if let Some(col) = bin.right().downcast_ref::<Column>()
+        && collect_columns(bin.left()).is_empty()
+    {
+        let lit = bin.left().downcast_ref::<Literal>().map(Literal::value);
+        return Some((col, lit));
+    }
+    None
+}
+
+fn constant_range_bound(expr: &Arc<dyn PhysicalExpr>) -> (bool, bool) {
+    let Some(bin) = expr.downcast_ref::<BinaryExpr>() else {
+        return (false, false);
+    };
+    let left_cols = collect_columns(bin.left()).len();
+    let right_cols = collect_columns(bin.right()).len();
+    if left_cols == 1 && right_cols == 0 {
+        match bin.op() {
+            ExprOperator::Gt | ExprOperator::GtEq => (true, false),
+            ExprOperator::Lt | ExprOperator::LtEq => (false, true),
+            _ => (false, false),
+        }
+    } else if left_cols == 0 && right_cols == 1 {
+        match bin.op() {
+            ExprOperator::Lt | ExprOperator::LtEq => (true, false),
+            ExprOperator::Gt | ExprOperator::GtEq => (false, true),
+            _ => (false, false),
+        }
+    } else {
+        (false, false)
+    }
+}
+
+fn flatten_or_branches<'a>(
+    expr: &'a Arc<dyn PhysicalExpr>,
+    out: &mut Vec<&'a Arc<dyn PhysicalExpr>>,
+) {
+    if let Some(bin) = expr.downcast_ref::<BinaryExpr>()
+        && *bin.op() == ExprOperator::Or
+    {
+        flatten_or_branches(bin.left(), out);
+        flatten_or_branches(bin.right(), out);
+    } else {
+        out.push(expr);
+    }
+}
+
+/// General heuristic selectivity estimation for a slice of conjuncts matching
+/// standard RDBMS / DataFusion `FilterExec::statistics` rules when exact column
+/// statistics are unavailable.
+///
+/// When `col_domains` is provided, single-column equality predicates
+/// (`col = const`) use `1.0 / domain` when that column's distinct domain is
+/// known (e.g. a narrow year range or boolean column). Multiple independent
+/// heuristic conjuncts combine with exponential backoff (`s_0 * s_1^0.5 * ...`)
+/// to avoid compounding correlation errors.
+pub(super) fn estimate_conjuncts_selectivity(
+    conjuncts: &[Arc<dyn PhysicalExpr>],
+    default_selectivity: f64,
+    col_domains: Option<&[Option<usize>]>,
+) -> f64 {
+    if conjuncts.is_empty() {
+        return 1.0;
+    }
+    let range_sel = default_selectivity.clamp(0.05, 0.50);
+    // Track `col = literal` per column name to detect infeasible contradictions
+    // (e.g. `a = 1 AND a = 2`).
+    let mut eq_lits: HashMap<&str, &ScalarValue> = HashMap::new();
+    // Group conjuncts by referenced column names: `(best_sel, has_lo, has_hi)`.
+    let mut groups: BTreeMap<Vec<String>, (f64, bool, bool)> = BTreeMap::new();
+
+    for c in conjuncts {
+        if is_trivially_true_physical_expr(c) {
+            continue;
+        }
+        if is_trivially_false_physical_expr(c) {
+            return 0.0;
+        }
+        if let Some((col, Some(lit))) = extract_const_equality_col_and_lit(c) {
+            if lit.is_null() {
+                return 0.0;
+            }
+            if let Some(prev) = eq_lits.insert(col.name(), lit)
+                && prev != lit
+            {
+                return 0.0;
+            }
+        }
+
+        let mut cols: Vec<String> = collect_columns(c)
+            .into_iter()
+            .map(|col| col.name().to_owned())
+            .collect();
+        cols.sort_unstable();
+        cols.dedup();
+        if cols.is_empty() {
+            continue;
+        }
+
+        let (sel, has_lo, has_hi) = if is_const_equality(c) {
+            let eq_sel = extract_const_equality_col_and_lit(c)
+                .and_then(|(col, _)| {
+                    col_domains
+                        .and_then(|doms| doms.get(col.index()).copied().flatten())
+                        .filter(|&d| d > 0)
+                        .map(|d| (1.0 / (d as f64)).clamp(1e-4, 1.0))
+                })
+                .unwrap_or(0.15);
+            (eq_sel, false, false)
+        } else if let Some(in_list) = c.downcast_ref::<InListExpr>() {
+            let k = in_list.list().len();
+            if k == 0 {
+                if in_list.negated() {
+                    (1.0, false, false)
+                } else {
+                    return 0.0;
+                }
+            } else {
+                let in_sel = in_list
+                    .expr()
+                    .downcast_ref::<Column>()
+                    .and_then(|col| {
+                        col_domains
+                            .and_then(|doms| doms.get(col.index()).copied().flatten())
+                            .filter(|&d| d > 0)
+                            .map(|d| ((k as f64) / (d as f64)).clamp(1e-4, 1.0))
+                    })
+                    .unwrap_or_else(|| (0.10 * (k as f64)).min(0.50));
+                let s = if in_list.negated() {
+                    (1.0 - in_sel).clamp(1e-4, 0.95)
+                } else {
+                    in_sel
+                };
+                (s, false, false)
+            }
+        } else if c.is::<IsNullExpr>() {
+            (0.05, false, false)
+        } else if c.is::<IsNotNullExpr>() {
+            (0.95, false, false)
+        } else if let Some(like) = c.downcast_ref::<LikeExpr>() {
+            (if like.negated() { 0.80 } else { 0.25 }, false, false)
+        } else if let Some(bin) = c.downcast_ref::<BinaryExpr>() {
+            match bin.op() {
+                ExprOperator::NotEq => (0.90, false, false),
+                ExprOperator::Or => {
+                    let mut branches = Vec::new();
+                    flatten_or_branches(c, &mut branches);
+                    if branches.len() <= 32 {
+                        let mut miss_prob = 1.0_f64;
+                        for b in branches {
+                            let b_sel = estimate_predicate_selectivity_with_domains(
+                                b,
+                                default_selectivity,
+                                col_domains,
+                            );
+                            miss_prob *= (1.0 - b_sel).clamp(0.0, 1.0);
+                        }
+                        ((1.0 - miss_prob).clamp(1e-4, 0.95), false, false)
+                    } else {
+                        (0.50, false, false)
+                    }
+                }
+                ExprOperator::Gt
+                | ExprOperator::GtEq
+                | ExprOperator::Lt
+                | ExprOperator::LtEq => {
+                    let (lo, hi) = if cols.len() == 1 {
+                        constant_range_bound(c)
+                    } else {
+                        (false, false)
+                    };
+                    (0.33, lo, hi)
+                }
+                _ => (0.50, false, false),
+            }
+        } else {
+            (0.50, false, false)
+        };
+
+        groups
+            .entry(cols)
+            .and_modify(|(cur_sel, cur_lo, cur_hi)| {
+                *cur_lo |= has_lo;
+                *cur_hi |= has_hi;
+                *cur_sel = (*cur_sel).min(sel);
+                if *cur_lo && *cur_hi {
+                    *cur_sel = (*cur_sel).min(range_sel);
+                }
+            })
+            .or_insert((sel, has_lo, has_hi));
+    }
+
+    if groups.is_empty() {
+        return 1.0;
+    }
+    let mut sels: Vec<f64> = groups.values().map(|&(s, _, _)| s).collect();
+    sels.sort_by(|a, b| a.total_cmp(b));
+    let mut total = 1.0_f64;
+    for (idx, s) in sels.into_iter().enumerate() {
+        let exp = 0.70_f64.powi(idx.min(4) as i32);
+        total *= s.powf(exp);
+    }
+    total.clamp(1e-4, 1.0)
+}
+
+fn estimate_predicate_selectivity_with_domains(
+    predicate: &Arc<dyn PhysicalExpr>,
+    default_selectivity: f64,
+    col_domains: Option<&[Option<usize>]>,
+) -> f64 {
+    let conjuncts: Vec<Arc<dyn PhysicalExpr>> =
+        split_conjunction(predicate).into_iter().cloned().collect();
+    estimate_conjuncts_selectivity(&conjuncts, default_selectivity, col_domains)
+}
+
+pub(super) fn estimate_predicate_selectivity(
+    predicate: &Arc<dyn PhysicalExpr>,
+    default_selectivity: f64,
+) -> f64 {
+    estimate_predicate_selectivity_with_domains(predicate, default_selectivity, None)
+}
+
+#[cfg(feature = "parquet")]
+pub(super) fn pipeline_has_non_stage_filter(
+    source: &Source,
+    operators: &[Operator],
+) -> bool {
+    if matches!(source, Source::Stage(_)) {
+        return false;
+    }
+    #[cfg(feature = "parquet")]
+    if let Source::Parquet(pq) = source
+        && let Some(pred) = pq.pushed_predicate()
+        && !is_trivially_true_physical_expr(&pred)
+    {
+        return true;
+    }
+    for op in operators {
+        match op {
+            Operator::Filter { predicate, .. }
+                if !is_trivially_true_physical_expr(predicate) =>
+            {
+                return true;
+            }
+            Operator::HashProbe(probe)
+                if matches!(
+                    probe.kind,
+                    ProbeJoinKind::Inner | ProbeJoinKind::ProbeSemi
+                ) && pipeline_has_non_stage_filter(
+                    &probe.build_pipeline.source,
+                    &probe.build_pipeline.operators,
+                ) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+struct PipelineEstimate {
+    cardinality: EstimatedCardinality,
+    selectivity: f64,
+    col_domains: Vec<Option<usize>>,
+    schema: SchemaRef,
+    source_is_stage: bool,
+}
+
+fn batch_logical_data_bytes(batch: &RecordBatch, projection: Option<&[usize]>) -> usize {
+    let n = batch.num_rows();
+    if n == 0 {
+        return 0;
+    }
+    let col_bytes = |col: &arrow::array::ArrayRef| -> usize {
+        if let Some(width) = col.data_type().primitive_width() {
+            n.saturating_mul(width)
+        } else {
+            col.get_buffer_memory_size()
+        }
+    };
+    match projection {
+        Some(proj) => proj
+            .iter()
+            .filter_map(|&idx| batch.columns().get(idx))
+            .map(col_bytes)
+            .fold(0usize, usize::saturating_add),
+        None => batch
+            .columns()
+            .iter()
+            .map(col_bytes)
+            .fold(0usize, usize::saturating_add),
+    }
+}
+
+fn memory_source_projected_bytes(mem: &MemorySource) -> usize {
+    mem.batches
+        .iter()
+        .map(|b| batch_logical_data_bytes(b, mem.projection.as_deref()))
+        .fold(0usize, usize::saturating_add)
+}
+
+fn estimate_key_ndv(
+    key_exprs: &[Arc<dyn PhysicalExpr>],
+    col_domains: &[Option<usize>],
+    num_rows: Option<usize>,
+) -> Option<usize> {
+    if key_exprs.is_empty() {
+        return None;
+    }
+    let mut product: Option<u128> = None;
+    for expr in key_exprs {
+        let Some(col) = expr.downcast_ref::<Column>() else {
+            continue;
+        };
+        if let Some(d) = col_domains.get(col.index()).copied().flatten()
+            && d > 0
+        {
+            product = Some(product.unwrap_or(1).saturating_mul(d as u128));
+        }
+    }
+    let raw = usize::try_from(product?).unwrap_or(usize::MAX).max(1);
+    Some(match num_rows {
+        Some(r) => raw.min(r.max(1)),
+        None => raw,
+    })
+}
+
+fn tighten_eq_domains(
+    predicate: &Arc<dyn PhysicalExpr>,
+    col_domains: &mut [Option<usize>],
+) {
+    for c in split_conjunction(predicate) {
+        if let Some((col, _)) = extract_const_equality_col_and_lit(c)
+            && let Some(slot) = col_domains.get_mut(col.index())
+        {
+            *slot = Some(1);
+        }
+    }
+}
+
+fn apply_operators_to_estimate(
+    mut state: PipelineEstimate,
+    operators: &[Operator],
+    stages: &[StageSpec],
+    default_selectivity: f64,
+) -> PipelineEstimate {
+    for op in operators {
+        match op {
+            Operator::Filter {
+                predicate,
+                projection,
+            } => {
+                let sel = estimate_predicate_selectivity_with_domains(
+                    predicate,
+                    default_selectivity,
+                    Some(&state.col_domains),
+                );
+                state.cardinality = state.cardinality.scale(sel);
+                state.selectivity = (state.selectivity * sel).clamp(0.0, 1.0);
+                tighten_eq_domains(predicate, &mut state.col_domains);
+                if let Some(proj) = projection {
+                    if let Ok(next_schema) = state.schema.project(proj) {
+                        let next_schema = Arc::new(next_schema);
+                        state.cardinality =
+                            state.cardinality.project(&state.schema, &next_schema);
+                        state.schema = next_schema;
+                    }
+                    state.col_domains = proj
+                        .iter()
+                        .map(|&idx| state.col_domains.get(idx).copied().flatten())
+                        .collect();
+                }
+            }
+            Operator::Projection(projector) => {
+                let next_schema = Arc::clone(projector.output_schema());
+                state.cardinality =
+                    state.cardinality.project(&state.schema, &next_schema);
+                let next_domains = projector
+                    .projection()
+                    .as_ref()
+                    .iter()
+                    .map(|p| {
+                        if let Some(col) = p.expr.downcast_ref::<Column>() {
+                            state.col_domains.get(col.index()).copied().flatten()
+                        } else if p.expr.is::<Literal>() {
+                            Some(1)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                state.col_domains = next_domains;
+                state.schema = next_schema;
+            }
+            Operator::HashProbe(probe) => {
+                state = propagate_hash_join_estimate(
+                    &state,
+                    probe,
+                    stages,
+                    default_selectivity,
+                );
+            }
+        }
+    }
+    state
+}
+
+fn propagate_hash_join_estimate(
+    probe_state: &PipelineEstimate,
+    probe: &HashJoinProbe,
+    stages: &[StageSpec],
+    default_selectivity: f64,
+) -> PipelineEstimate {
+    let build_state = estimate_pipeline_details(
+        &probe.build_pipeline.source,
+        &probe.build_pipeline.operators,
+        stages,
+        default_selectivity,
+    );
+    let out_schema = Arc::clone(&probe.output_schema);
+    let out_row_bytes = estimate_schema_row_bytes(&out_schema) as usize;
+    let probe_est = probe_state.cardinality;
+    let build_est = build_state.cardinality;
+
+    let (build_key_exprs, build_payload_cols): (&[Arc<dyn PhysicalExpr>], &[usize]) =
+        match &probe.build_pipeline.sink {
+            Sink::HashJoinBuild(sink) => (sink.key_exprs(), sink.payload_columns()),
+            _ => (&[], &[]),
+        };
+
+    // Propagate column domains across output projection.
+    let mut out_domains: Vec<Option<usize>> = probe
+        .output_projection
+        .iter()
+        .map(|col| match *col {
+            JoinOutputCol::Probe(idx) => {
+                probe_state.col_domains.get(idx).copied().flatten()
+            }
+            JoinOutputCol::Build(pos) => build_payload_cols
+                .get(pos)
+                .and_then(|&b_idx| build_state.col_domains.get(b_idx).copied().flatten()),
+            JoinOutputCol::Mark => Some(2),
+        })
+        .collect();
+
+    // Short-circuit empty cases.
+    if build_est.is_definitely_empty() && probe.empty_build_short_circuits() {
+        return PipelineEstimate {
+            cardinality: EstimatedCardinality::empty(),
+            selectivity: 0.0,
+            col_domains: vec![Some(0); out_schema.fields().len()],
+            schema: out_schema,
+            source_is_stage: probe_state.source_is_stage,
+        };
+    }
+    if probe_est.is_definitely_empty() && !probe.needs_build_emission() {
+        return PipelineEstimate {
+            cardinality: EstimatedCardinality::empty(),
+            selectivity: 0.0,
+            col_domains: vec![Some(0); out_schema.fields().len()],
+            schema: out_schema,
+            source_is_stage: probe_state.source_is_stage,
+        };
+    }
+
+    let residual_sel = if matches!(
+        probe.kind,
+        ProbeJoinKind::Inner
+            | ProbeJoinKind::Cross
+            | ProbeJoinKind::ProbeSemi
+            | ProbeJoinKind::BuildSemi
+    ) {
+        probe.filter_expr().map_or(1.0, |f| {
+            estimate_predicate_selectivity(f, default_selectivity)
+        })
+    } else {
+        1.0
+    };
+
+    let bytes_from_rows = |rows: Precision<usize>| -> Precision<usize> {
+        match rows {
+            Precision::Exact(0) => Precision::Exact(0),
+            Precision::Inexact(0) => Precision::Inexact(0),
+            Precision::Exact(r) | Precision::Inexact(r) => {
+                Precision::Inexact(r.saturating_mul(out_row_bytes).max(1))
+            }
+            Precision::Absent => Precision::Absent,
+        }
+    };
+
+    let (mut out_card, out_sel) = match (
+        probe_est.num_rows.get_value().copied(),
+        build_est.num_rows.get_value().copied(),
+    ) {
+        (Some(p_rows), Some(b_rows)) => {
+            let compute_inner_rows = || -> usize {
+                if p_rows == 0 || b_rows == 0 {
+                    return 0;
+                }
+                let probe_ndv = estimate_key_ndv(
+                    probe.probe_key_exprs(),
+                    &probe_state.col_domains,
+                    Some(p_rows),
+                );
+                let build_ndv = estimate_key_ndv(
+                    build_key_exprs,
+                    &build_state.col_domains,
+                    Some(b_rows),
+                );
+                if let Some(pd) = probe_ndv {
+                    let bd = build_ndv.unwrap_or_else(|| b_rows.max(1));
+                    let denom = pd.max(bd).max(1) as u128;
+                    let prod = (p_rows as u128) * (b_rows as u128);
+                    usize::try_from((prod / denom).max(1)).unwrap_or(usize::MAX)
+                } else if build_state.source_is_stage {
+                    // When joining without key domain stats against a Stage
+                    // (e.g. a shared CTE / aggregate filtered by a partition
+                    // key), bound by `min(p_rows, b_rows)` rather than
+                    // compounding the stage's post-filter selectivity.
+                    p_rows.min(b_rows).max(1)
+                } else if build_state.selectivity < 1.0 {
+                    ((p_rows as f64) * build_state.selectivity).round().max(1.0) as usize
+                } else if b_rows == 1 {
+                    ((p_rows as f64) * 0.10).round().max(1.0) as usize
+                } else {
+                    p_rows
+                }
+            };
+
+            match probe.kind {
+                ProbeJoinKind::Cross => {
+                    let rows = probe_est.num_rows.multiply(&build_est.num_rows);
+                    let sel = (probe_state.selectivity * build_state.selectivity)
+                        .clamp(0.0, 1.0);
+                    (
+                        EstimatedCardinality {
+                            num_rows: rows,
+                            total_byte_size: bytes_from_rows(rows),
+                        },
+                        sel,
+                    )
+                }
+                ProbeJoinKind::ProbeMark { .. } => (
+                    probe_est.project(&probe_state.schema, &out_schema),
+                    probe_state.selectivity,
+                ),
+                ProbeJoinKind::BuildMark => (
+                    build_est.project(&build_state.schema, &out_schema),
+                    build_state.selectivity,
+                ),
+                ProbeJoinKind::Inner => {
+                    let rows = Precision::Inexact(compute_inner_rows());
+                    let sel = if p_rows > 0 {
+                        let ratio = (*rows.get_value().unwrap() as f64) / (p_rows as f64);
+                        (probe_state.selectivity * ratio.min(1.0)).clamp(1e-6, 1.0)
+                    } else {
+                        0.0
+                    };
+                    (
+                        EstimatedCardinality {
+                            num_rows: rows,
+                            total_byte_size: bytes_from_rows(rows),
+                        },
+                        sel,
+                    )
+                }
+                ProbeJoinKind::ProbeSemi => {
+                    let rows = Precision::Inexact(compute_inner_rows().min(p_rows));
+                    let sel = if p_rows > 0 {
+                        let ratio = (*rows.get_value().unwrap() as f64) / (p_rows as f64);
+                        (probe_state.selectivity * ratio.min(1.0)).clamp(1e-6, 1.0)
+                    } else {
+                        0.0
+                    };
+                    (
+                        EstimatedCardinality {
+                            num_rows: rows,
+                            total_byte_size: bytes_from_rows(rows),
+                        },
+                        sel,
+                    )
+                }
+                ProbeJoinKind::BuildSemi => {
+                    let r = if b_rows == 0 || p_rows == 0 {
+                        0
+                    } else {
+                        ((b_rows as f64) * probe_state.selectivity)
+                            .round()
+                            .max(1.0)
+                            .min(b_rows as f64) as usize
+                    };
+                    let rows = Precision::Inexact(r);
+                    let sel = (build_state.selectivity * probe_state.selectivity)
+                        .clamp(1e-6, 1.0);
+                    (
+                        EstimatedCardinality {
+                            num_rows: rows,
+                            total_byte_size: bytes_from_rows(rows),
+                        },
+                        sel,
+                    )
+                }
+                ProbeJoinKind::ProbeAnti { .. } => {
+                    let (rows, sel) = if b_rows == 0 {
+                        (probe_est.num_rows, probe_state.selectivity)
+                    } else {
+                        (
+                            Precision::Inexact((p_rows / 2).max(usize::from(p_rows > 0))),
+                            (probe_state.selectivity * 0.5).clamp(1e-6, 1.0),
+                        )
+                    };
+                    (
+                        EstimatedCardinality {
+                            num_rows: rows,
+                            total_byte_size: bytes_from_rows(rows),
+                        },
+                        sel,
+                    )
+                }
+                ProbeJoinKind::BuildAnti => {
+                    let (rows, sel) = if p_rows == 0 {
+                        (build_est.num_rows, build_state.selectivity)
+                    } else {
+                        (
+                            Precision::Inexact((b_rows / 2).max(usize::from(b_rows > 0))),
+                            (build_state.selectivity * 0.5).clamp(1e-6, 1.0),
+                        )
+                    };
+                    (
+                        EstimatedCardinality {
+                            num_rows: rows,
+                            total_byte_size: bytes_from_rows(rows),
+                        },
+                        sel,
+                    )
+                }
+                ProbeJoinKind::ProbeOuter => {
+                    let rows = Precision::Inexact(compute_inner_rows().max(p_rows));
+                    (
+                        EstimatedCardinality {
+                            num_rows: rows,
+                            total_byte_size: bytes_from_rows(rows),
+                        },
+                        probe_state.selectivity,
+                    )
+                }
+                ProbeJoinKind::BuildOuter => {
+                    let rows = Precision::Inexact(compute_inner_rows().max(b_rows));
+                    (
+                        EstimatedCardinality {
+                            num_rows: rows,
+                            total_byte_size: bytes_from_rows(rows),
+                        },
+                        build_state.selectivity,
+                    )
+                }
+                ProbeJoinKind::FullOuter => {
+                    let rows =
+                        Precision::Inexact(compute_inner_rows().max(p_rows).max(b_rows));
+                    (
+                        EstimatedCardinality {
+                            num_rows: rows,
+                            total_byte_size: bytes_from_rows(rows),
+                        },
+                        probe_state.selectivity.max(build_state.selectivity),
+                    )
+                }
+            }
+        }
+        _ => {
+            // At least one side has `num_rows == Precision::Absent` (e.g.
+            // `collect_statistics = false`). Propagate `total_byte_size`
+            // bounds and filter selectivity without inventing row counts.
+            match probe.kind {
+                ProbeJoinKind::Cross => (
+                    EstimatedCardinality {
+                        num_rows: Precision::Absent,
+                        total_byte_size: probe_est
+                            .total_byte_size
+                            .add(&build_est.total_byte_size),
+                    },
+                    (probe_state.selectivity * build_state.selectivity).clamp(0.0, 1.0),
+                ),
+                ProbeJoinKind::ProbeMark { .. } => (
+                    probe_est.project(&probe_state.schema, &out_schema),
+                    probe_state.selectivity,
+                ),
+                ProbeJoinKind::BuildMark => (
+                    build_est.project(&build_state.schema, &out_schema),
+                    build_state.selectivity,
+                ),
+                ProbeJoinKind::Inner | ProbeJoinKind::ProbeSemi => (
+                    probe_est
+                        .project(&probe_state.schema, &out_schema)
+                        .scale(build_state.selectivity),
+                    (probe_state.selectivity * build_state.selectivity).clamp(1e-6, 1.0),
+                ),
+                ProbeJoinKind::BuildSemi => (
+                    build_est
+                        .project(&build_state.schema, &out_schema)
+                        .scale(probe_state.selectivity),
+                    (build_state.selectivity * probe_state.selectivity).clamp(1e-6, 1.0),
+                ),
+                ProbeJoinKind::ProbeAnti { .. } => {
+                    let card = if build_est.is_definitely_empty() {
+                        probe_est.project(&probe_state.schema, &out_schema)
+                    } else {
+                        probe_est
+                            .project(&probe_state.schema, &out_schema)
+                            .scale(0.5)
+                    };
+                    (card, (probe_state.selectivity * 0.5).clamp(1e-6, 1.0))
+                }
+                ProbeJoinKind::BuildAnti => {
+                    let card = if probe_est.is_definitely_empty() {
+                        build_est.project(&build_state.schema, &out_schema)
+                    } else {
+                        build_est
+                            .project(&build_state.schema, &out_schema)
+                            .scale(0.5)
+                    };
+                    (card, (build_state.selectivity * 0.5).clamp(1e-6, 1.0))
+                }
+                ProbeJoinKind::ProbeOuter => (
+                    probe_est.project(&probe_state.schema, &out_schema),
+                    probe_state.selectivity,
+                ),
+                ProbeJoinKind::BuildOuter => (
+                    build_est.project(&build_state.schema, &out_schema),
+                    build_state.selectivity,
+                ),
+                ProbeJoinKind::FullOuter => {
+                    let p_proj = probe_est.project(&probe_state.schema, &out_schema);
+                    let b_proj = build_est.project(&build_state.schema, &out_schema);
+                    let total_byte_size = match (
+                        p_proj.total_byte_size.get_value(),
+                        b_proj.total_byte_size.get_value(),
+                    ) {
+                        (Some(&a), Some(&b)) => Precision::Inexact(a.max(b)),
+                        _ => Precision::Absent,
+                    };
+                    (
+                        EstimatedCardinality {
+                            num_rows: Precision::Absent,
+                            total_byte_size,
+                        },
+                        probe_state.selectivity.max(build_state.selectivity),
+                    )
+                }
+            }
+        }
+    };
+
+    if residual_sel < 1.0 {
+        out_card = out_card.scale(residual_sel);
+    }
+
+    // Cap output column domains by the post-join row count when known.
+    if let Some(&out_rows) = out_card.num_rows.get_value() {
+        for d in out_domains.iter_mut().flatten() {
+            *d = (*d).min(out_rows);
+        }
+    }
+
+    PipelineEstimate {
+        cardinality: out_card,
+        selectivity: (out_sel * residual_sel).clamp(0.0, 1.0),
+        col_domains: out_domains,
+        schema: out_schema,
+        source_is_stage: probe_state.source_is_stage,
+    }
+}
+
+fn estimate_pipeline_details(
+    source: &Source,
+    operators: &[Operator],
+    stages: &[StageSpec],
+    default_selectivity: f64,
+) -> PipelineEstimate {
+    #[cfg_attr(not(feature = "parquet"), expect(unused_mut))]
+    let mut start_op = 0usize;
+    let base = match source {
+        Source::Memory(mem) => {
+            let rows = mem.batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+            let bytes = if rows == 0 {
+                0
+            } else {
+                memory_source_projected_bytes(mem)
+            };
+            PipelineEstimate {
+                cardinality: EstimatedCardinality::exact(rows, bytes),
+                selectivity: 1.0,
+                col_domains: vec![None; mem.schema.fields().len()],
+                schema: Arc::clone(&mem.schema),
+                source_is_stage: false,
+            }
+        }
+        Source::MetadataValues(mv) => {
+            let rows = mv.batch.num_rows();
+            let bytes = batch_logical_data_bytes(&mv.batch, None);
+            PipelineEstimate {
+                cardinality: EstimatedCardinality::exact(rows, bytes),
+                selectivity: 1.0,
+                col_domains: vec![Some(rows.min(1)); mv.schema.fields().len()],
+                schema: Arc::clone(&mv.schema),
+                source_is_stage: false,
+            }
+        }
+        #[cfg(feature = "parquet")]
+        Source::Parquet(pq) => {
+            let (mut card, mut col_domains) = pq.base_cardinality_and_domains();
+            let mut cur_schema = Arc::clone(&pq.schema);
+            let mut leading_preds = Vec::new();
+            let mut leading_projs: Vec<Option<&[usize]>> = Vec::new();
+            for (idx, op) in operators.iter().enumerate() {
+                match op {
+                    Operator::Filter {
+                        predicate,
+                        projection,
+                    } => {
+                        leading_preds.push(Arc::clone(predicate));
+                        leading_projs.push(projection.as_deref());
+                        start_op = idx + 1;
+                    }
+                    _ => break,
+                }
+            }
+            let (sel, tightened_cols) =
+                pq.analyze_filter_selectivity(&leading_preds, default_selectivity);
+            if sel < 1.0 {
+                card = card.scale(sel);
+            }
+            for (col_idx, dom) in tightened_cols {
+                if let Some(slot) = col_domains.get_mut(col_idx) {
+                    *slot = Some(slot.map_or(dom, |prev| prev.min(dom)));
+                }
+            }
+            for proj in leading_projs.into_iter().flatten() {
+                if let Ok(next_schema) = cur_schema.project(proj) {
+                    let next_schema = Arc::new(next_schema);
+                    card = card.project(&cur_schema, &next_schema);
+                    cur_schema = next_schema;
+                }
+                col_domains = proj
+                    .iter()
+                    .map(|&idx| col_domains.get(idx).copied().flatten())
+                    .collect();
+            }
+            PipelineEstimate {
+                cardinality: card,
+                selectivity: sel,
+                col_domains,
+                schema: cur_schema,
+                source_is_stage: false,
+            }
+        }
+        Source::Stage(stage_src) => {
+            let spec = &stages[stage_src.stage_id.0];
+            PipelineEstimate {
+                cardinality: spec.estimate,
+                selectivity: 1.0,
+                col_domains: spec.col_domains.clone(),
+                schema: Arc::clone(&stage_src.schema),
+                source_is_stage: true,
+            }
+        }
+        Source::Union(union_src) => {
+            let card = union_src
+                .branch_estimates
+                .iter()
+                .copied()
+                .fold(EstimatedCardinality::empty(), EstimatedCardinality::add);
+            PipelineEstimate {
+                cardinality: card,
+                selectivity: 1.0,
+                col_domains: vec![None; union_src.schema.fields().len()],
+                schema: Arc::clone(&union_src.schema),
+                source_is_stage: false,
+            }
+        }
+    };
+
+    apply_operators_to_estimate(base, &operators[start_op..], stages, default_selectivity)
+}
+
+pub(super) fn estimate_pipeline_cardinality(
+    source: &Source,
+    operators: &[Operator],
+    stages: &[StageSpec],
+    default_selectivity: f64,
+) -> EstimatedCardinality {
+    estimate_pipeline_details(source, operators, stages, default_selectivity).cardinality
+}
+
+fn estimate_grouped_aggregate(
+    input: &PipelineEstimate,
+    group_exprs: &[Arc<dyn PhysicalExpr>],
+    grouping_set_count: usize,
+    has_empty_grouping_set: bool,
+    agg_schema: &SchemaRef,
+) -> PipelineEstimate {
+    let num_out_cols = agg_schema.fields().len();
+    if input.cardinality.is_definitely_empty() {
+        return if has_empty_grouping_set {
+            let row_bytes = estimate_schema_row_bytes(agg_schema) as usize;
+            PipelineEstimate {
+                cardinality: EstimatedCardinality {
+                    num_rows: Precision::Exact(1),
+                    total_byte_size: Precision::Inexact(row_bytes),
+                },
+                selectivity: 1.0,
+                col_domains: vec![Some(1); num_out_cols],
+                schema: Arc::clone(agg_schema),
+                source_is_stage: false,
+            }
+        } else {
+            PipelineEstimate {
+                cardinality: EstimatedCardinality::empty(),
+                selectivity: 0.0,
+                col_domains: vec![Some(0); num_out_cols],
+                schema: Arc::clone(agg_schema),
+                source_is_stage: false,
+            }
+        };
+    }
+
+    let mult = grouping_set_count.max(1);
+    let n_keys = group_exprs.len().max(1);
+    let heuristic_ratio = match n_keys {
+        1 => 0.20,
+        2 => 0.25,
+        _ => 0.35,
+    };
+
+    // Upper bound on distinct groups from known key column domains (only when
+    // every group key maps to a column with a known domain).
+    let mut domain_product: Option<u128> = Some(1);
+    let mut key_domains: Vec<Option<usize>> = Vec::with_capacity(group_exprs.len());
+    for expr in group_exprs {
+        let dom = expr
+            .downcast_ref::<Column>()
+            .and_then(|c| input.col_domains.get(c.index()).copied().flatten());
+        key_domains.push(dom);
+        match (domain_product, dom) {
+            (Some(prod), Some(d)) if d > 0 => {
+                domain_product = Some(prod.saturating_mul(d as u128));
+            }
+            _ => {
+                domain_product = None;
+            }
+        }
+    }
+    let domain_bound =
+        domain_product.map(|p| usize::try_from(p).unwrap_or(usize::MAX).max(1));
+
+    let row_bytes = estimate_schema_row_bytes(agg_schema) as usize;
+    let cardinality = if let Some(&in_rows) = input.cardinality.num_rows.get_value() {
+        if in_rows == 0 {
+            if has_empty_grouping_set {
+                EstimatedCardinality {
+                    num_rows: Precision::Inexact(1),
+                    total_byte_size: Precision::Inexact(row_bytes),
+                }
+            } else {
+                EstimatedCardinality::inexact(0, 0)
+            }
+        } else {
+            let heur = ((in_rows as f64) * heuristic_ratio).round().max(1.0) as usize;
+            let base_groups = domain_bound
+                .map_or(heur, |d| d.min(heur))
+                .max(1)
+                .min(in_rows);
+            let groups = base_groups
+                .saturating_mul(mult)
+                .min(in_rows.saturating_mul(mult));
+            EstimatedCardinality::inexact(groups, groups.saturating_mul(row_bytes).max(1))
+        }
+    } else {
+        let projected = input.cardinality.project(&input.schema, agg_schema);
+        let scaled = projected.scale(heuristic_ratio);
+        let total_byte_size = match scaled.total_byte_size.get_value() {
+            Some(&b) => Precision::Inexact(b.saturating_mul(mult).max(1)),
+            None => Precision::Absent,
+        };
+        EstimatedCardinality {
+            num_rows: Precision::Absent,
+            total_byte_size,
+        }
+    };
+
+    let mut out_domains = vec![None; num_out_cols];
+    for (i, dom) in key_domains.into_iter().enumerate() {
+        if i < num_out_cols {
+            out_domains[i] = match (dom, cardinality.num_rows.get_value()) {
+                (Some(d), Some(&g)) => Some(d.min(g)),
+                (None, Some(&g)) if n_keys == 1 && mult == 1 => Some(g),
+                (d, _) => d,
+            };
+        }
+    }
+
+    PipelineEstimate {
+        cardinality,
+        selectivity: 1.0,
+        col_domains: out_domains,
+        schema: Arc::clone(agg_schema),
+        source_is_stage: false,
+    }
+}
+
+/// Approximate per-row structural memory overhead (hash slot at ~2x load
+/// factor, stored hash, collision chain link, and key/row-index metadata) of
+/// `HashJoinBuildSink` when comparing build-side memory cost.
+const HASH_TABLE_ROW_OVERHEAD_BYTES: usize = 48;
+
+fn build_cost_bytes(est: EstimatedCardinality) -> Option<usize> {
+    let payload_bytes = *est.total_byte_size.get_value()?;
+    let row_overhead = est
+        .num_rows
+        .get_value()
+        .map_or(0usize, |&r| r.saturating_mul(HASH_TABLE_ROW_OVERHEAD_BYTES));
+    Some(payload_bytes.saturating_add(row_overhead))
+}
+
+/// Choose the build side of a swappable hash join from bottom-up
+/// [`EstimatedCardinality`] estimates.
+///
+/// Compares estimated hash-table build byte cost (`total_byte_size` plus
+/// per-row hash-table overhead when `num_rows` is known) first, breaking ties
+/// by `num_rows` (and falling back to `num_rows` if byte sizes are absent).
+/// When estimates are absent on either side (`Precision::Absent`), falls back
+/// deterministically to the default orientation without regressing existing
+/// plans.
+pub(super) fn choose_build_side(
+    left: EstimatedCardinality,
+    right: EstimatedCardinality,
+    left_is_stage: bool,
+    right_is_stage: bool,
+) -> BuildSide {
+    if left.is_definitely_empty() && !right.is_definitely_empty() {
+        return BuildSide::Left;
+    }
+    if right.is_definitely_empty() && !left.is_definitely_empty() {
+        return BuildSide::Right;
+    }
+    let tie_side = if !left_is_stage && right_is_stage {
+        BuildSide::Left
+    } else {
+        BuildSide::Right
+    };
+    if let (Some(l_bytes), Some(r_bytes)) =
+        (build_cost_bytes(left), build_cost_bytes(right))
+    {
+        // When one side is a materialized `Stage` with an inexact row estimate
+        // (e.g. a grouped aggregate) and the non-stage side is within 2x of the
+        // stage's byte estimate, keep the stage on the probe side so cross-stage
+        // dynamic filters and empty-build short-circuits can prune or skip the
+        // stage scan completely.
+        if !left_is_stage
+            && right_is_stage
+            && right.num_rows.is_exact() != Some(true)
+            && l_bytes <= r_bytes.saturating_mul(2)
+        {
+            return BuildSide::Left;
+        }
+        if left_is_stage
+            && !right_is_stage
+            && left.num_rows.is_exact() != Some(true)
+            && r_bytes <= l_bytes.saturating_mul(2)
+        {
+            return BuildSide::Right;
+        }
+        return match l_bytes.cmp(&r_bytes) {
+            std::cmp::Ordering::Less => BuildSide::Left,
+            std::cmp::Ordering::Greater => BuildSide::Right,
+            std::cmp::Ordering::Equal => {
+                match (left.num_rows.get_value(), right.num_rows.get_value()) {
+                    (Some(&l_rows), Some(&r_rows)) => match l_rows.cmp(&r_rows) {
+                        std::cmp::Ordering::Less => BuildSide::Left,
+                        std::cmp::Ordering::Greater => BuildSide::Right,
+                        std::cmp::Ordering::Equal => tie_side,
+                    },
+                    _ => tie_side,
+                }
+            }
+        };
+    }
+    if let (Some(&l_rows), Some(&r_rows)) =
+        (left.num_rows.get_value(), right.num_rows.get_value())
+    {
+        return match l_rows.cmp(&r_rows) {
+            std::cmp::Ordering::Less => BuildSide::Left,
+            std::cmp::Ordering::Greater => BuildSide::Right,
+            std::cmp::Ordering::Equal => tie_side,
+        };
+    }
+    tie_side
 }
 
 fn map_key_indices_through_ops(
@@ -622,13 +1930,16 @@ async fn estimate_source_rows_and_selectivity(
                 }
             }
             let stage = stages.get(stage_src.stage_id.0)?;
-            if stage.estimate.is_empty {
+            if stage.estimate.is_definitely_empty() {
                 0.0
-            } else if let Some(rows) = stage.estimate.mem_rows {
+            } else if let Some(&rows) = stage.estimate.num_rows.get_value() {
                 rows as f64
-            } else if stage.estimate.approx_bytes > 0 {
-                let row_w = estimate_schema_row_bytes(&stage.output_schema).max(1);
-                (stage.estimate.approx_bytes / row_w).max(1) as f64
+            } else if let Some(&bytes) = stage.estimate.total_byte_size.get_value()
+                && bytes > 0
+            {
+                let row_w =
+                    estimate_schema_row_bytes(&stage.output_schema).max(1) as usize;
+                (bytes / row_w).max(1) as f64
             } else {
                 return None;
             }
@@ -639,16 +1950,18 @@ async fn estimate_source_rows_and_selectivity(
                     sel *= estimate_non_interval_conjunct_selectivity(c);
                 }
             }
-            let row_w = estimate_schema_row_bytes(&union_src.schema).max(1);
+            let row_w = estimate_schema_row_bytes(&union_src.schema).max(1) as usize;
             let mut total_rows = 0.0_f64;
             for est in &union_src.branch_estimates {
-                if est.is_empty {
+                if est.is_definitely_empty() {
                     continue;
                 }
-                if let Some(rows) = est.mem_rows {
+                if let Some(&rows) = est.num_rows.get_value() {
                     total_rows += rows as f64;
-                } else if est.approx_bytes > 0 {
-                    total_rows += (est.approx_bytes / row_w).max(1) as f64;
+                } else if let Some(&bytes) = est.total_byte_size.get_value()
+                    && bytes > 0
+                {
+                    total_rows += (bytes / row_w).max(1) as f64;
                 } else {
                     return None;
                 }
@@ -685,6 +1998,27 @@ async fn estimate_equijoin_build_fanout(
     } else {
         None
     };
+    if !require_exact_fanout
+        && build_pipeline
+            .operators
+            .iter()
+            .any(|op| matches!(op, Operator::HashProbe(_)))
+    {
+        let (est_bytes, eff_sel) = estimate_open_cse_materialization_async(
+            &build_pipeline.source,
+            &build_pipeline.operators,
+            build_pipeline.source.schema(),
+            stages,
+            session,
+            false,
+        )
+        .await?;
+        let row_bytes =
+            estimate_schema_row_bytes(build_pipeline.source.schema()).max(1) as f64;
+        let est_rows = (est_bytes as f64) / row_bytes;
+        return Some((est_rows, eff_sel.clamp(1e-6, 1.0), 1.0));
+    }
+
     let leading_filters: Vec<Arc<dyn PhysicalExpr>> = build_pipeline
         .operators
         .iter()
@@ -1933,10 +3267,11 @@ impl<'plan> DagBuilder<'_, 'plan> {
                         branch_schemas.extend(inner.branch_schemas);
                         branch_estimates.extend(inner.branch_estimates);
                     } else {
-                        let estimate = estimate_join_side_size(
+                        let estimate = estimate_pipeline_cardinality(
                             &open.source,
                             &open.operators,
                             &self.stages,
+                            self.default_filter_selectivity(),
                         );
                         let pipeline = Arc::new(Pipeline {
                             source: open.source,
@@ -2093,12 +3428,36 @@ impl<'plan> DagBuilder<'_, 'plan> {
             LoweredNode::Blocking(mut blocking) => {
                 let ordering =
                     project_ordering(&blocking.schema, blocking.ordering, &ops)?;
+                let updated = apply_operators_to_estimate(
+                    PipelineEstimate {
+                        cardinality: blocking.estimate,
+                        selectivity: 1.0,
+                        col_domains: blocking.col_domains,
+                        schema: Arc::clone(&blocking.schema),
+                        source_is_stage: false,
+                    },
+                    &ops,
+                    &self.stages,
+                    self.default_filter_selectivity(),
+                );
                 blocking.sink.extend_result_operators(ops)?;
                 blocking.schema = out_schema;
                 blocking.ordering = ordering;
+                blocking.estimate = updated.cardinality;
+                blocking.col_domains = updated.col_domains;
                 Ok(Ok(LoweredNode::Blocking(blocking)))
             }
         }
+    }
+
+    fn default_filter_selectivity(&self) -> f64 {
+        (self
+            .session
+            .config_options()
+            .optimizer
+            .default_filter_selectivity
+            .get() as f64)
+            / 100.0
     }
 
     fn seal_into_stage(
@@ -2115,12 +3474,16 @@ impl<'plan> DagBuilder<'_, 'plan> {
         label_hint: Option<String>,
         spill_budget_bytes: Option<usize>,
     ) -> Result<StageBinding> {
-        let (pipeline, output_schema, ordering, estimate) = match node {
+        let (pipeline, output_schema, ordering, estimate, col_domains) = match node {
             LoweredNode::Open(mut open) => {
                 self.optimize_open_pipeline(&mut open, OpenOptimizeHint::default())?;
                 self.finalize_pipeline_joins(&mut open.source, &mut open.operators)?;
-                let estimate =
-                    estimate_side_size(&open.source, &open.operators, &self.stages);
+                let details = estimate_pipeline_details(
+                    &open.source,
+                    &open.operators,
+                    &self.stages,
+                    self.default_filter_selectivity(),
+                );
                 let pipeline = Arc::new(Pipeline {
                     source: open.source,
                     operators: open.operators,
@@ -2128,7 +3491,13 @@ impl<'plan> DagBuilder<'_, 'plan> {
                     sink: Sink::Result,
                     sink_capacity: result_capacity(self.workers),
                 });
-                (pipeline, open.schema, open.ordering, estimate)
+                (
+                    pipeline,
+                    open.schema,
+                    open.ordering,
+                    details.cardinality,
+                    details.col_domains,
+                )
             }
             LoweredNode::Blocking(mut blocking) => {
                 self.finalize_pipeline_joins(
@@ -2148,6 +3517,7 @@ impl<'plan> DagBuilder<'_, 'plan> {
                     blocking.schema,
                     blocking.ordering,
                     blocking.estimate,
+                    blocking.col_domains,
                 )
             }
         };
@@ -2162,6 +3532,7 @@ impl<'plan> DagBuilder<'_, 'plan> {
             pipeline,
             output_schema: Arc::clone(&output_schema),
             estimate,
+            col_domains,
             dependencies,
             spill_budget_bytes,
         });
@@ -2382,7 +3753,13 @@ impl<'plan> DagBuilder<'_, 'plan> {
             Ok(v) => v,
             Err(reason) => return Ok(Err(reason)),
         };
-        let input_est = estimate_side_size(&open.source, &open.operators, &self.stages);
+        let default_sel = self.default_filter_selectivity();
+        let input_details = estimate_pipeline_details(
+            &open.source,
+            &open.operators,
+            &self.stages,
+            default_sel,
+        );
         let sink = match AggregateSink::try_new_distinct(&open.schema)? {
             Ok(s) => s,
             Err(reason) => return Ok(Err(reason)),
@@ -2394,11 +3771,19 @@ impl<'plan> DagBuilder<'_, 'plan> {
             Ok(v) => v,
             Err(reason) => return Ok(Err(reason)),
         };
-        let estimate = SideEstimate {
-            is_empty: input_est.is_empty,
-            mem_rows: input_est.mem_rows.map(|r| (r / 2).max(1)),
-            approx_bytes: (input_est.approx_bytes / 2).max(64),
+        let distinct_est = PipelineEstimate {
+            cardinality: input_details.cardinality.scale(0.5),
+            selectivity: 1.0,
+            col_domains: input_details.col_domains,
+            schema: Arc::clone(sink.schema()),
+            source_is_stage: false,
         };
+        let post_est = apply_operators_to_estimate(
+            distinct_est,
+            &result_operators,
+            &self.stages,
+            default_sel,
+        );
         Ok(Ok(LoweredNode::Blocking(Box::new(BlockingPipeline {
             source: open.source,
             operators: open.operators,
@@ -2409,7 +3794,8 @@ impl<'plan> DagBuilder<'_, 'plan> {
             },
             schema: out_schema,
             ordering: None,
-            estimate,
+            estimate: post_est.cardinality,
+            col_domains: post_est.col_domains,
         }))))
     }
 
@@ -2429,6 +3815,13 @@ impl<'plan> DagBuilder<'_, 'plan> {
             Ok(v) => v,
             Err(reason) => return Ok(Err(reason)),
         };
+        let default_sel = self.default_filter_selectivity();
+        let input_details = estimate_pipeline_details(
+            &open.source,
+            &open.operators,
+            &self.stages,
+            default_sel,
+        );
         let sink = match LimitedDistinctSink::try_new_from_distinct(
             &open.schema,
             skip,
@@ -2444,11 +3837,23 @@ impl<'plan> DagBuilder<'_, 'plan> {
             Ok(v) => v,
             Err(reason) => return Ok(Err(reason)),
         };
-        let estimate = SideEstimate {
-            is_empty: fetch == 0,
-            mem_rows: Some(fetch),
-            approx_bytes: (fetch as u64).saturating_mul(64).max(64),
-        };
+        let limited_card = input_details.cardinality.scale(0.5).apply_limit(
+            skip,
+            Some(fetch),
+            sink.schema(),
+        );
+        let post_est = apply_operators_to_estimate(
+            PipelineEstimate {
+                cardinality: limited_card,
+                selectivity: 1.0,
+                col_domains: input_details.col_domains,
+                schema: Arc::clone(sink.schema()),
+                source_is_stage: false,
+            },
+            &result_operators,
+            &self.stages,
+            default_sel,
+        );
         Ok(Ok(LoweredNode::Blocking(Box::new(BlockingPipeline {
             source: open.source,
             operators: open.operators,
@@ -2458,7 +3863,8 @@ impl<'plan> DagBuilder<'_, 'plan> {
             },
             schema: out_schema,
             ordering: None,
-            estimate,
+            estimate: post_est.cardinality,
+            col_domains: post_est.col_domains,
         }))))
     }
 
@@ -2507,6 +3913,13 @@ impl<'plan> DagBuilder<'_, 'plan> {
                 ..Default::default()
             },
         )?;
+        let default_sel = self.default_filter_selectivity();
+        let input_details = estimate_pipeline_details(
+            &open.source,
+            &open.operators,
+            &self.stages,
+            default_sel,
+        );
         let sink = match LimitedDistinctSink::try_new_from_aggregate(
             aggregate,
             &open.schema,
@@ -2525,11 +3938,23 @@ impl<'plan> DagBuilder<'_, 'plan> {
             Ok(v) => v,
             Err(reason) => return Ok(Err(reason)),
         };
-        let estimate = SideEstimate {
-            is_empty: fetch == 0,
-            mem_rows: Some(fetch),
-            approx_bytes: (fetch as u64).saturating_mul(64).max(64),
-        };
+        let limited_card = input_details.cardinality.scale(0.25).apply_limit(
+            skip,
+            Some(fetch),
+            sink.schema(),
+        );
+        let post_est = apply_operators_to_estimate(
+            PipelineEstimate {
+                cardinality: limited_card,
+                selectivity: 1.0,
+                col_domains: vec![None; sink.schema().fields().len()],
+                schema: Arc::clone(sink.schema()),
+                source_is_stage: false,
+            },
+            &result_operators,
+            &self.stages,
+            default_sel,
+        );
         Ok(Ok(LoweredNode::Blocking(Box::new(BlockingPipeline {
             source: open.source,
             operators: open.operators,
@@ -2539,7 +3964,8 @@ impl<'plan> DagBuilder<'_, 'plan> {
             },
             schema: out_schema,
             ordering: None,
-            estimate,
+            estimate: post_est.cardinality,
+            col_domains: post_est.col_domains,
         }))))
     }
 
@@ -2588,6 +4014,13 @@ impl<'plan> DagBuilder<'_, 'plan> {
                 ..Default::default()
             },
         )?;
+        let default_sel = self.default_filter_selectivity();
+        let input_details = estimate_pipeline_details(
+            &open.source,
+            &open.operators,
+            &self.stages,
+            default_sel,
+        );
         let sink = match LimitedAggregateSink::try_new_with_context(
             aggregate,
             &open.schema,
@@ -2610,6 +4043,13 @@ impl<'plan> DagBuilder<'_, 'plan> {
                     Err(reason) => return Ok(Err(reason)),
                 };
                 let agg_schema = Arc::clone(agg_sink.schema());
+                let agg_est = estimate_grouped_aggregate(
+                    &input_details,
+                    agg_sink.group_exprs(),
+                    agg_sink.grouping_set_count(),
+                    agg_sink.has_empty_grouping_set(),
+                    &agg_schema,
+                );
                 let blocking = LoweredNode::Blocking(Box::new(BlockingPipeline {
                     source: open.source,
                     operators: open.operators,
@@ -2620,11 +4060,8 @@ impl<'plan> DagBuilder<'_, 'plan> {
                     },
                     schema: Arc::clone(&agg_schema),
                     ordering: None,
-                    estimate: SideEstimate {
-                        is_empty: false,
-                        mem_rows: None,
-                        approx_bytes: 64,
-                    },
+                    estimate: agg_est.cardinality,
+                    col_domains: agg_est.col_domains,
                 }));
                 let binding = self.seal_into_stage(blocking, None)?;
                 let stage_open = OpenPipeline {
@@ -2652,11 +4089,23 @@ impl<'plan> DagBuilder<'_, 'plan> {
             Ok(v) => v,
             Err(reason) => return Ok(Err(reason)),
         };
-        let estimate = SideEstimate {
-            is_empty: fetch == 0,
-            mem_rows: Some(fetch),
-            approx_bytes: (fetch as u64).saturating_mul(64).max(64),
-        };
+        let limited_card = input_details.cardinality.scale(0.25).apply_limit(
+            skip,
+            Some(fetch),
+            sink.schema(),
+        );
+        let post_est = apply_operators_to_estimate(
+            PipelineEstimate {
+                cardinality: limited_card,
+                selectivity: 1.0,
+                col_domains: vec![None; sink.schema().fields().len()],
+                schema: Arc::clone(sink.schema()),
+                source_is_stage: false,
+            },
+            &result_operators,
+            &self.stages,
+            default_sel,
+        );
         Ok(Ok(LoweredNode::Blocking(Box::new(BlockingPipeline {
             source: open.source,
             operators: open.operators,
@@ -2666,7 +4115,8 @@ impl<'plan> DagBuilder<'_, 'plan> {
             },
             schema: out_schema,
             ordering: None,
-            estimate,
+            estimate: post_est.cardinality,
+            col_domains: post_est.col_domains,
         }))))
     }
 
@@ -2909,10 +4359,16 @@ impl<'plan> DagBuilder<'_, 'plan> {
                 ..Default::default()
             },
         )?;
-        let input_est = estimate_side_size(&open.source, &open.operators, &self.stages);
+        let default_sel = self.default_filter_selectivity();
+        let input_details = estimate_pipeline_details(
+            &open.source,
+            &open.operators,
+            &self.stages,
+            default_sel,
+        );
         let input_schema = open.schema;
 
-        let (sink, out_schema, estimate) = match kind {
+        let (sink, out_schema, post_est) = match kind {
             AggKind::Count { count_expr } => {
                 let field = LoweredAggregateBuilder::new(
                     count_expr,
@@ -2929,16 +4385,27 @@ impl<'plan> DagBuilder<'_, 'plan> {
                     input_schema.metadata().clone(),
                 ));
                 let sink = CountSink::new(Arc::clone(&count_schema));
-                let (result_operators, result_schema) =
-                    match self.lower_operators(post_nodes, count_schema).await? {
-                        Ok(v) => v,
-                        Err(reason) => return Ok(Err(reason)),
-                    };
-                let est = SideEstimate {
-                    is_empty: false,
-                    mem_rows: Some(1),
-                    approx_bytes: 64,
+                let (result_operators, result_schema) = match self
+                    .lower_operators(post_nodes, Arc::clone(&count_schema))
+                    .await?
+                {
+                    Ok(v) => v,
+                    Err(reason) => return Ok(Err(reason)),
                 };
+                let row_bytes = estimate_schema_row_bytes(&count_schema) as usize;
+                let base_est = PipelineEstimate {
+                    cardinality: EstimatedCardinality::exact(1, row_bytes),
+                    selectivity: 1.0,
+                    col_domains: vec![Some(1); count_schema.fields().len()],
+                    schema: count_schema,
+                    source_is_stage: false,
+                };
+                let est = apply_operators_to_estimate(
+                    base_est,
+                    &result_operators,
+                    &self.stages,
+                    default_sel,
+                );
                 (
                     Sink::Count {
                         sink,
@@ -3002,16 +4469,28 @@ impl<'plan> DagBuilder<'_, 'plan> {
                     physical_key_type,
                     key_name,
                 );
-                let (result_operators, result_schema) =
-                    match self.lower_operators(post_nodes, agg_schema).await? {
-                        Ok(v) => v,
-                        Err(reason) => return Ok(Err(reason)),
-                    };
-                let est = SideEstimate {
-                    is_empty: input_est.is_empty,
-                    mem_rows: input_est.mem_rows.map(|r| (r / 4).max(1)),
-                    approx_bytes: (input_est.approx_bytes / 4).max(64),
+                let (result_operators, result_schema) = match self
+                    .lower_operators(post_nodes, Arc::clone(&agg_schema))
+                    .await?
+                {
+                    Ok(v) => v,
+                    Err(reason) => return Ok(Err(reason)),
                 };
+                let key_col: Arc<dyn PhysicalExpr> =
+                    Arc::new(Column::new(input_field.name(), key_index));
+                let base_est = estimate_grouped_aggregate(
+                    &input_details,
+                    &[key_col],
+                    1,
+                    false,
+                    &agg_schema,
+                );
+                let est = apply_operators_to_estimate(
+                    base_est,
+                    &result_operators,
+                    &self.stages,
+                    default_sel,
+                );
                 (
                     Sink::GroupCount {
                         sink,
@@ -3032,34 +4511,39 @@ impl<'plan> DagBuilder<'_, 'plan> {
                     Ok(sink) => sink,
                     Err(reason) => return Ok(Err(reason)),
                 };
-                let est = if sink.is_grouped() {
-                    let has_empty_set = sink.has_empty_grouping_set();
-                    let mult = sink.grouping_set_count().max(1);
-                    SideEstimate {
-                        is_empty: input_est.is_empty && !has_empty_set,
-                        mem_rows: input_est
-                            .mem_rows
-                            .map(|r| (r.saturating_mul(mult) / 4).max(1)),
-                        approx_bytes: (input_est
-                            .approx_bytes
-                            .saturating_mul(mult as u64)
-                            / 4)
-                        .max(64),
-                    }
+                let agg_schema = Arc::clone(sink.schema());
+                let base_est = if sink.is_grouped() {
+                    estimate_grouped_aggregate(
+                        &input_details,
+                        sink.group_exprs(),
+                        sink.grouping_set_count(),
+                        sink.has_empty_grouping_set(),
+                        &agg_schema,
+                    )
                 } else {
-                    SideEstimate {
-                        is_empty: false,
-                        mem_rows: Some(1),
-                        approx_bytes: 64,
+                    let row_bytes = estimate_schema_row_bytes(&agg_schema) as usize;
+                    PipelineEstimate {
+                        cardinality: EstimatedCardinality {
+                            num_rows: Precision::Exact(1),
+                            total_byte_size: Precision::Inexact(row_bytes),
+                        },
+                        selectivity: 1.0,
+                        col_domains: vec![Some(1); agg_schema.fields().len()],
+                        schema: Arc::clone(&agg_schema),
+                        source_is_stage: false,
                     }
                 };
-                let (result_operators, result_schema) = match self
-                    .lower_operators(post_nodes, Arc::clone(sink.schema()))
-                    .await?
-                {
-                    Ok(v) => v,
-                    Err(reason) => return Ok(Err(reason)),
-                };
+                let (result_operators, result_schema) =
+                    match self.lower_operators(post_nodes, agg_schema).await? {
+                        Ok(v) => v,
+                        Err(reason) => return Ok(Err(reason)),
+                    };
+                let est = apply_operators_to_estimate(
+                    base_est,
+                    &result_operators,
+                    &self.stages,
+                    default_sel,
+                );
                 (
                     Sink::Aggregate {
                         sink,
@@ -3078,7 +4562,8 @@ impl<'plan> DagBuilder<'_, 'plan> {
             sink,
             schema: out_schema,
             ordering: None,
-            estimate,
+            estimate: post_est.cardinality,
+            col_domains: post_est.col_domains,
         }))))
     }
 
@@ -3098,7 +4583,13 @@ impl<'plan> DagBuilder<'_, 'plan> {
             Err(reason) => return Ok(Err(reason)),
         };
 
-        let input_est = estimate_side_size(&open.source, &open.operators, &self.stages);
+        let default_sel = self.default_filter_selectivity();
+        let input_details = estimate_pipeline_details(
+            &open.source,
+            &open.operators,
+            &self.stages,
+            default_sel,
+        );
         let sink = match WindowSink::try_new_with_context(
             window,
             &open.schema,
@@ -3117,14 +4608,23 @@ impl<'plan> DagBuilder<'_, 'plan> {
             Err(reason) => return Ok(Err(reason)),
         };
 
-        let extra_bytes = (input_est.mem_rows.unwrap_or(0) as u64)
-            .saturating_mul(window.window_expr.len() as u64)
-            .saturating_mul(8);
-        let estimate = SideEstimate {
-            is_empty: input_est.is_empty,
-            mem_rows: input_est.mem_rows,
-            approx_bytes: input_est.approx_bytes.saturating_add(extra_bytes),
+        let mut win_domains = input_details.col_domains;
+        win_domains.resize(sink.schema().fields().len(), None);
+        let win_est = PipelineEstimate {
+            cardinality: input_details
+                .cardinality
+                .project(&open.schema, sink.schema()),
+            selectivity: 1.0,
+            col_domains: win_domains,
+            schema: Arc::clone(sink.schema()),
+            source_is_stage: false,
         };
+        let post_est = apply_operators_to_estimate(
+            win_est,
+            &result_operators,
+            &self.stages,
+            default_sel,
+        );
 
         Ok(Ok(LoweredNode::Blocking(Box::new(BlockingPipeline {
             source: open.source,
@@ -3136,7 +4636,8 @@ impl<'plan> DagBuilder<'_, 'plan> {
             },
             schema: out_schema,
             ordering: None,
-            estimate,
+            estimate: post_est.cardinality,
+            col_domains: post_est.col_domains,
         }))))
     }
 
@@ -3224,20 +4725,40 @@ impl<'plan> DagBuilder<'_, 'plan> {
             }
         };
 
+        let default_sel = self.default_filter_selectivity();
         match child {
             LoweredNode::Blocking(mut blocking)
                 if blocking.sink.can_attach_post_sort() =>
             {
+                let limited =
+                    blocking
+                        .estimate
+                        .apply_limit(skip, fetch, &sort_input_schema);
+                let result_ops_ref: &[Operator] = match &post_sort {
+                    PostSort::TopN {
+                        result_operators, ..
+                    }
+                    | PostSort::Sort {
+                        result_operators, ..
+                    } => result_operators,
+                };
+                let post_est = apply_operators_to_estimate(
+                    PipelineEstimate {
+                        cardinality: limited,
+                        selectivity: 1.0,
+                        col_domains: blocking.col_domains,
+                        schema: Arc::clone(&sort_input_schema),
+                        source_is_stage: false,
+                    },
+                    result_ops_ref,
+                    &self.stages,
+                    default_sel,
+                );
                 blocking.sink.attach_post_sort(post_sort);
                 blocking.schema = out_schema;
                 blocking.ordering = out_ordering;
-                if let Some(k) = fetch {
-                    blocking.estimate = SideEstimate {
-                        is_empty: k == 0 || blocking.estimate.is_empty,
-                        mem_rows: Some(k),
-                        approx_bytes: (k as u64).saturating_mul(64),
-                    };
-                }
+                blocking.estimate = post_est.cardinality;
+                blocking.col_domains = post_est.col_domains;
                 Ok(Ok(LoweredNode::Blocking(blocking)))
             }
             other => {
@@ -3269,36 +4790,66 @@ impl<'plan> DagBuilder<'_, 'plan> {
                         }
                     }
                 };
-                let input_est =
-                    estimate_side_size(&open.source, &open.operators, &self.stages);
-                let estimate = match fetch {
-                    Some(0) => SideEstimate {
-                        is_empty: true,
-                        mem_rows: Some(0),
-                        approx_bytes: 0,
-                    },
-                    Some(k) => SideEstimate {
-                        is_empty: input_est.is_empty,
-                        mem_rows: Some(k),
-                        approx_bytes: (k as u64).saturating_mul(64),
-                    },
-                    None => input_est,
-                };
-                let sink = match post_sort {
+                let input_details = estimate_pipeline_details(
+                    &open.source,
+                    &open.operators,
+                    &self.stages,
+                    default_sel,
+                );
+                let limited = input_details.cardinality.apply_limit(
+                    skip,
+                    fetch,
+                    &sort_input_schema,
+                );
+                let (sink, post_est) = match post_sort {
                     PostSort::TopN {
                         sink,
                         result_operators,
-                    } => Sink::TopN {
-                        sink,
-                        result_operators,
-                    },
+                    } => {
+                        let post_est = apply_operators_to_estimate(
+                            PipelineEstimate {
+                                cardinality: limited,
+                                selectivity: 1.0,
+                                col_domains: input_details.col_domains,
+                                schema: Arc::clone(&sort_input_schema),
+                                source_is_stage: false,
+                            },
+                            &result_operators,
+                            &self.stages,
+                            default_sel,
+                        );
+                        (
+                            Sink::TopN {
+                                sink,
+                                result_operators,
+                            },
+                            post_est,
+                        )
+                    }
                     PostSort::Sort {
                         sink,
                         result_operators,
-                    } => Sink::Sort {
-                        sink,
-                        result_operators,
-                    },
+                    } => {
+                        let post_est = apply_operators_to_estimate(
+                            PipelineEstimate {
+                                cardinality: limited,
+                                selectivity: 1.0,
+                                col_domains: input_details.col_domains,
+                                schema: Arc::clone(&sort_input_schema),
+                                source_is_stage: false,
+                            },
+                            &result_operators,
+                            &self.stages,
+                            default_sel,
+                        );
+                        (
+                            Sink::Sort {
+                                sink,
+                                result_operators,
+                            },
+                            post_est,
+                        )
+                    }
                 };
                 open.ordering = out_ordering;
                 Ok(Ok(LoweredNode::Blocking(Box::new(BlockingPipeline {
@@ -3307,7 +4858,8 @@ impl<'plan> DagBuilder<'_, 'plan> {
                     sink,
                     schema: out_schema,
                     ordering: open.ordering,
-                    estimate,
+                    estimate: post_est.cardinality,
+                    col_domains: post_est.col_domains,
                 }))))
             }
         }
@@ -3320,7 +4872,13 @@ impl<'plan> DagBuilder<'_, 'plan> {
         fetch: Option<usize>,
         post_nodes: Vec<&LogicalPlan>,
     ) -> Result<std::result::Result<LoweredNode, String>> {
-        let input_est = estimate_side_size(&open.source, &open.operators, &self.stages);
+        let default_sel = self.default_filter_selectivity();
+        let input_details = estimate_pipeline_details(
+            &open.source,
+            &open.operators,
+            &self.stages,
+            default_sel,
+        );
         let (result_operators, out_schema) = match self
             .lower_operators(post_nodes, Arc::clone(&open.schema))
             .await?
@@ -3330,19 +4888,21 @@ impl<'plan> DagBuilder<'_, 'plan> {
         };
         let out_ordering =
             project_ordering(&open.schema, open.ordering, &result_operators)?;
-        let estimate = match fetch {
-            Some(0) => SideEstimate {
-                is_empty: true,
-                mem_rows: Some(0),
-                approx_bytes: 0,
+        let limited = input_details
+            .cardinality
+            .apply_limit(skip, fetch, &open.schema);
+        let post_est = apply_operators_to_estimate(
+            PipelineEstimate {
+                cardinality: limited,
+                selectivity: 1.0,
+                col_domains: input_details.col_domains,
+                schema: Arc::clone(&open.schema),
+                source_is_stage: false,
             },
-            Some(k) => SideEstimate {
-                is_empty: input_est.is_empty,
-                mem_rows: Some(k),
-                approx_bytes: (k as u64).saturating_mul(64),
-            },
-            None => input_est,
-        };
+            &result_operators,
+            &self.stages,
+            default_sel,
+        );
         Ok(Ok(LoweredNode::Blocking(Box::new(BlockingPipeline {
             source: open.source,
             operators: open.operators,
@@ -3353,7 +4913,8 @@ impl<'plan> DagBuilder<'_, 'plan> {
             },
             schema: out_schema,
             ordering: out_ordering,
-            estimate,
+            estimate: post_est.cardinality,
+            col_domains: post_est.col_domains,
         }))))
     }
 
@@ -3727,16 +5288,37 @@ impl<'plan> DagBuilder<'_, 'plan> {
         };
         post_ops.extend(extra_post_ops);
 
+        let default_sel = self.default_filter_selectivity();
         let build_side = if join.null_aware {
             match join.join_type {
                 JoinType::LeftAnti | JoinType::LeftMark => BuildSide::Right,
                 JoinType::RightAnti | JoinType::RightMark => BuildSide::Left,
                 _ => unreachable!(),
             }
+        } else if !self.session.config_options().optimizer.join_reordering {
+            match join.join_type {
+                JoinType::Right
+                | JoinType::RightSemi
+                | JoinType::RightAnti
+                | JoinType::RightMark => BuildSide::Left,
+                _ => BuildSide::Right,
+            }
         } else {
+            let left_est = estimate_pipeline_cardinality(
+                &left_source,
+                &left_ops,
+                &self.stages,
+                default_sel,
+            );
+            let right_est = estimate_pipeline_cardinality(
+                &right_source,
+                &right_ops,
+                &self.stages,
+                default_sel,
+            );
             choose_build_side(
-                estimate_join_side_size(&left_source, &left_ops, &self.stages),
-                estimate_join_side_size(&right_source, &right_ops, &self.stages),
+                left_est,
+                right_est,
                 matches!(left_source, Source::Stage(_)),
                 matches!(right_source, Source::Stage(_)),
             )
