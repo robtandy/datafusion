@@ -937,7 +937,7 @@ fn estimate_open_cse_materialization_async<'a>(
     })
 }
 
-impl DagBuilder<'_, '_> {
+impl<'plan> DagBuilder<'_, 'plan> {
     async fn estimate_cse_materialization(
         &self,
         node: &LoweredNode,
@@ -1041,15 +1041,36 @@ impl DagBuilder<'_, '_> {
                 if !occ.any_under_filtered_outer_join {
                     return Some(None);
                 }
-                // When at least one consumer of a blocking stage is unfiltered
-                // (e.g. TPC-DS Q1/Q30/Q81 `AVG` subquery), that consumer already
-                // scans and materializes 100% of the blocking result, so sharing
-                // never increases bytes scanned or peak memory.
+                let is_filter_factored =
+                    matches!(occ.kind, CseKind::FilterFactored { .. });
+                if is_filter_factored {
+                    // Unlike exact Structural CSE (where an unjoined consumer
+                    // already scans 100% of the identical subplan), a
+                    // filter-factored subplan widens `P_1 OR ... OR P_k`. If
+                    // only a subset of consumers sit under filtered outer joins,
+                    // outer dynamic join filters cannot bind universally and
+                    // sharing would destroy dynamic-filter pruning on the
+                    // outer-joined consumers.
+                    if !occ.all_under_filtered_outer_join || widened_to_unfiltered {
+                        return None;
+                    }
+                    let (est_bytes, sel) =
+                        self.estimate_cse_materialization(node).await?;
+                    let saved = occ.consumer_count.saturating_sub(1).max(1) as u64;
+                    let max_bytes = CSE_PER_SAVED_CONSUMER_BYTES
+                        .saturating_mul(saved)
+                        .min(CSE_MAX_UNDER_FILTERED_JOIN_BYTES);
+                    return (sel <= CSE_MAX_SELECTIVITY_UNDER_FILTERED_JOIN
+                        && est_bytes <= max_bytes)
+                        .then_some(None);
+                }
+                // Structural CSE: when at least one consumer of a blocking
+                // stage is unfiltered (e.g. TPC-DS Q1/Q30/Q81 `AVG` subquery),
+                // that consumer already scans and materializes 100% of the
+                // blocking result, so sharing never increases bytes scanned or
+                // peak memory.
                 if !occ.all_under_filtered_outer_join {
                     return Some(None);
-                }
-                if widened_to_unfiltered {
-                    return None;
                 }
                 let (est_bytes, sel) = self.estimate_cse_materialization(node).await?;
                 if est_bytes <= CSE_TINY_BLOCKING_BYTES {
@@ -1264,6 +1285,375 @@ impl DagBuilder<'_, '_> {
         })
     }
 
+    fn lower_cse_occurrence<'b>(
+        &'b mut self,
+        node: &'b LogicalPlan,
+        node_ptr: usize,
+        occ: CseOccurrence<'plan>,
+        post_nodes: Vec<&'b LogicalPlan>,
+    ) -> BoxFuture<'b, Result<std::result::Result<LoweredNode, String>>> {
+        Box::pin(async move {
+            match occ.kind.clone() {
+                CseKind::Structural { col_mapping } => {
+                    let binding = if let Some(existing) =
+                        self.cse_stages.get(&occ.group_id).cloned()
+                    {
+                        existing
+                    } else {
+                        let stages_before = self.stages.len();
+                        let sq_before = self.scalar_subquery_specs.len();
+                        let prev_bypass = self.bypass_cse_ptr.replace(node_ptr);
+                        let lowered_res = self.lower_node(node, false).await?;
+                        self.bypass_cse_ptr = prev_bypass;
+                        let lowered_node = match lowered_res {
+                            Ok(n) => n,
+                            Err(reason) => return Ok(Err(reason)),
+                        };
+
+                        let Some(mut spill_budget) =
+                            self.should_share_cse_node(&lowered_node, &occ).await
+                        else {
+                            self.rejected_cse_groups.insert(occ.group_id);
+                            return self.apply_post_nodes(lowered_node, post_nodes).await;
+                        };
+
+                        let rep_node = if std::ptr::eq(node, occ.representative) {
+                            lowered_node
+                        } else if self.stages.len() == stages_before
+                            && self.scalar_subquery_specs.len() == sq_before
+                        {
+                            let prev_bypass = self
+                                .bypass_cse_ptr
+                                .replace(std::ptr::from_ref(occ.representative).addr());
+                            let rep_res =
+                                self.lower_node(occ.representative, false).await?;
+                            self.bypass_cse_ptr = prev_bypass;
+                            let candidate = match rep_res {
+                                Ok(n) => n,
+                                Err(reason) => return Ok(Err(reason)),
+                            };
+                            let Some(rep_budget) =
+                                self.should_share_cse_node(&candidate, &occ).await
+                            else {
+                                self.rejected_cse_groups.insert(occ.group_id);
+                                return self
+                                    .apply_post_nodes(lowered_node, post_nodes)
+                                    .await;
+                            };
+                            spill_budget = rep_budget;
+                            candidate
+                        } else {
+                            self.rejected_cse_groups.insert(occ.group_id);
+                            return self.apply_post_nodes(lowered_node, post_nodes).await;
+                        };
+                        let sealed = self.seal_into_stage_with_budget(
+                            rep_node,
+                            Some(format!("cse_{}", occ.group_id)),
+                            spill_budget,
+                        )?;
+                        self.cse_stages.insert(occ.group_id, sealed.clone());
+                        sealed
+                    };
+
+                    let source = Source::Stage(StageSource {
+                        stage_id: binding.stage_id,
+                        schema: Arc::clone(&binding.schema),
+                        ordered: binding.ordered,
+                    });
+                    let mut operators = Vec::new();
+                    let mut out_schema = Arc::clone(&binding.schema);
+                    let target_arrow = node.schema().as_arrow();
+                    let rep_arrow = occ.representative.schema().as_arrow();
+                    if let Some(indices) = col_mapping {
+                        let expressions: ProjectionExprs = indices
+                            .iter()
+                            .enumerate()
+                            .map(|(out_idx, &src_idx)| {
+                                let src_field = binding.schema.field(src_idx);
+                                let dst_field = target_arrow.field(out_idx);
+                                ProjectionExpr {
+                                    expr: Arc::new(Column::new(
+                                        src_field.name(),
+                                        src_idx,
+                                    )),
+                                    alias: dst_field.name().clone(),
+                                }
+                            })
+                            .collect();
+                        let projector = expressions.make_projector_with_schema_metadata(
+                            &binding.schema,
+                            target_arrow,
+                        )?;
+                        out_schema = Arc::clone(projector.output_schema());
+                        operators.push(Operator::Projection(projector));
+                    } else if target_arrow != rep_arrow
+                        && target_arrow.fields().len() == binding.schema.fields().len()
+                    {
+                        let expressions: ProjectionExprs = binding
+                            .schema
+                            .fields()
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, src_field)| {
+                                let dst_field = target_arrow.field(idx);
+                                ProjectionExpr {
+                                    expr: Arc::new(Column::new(src_field.name(), idx)),
+                                    alias: dst_field.name().clone(),
+                                }
+                            })
+                            .collect();
+                        let projector = expressions.make_projector_with_schema_metadata(
+                            &binding.schema,
+                            target_arrow,
+                        )?;
+                        out_schema = Arc::clone(projector.output_schema());
+                        operators.push(Operator::Projection(projector));
+                    }
+                    let ordering =
+                        project_ordering(&binding.schema, binding.ordering, &operators)?;
+                    let base = LoweredNode::Open(Box::new(OpenPipeline {
+                        source,
+                        #[cfg(feature = "parquet")]
+                        parquet_scan_meta: None,
+                        operators,
+                        schema: out_schema,
+                        ordering,
+                    }));
+                    return self.apply_post_nodes(base, post_nodes).await;
+                }
+                CseKind::FilterFactored {
+                    shared_plan,
+                    residual_filter,
+                    ..
+                } => {
+                    let binding = if let Some(existing) =
+                        self.cse_stages.get(&occ.group_id).cloned()
+                    {
+                        existing
+                    } else {
+                        let stages_before = self.stages.len();
+                        let sq_before = self.scalar_subquery_specs.len();
+                        let cse_before = self.cse_stages.len();
+                        let candidate_res =
+                            self.lower_node(shared_plan.as_ref(), false).await?;
+                        let candidate = match candidate_res {
+                            Ok(n) => n,
+                            Err(reason) => return Ok(Err(reason)),
+                        };
+                        match self.should_share_cse_node(&candidate, &occ).await {
+                            Some(spill_budget) => {
+                                let sealed = self.seal_into_stage_with_budget(
+                                    candidate,
+                                    Some(format!("cse_{}", occ.group_id)),
+                                    spill_budget,
+                                )?;
+                                self.cse_stages.insert(occ.group_id, sealed.clone());
+                                sealed
+                            }
+                            None => {
+                                self.rejected_cse_groups.insert(occ.group_id);
+                                if self.scalar_subquery_specs.len() == sq_before
+                                    && self.cse_stages.len() == cse_before
+                                {
+                                    self.stages.truncate(stages_before);
+                                    let prev_bypass =
+                                        self.bypass_cse_ptr.replace(node_ptr);
+                                    let fallback_res =
+                                        self.lower_node(node, false).await?;
+                                    self.bypass_cse_ptr = prev_bypass;
+                                    let fallback = match fallback_res {
+                                        Ok(n) => n,
+                                        Err(reason) => return Ok(Err(reason)),
+                                    };
+                                    return self
+                                        .apply_post_nodes(fallback, post_nodes)
+                                        .await;
+                                }
+                                let sealed = self.seal_into_stage_with_budget(
+                                    candidate,
+                                    Some(format!("cse_{}", occ.group_id)),
+                                    None,
+                                )?;
+                                self.cse_stages.insert(occ.group_id, sealed.clone());
+                                sealed
+                            }
+                        }
+                    };
+
+                    let source = Source::Stage(StageSource {
+                        stage_id: binding.stage_id,
+                        schema: Arc::clone(&binding.schema),
+                        ordered: binding.ordered,
+                    });
+                    let mut operators = Vec::new();
+                    let mut out_schema = Arc::clone(&binding.schema);
+
+                    if let Some(ref canon_pred) = residual_filter {
+                        let shared_df = shared_plan.schema();
+                        let Some(resolved) =
+                            resolve_canon_expr_to_dfschema(canon_pred, shared_df)
+                        else {
+                            return internal_err!(
+                                "failed to resolve filter-factored residual predicate"
+                            );
+                        };
+                        let predicate = create_physical_expr(
+                            &resolved,
+                            shared_df,
+                            self.session.execution_props(),
+                            &self.planning_ctx,
+                        )?;
+                        operators.push(Operator::Filter {
+                            predicate,
+                            projection: None,
+                        });
+                    }
+
+                    let target_arrow = node.schema().as_arrow();
+                    if target_arrow != binding.schema.as_ref()
+                        && target_arrow.fields().len() == binding.schema.fields().len()
+                    {
+                        let expressions: ProjectionExprs = binding
+                            .schema
+                            .fields()
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, src_field)| {
+                                let dst_field = target_arrow.field(idx);
+                                ProjectionExpr {
+                                    expr: Arc::new(Column::new(src_field.name(), idx)),
+                                    alias: dst_field.name().clone(),
+                                }
+                            })
+                            .collect();
+                        let projector = expressions.make_projector_with_schema_metadata(
+                            &binding.schema,
+                            target_arrow,
+                        )?;
+                        out_schema = Arc::clone(projector.output_schema());
+                        operators.push(Operator::Projection(projector));
+                    }
+
+                    let ordering =
+                        project_ordering(&binding.schema, binding.ordering, &operators)?;
+                    let base = LoweredNode::Open(Box::new(OpenPipeline {
+                        source,
+                        #[cfg(feature = "parquet")]
+                        parquet_scan_meta: None,
+                        operators,
+                        schema: out_schema,
+                        ordering,
+                    }));
+                    return self.apply_post_nodes(base, post_nodes).await;
+                }
+                CseKind::SharedScan {
+                    shared_scan_plan,
+                    col_mapping,
+                    branch_specs,
+                    redundant_filter_ptrs,
+                    is_mem_table,
+                } => {
+                    let binding = if let Some(existing) =
+                        self.cse_stages.get(&occ.group_id).cloned()
+                    {
+                        existing
+                    } else {
+                        let candidate_res =
+                            self.lower_node(shared_scan_plan.as_ref(), false).await?;
+                        let candidate = match candidate_res {
+                            Ok(n) => n,
+                            Err(reason) => return Ok(Err(reason)),
+                        };
+                        let Some(spill_budget) = self
+                            .should_share_scan_node(
+                                &candidate,
+                                &occ,
+                                &branch_specs,
+                                is_mem_table,
+                            )
+                            .await
+                        else {
+                            self.rejected_cse_groups.insert(occ.group_id);
+                            let prev_bypass = self.bypass_cse_ptr.replace(node_ptr);
+                            let fallback_res = self.lower_node(node, false).await?;
+                            self.bypass_cse_ptr = prev_bypass;
+                            let fallback = match fallback_res {
+                                Ok(n) => n,
+                                Err(reason) => return Ok(Err(reason)),
+                            };
+                            return self.apply_post_nodes(fallback, post_nodes).await;
+                        };
+                        let sealed = self.seal_into_stage_with_budget(
+                            candidate,
+                            Some(format!("cse_scan_{}", occ.group_id)),
+                            spill_budget,
+                        )?;
+                        self.cse_stages.insert(occ.group_id, sealed.clone());
+                        sealed
+                    };
+
+                    let source = Source::Stage(StageSource {
+                        stage_id: binding.stage_id,
+                        schema: Arc::clone(&binding.schema),
+                        ordered: binding.ordered,
+                    });
+                    let mut operators = Vec::new();
+                    let mut out_schema = Arc::clone(&binding.schema);
+                    let target_arrow = node.schema().as_arrow();
+                    let is_identity = col_mapping.len() == binding.schema.fields().len()
+                        && col_mapping.iter().enumerate().all(|(i, &src)| i == src)
+                        && target_arrow == binding.schema.as_ref();
+                    if !is_identity {
+                        let expressions: ProjectionExprs = col_mapping
+                            .iter()
+                            .enumerate()
+                            .map(|(out_idx, &src_idx)| {
+                                let src_field = binding.schema.field(src_idx);
+                                let dst_field = target_arrow.field(out_idx);
+                                ProjectionExpr {
+                                    expr: Arc::new(Column::new(
+                                        src_field.name(),
+                                        src_idx,
+                                    )),
+                                    alias: dst_field.name().clone(),
+                                }
+                            })
+                            .collect();
+                        let projector = expressions.make_projector_with_schema_metadata(
+                            &binding.schema,
+                            target_arrow,
+                        )?;
+                        out_schema = Arc::clone(projector.output_schema());
+                        operators.push(Operator::Projection(projector));
+                    }
+                    let ordering =
+                        project_ordering(&binding.schema, binding.ordering, &operators)?;
+                    let base = LoweredNode::Open(Box::new(OpenPipeline {
+                        source,
+                        #[cfg(feature = "parquet")]
+                        parquet_scan_meta: None,
+                        operators,
+                        schema: out_schema,
+                        ordering,
+                    }));
+                    let remaining_post: Vec<&LogicalPlan> =
+                        if redundant_filter_ptrs.is_empty() {
+                            post_nodes
+                        } else {
+                            post_nodes
+                                .into_iter()
+                                .filter(|p| {
+                                    !redundant_filter_ptrs
+                                        .contains(&std::ptr::from_ref(*p).addr())
+                                })
+                                .collect()
+                        };
+                    return self.apply_post_nodes(base, remaining_post).await;
+                }
+            }
+        })
+    }
+
     fn lower_node<'b>(
         &'b mut self,
         plan: &'b LogicalPlan,
@@ -1278,402 +1668,9 @@ impl DagBuilder<'_, '_> {
                     && let Some(occ) = self.cse_plan.lookup(node).cloned()
                     && !self.rejected_cse_groups.contains(&occ.group_id)
                 {
-                    match occ.kind.clone() {
-                        CseKind::Structural { col_mapping } => {
-                            let binding = if let Some(existing) =
-                                self.cse_stages.get(&occ.group_id).cloned()
-                            {
-                                existing
-                            } else {
-                                let stages_before = self.stages.len();
-                                let sq_before = self.scalar_subquery_specs.len();
-                                let prev_bypass = self.bypass_cse_ptr.replace(node_ptr);
-                                let lowered_res = self.lower_node(node, false).await?;
-                                self.bypass_cse_ptr = prev_bypass;
-                                let lowered_node = match lowered_res {
-                                    Ok(n) => n,
-                                    Err(reason) => return Ok(Err(reason)),
-                                };
-
-                                let Some(mut spill_budget) =
-                                    self.should_share_cse_node(&lowered_node, &occ).await
-                                else {
-                                    self.rejected_cse_groups.insert(occ.group_id);
-                                    return self
-                                        .apply_post_nodes(lowered_node, post_nodes)
-                                        .await;
-                                };
-
-                                let rep_node = if std::ptr::eq(node, occ.representative) {
-                                    lowered_node
-                                } else if self.stages.len() == stages_before
-                                    && self.scalar_subquery_specs.len() == sq_before
-                                {
-                                    let prev_bypass = self.bypass_cse_ptr.replace(
-                                        std::ptr::from_ref(occ.representative).addr(),
-                                    );
-                                    let rep_res = self
-                                        .lower_node(occ.representative, false)
-                                        .await?;
-                                    self.bypass_cse_ptr = prev_bypass;
-                                    let candidate = match rep_res {
-                                        Ok(n) => n,
-                                        Err(reason) => return Ok(Err(reason)),
-                                    };
-                                    let Some(rep_budget) = self
-                                        .should_share_cse_node(&candidate, &occ)
-                                        .await
-                                    else {
-                                        self.rejected_cse_groups.insert(occ.group_id);
-                                        return self
-                                            .apply_post_nodes(lowered_node, post_nodes)
-                                            .await;
-                                    };
-                                    spill_budget = rep_budget;
-                                    candidate
-                                } else {
-                                    self.rejected_cse_groups.insert(occ.group_id);
-                                    return self
-                                        .apply_post_nodes(lowered_node, post_nodes)
-                                        .await;
-                                };
-                                let sealed = self.seal_into_stage_with_budget(
-                                    rep_node,
-                                    Some(format!("cse_{}", occ.group_id)),
-                                    spill_budget,
-                                )?;
-                                self.cse_stages.insert(occ.group_id, sealed.clone());
-                                sealed
-                            };
-
-                            let source = Source::Stage(StageSource {
-                                stage_id: binding.stage_id,
-                                schema: Arc::clone(&binding.schema),
-                                ordered: binding.ordered,
-                            });
-                            let mut operators = Vec::new();
-                            let mut out_schema = Arc::clone(&binding.schema);
-                            let target_arrow = node.schema().as_arrow();
-                            let rep_arrow = occ.representative.schema().as_arrow();
-                            if let Some(indices) = col_mapping {
-                                let expressions: ProjectionExprs = indices
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(out_idx, &src_idx)| {
-                                        let src_field = binding.schema.field(src_idx);
-                                        let dst_field = target_arrow.field(out_idx);
-                                        ProjectionExpr {
-                                            expr: Arc::new(Column::new(
-                                                src_field.name(),
-                                                src_idx,
-                                            )),
-                                            alias: dst_field.name().clone(),
-                                        }
-                                    })
-                                    .collect();
-                                let projector = expressions
-                                    .make_projector_with_schema_metadata(
-                                        &binding.schema,
-                                        target_arrow,
-                                    )?;
-                                out_schema = Arc::clone(projector.output_schema());
-                                operators.push(Operator::Projection(projector));
-                            } else if target_arrow != rep_arrow
-                                && target_arrow.fields().len()
-                                    == binding.schema.fields().len()
-                            {
-                                let expressions: ProjectionExprs = binding
-                                    .schema
-                                    .fields()
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(idx, src_field)| {
-                                        let dst_field = target_arrow.field(idx);
-                                        ProjectionExpr {
-                                            expr: Arc::new(Column::new(
-                                                src_field.name(),
-                                                idx,
-                                            )),
-                                            alias: dst_field.name().clone(),
-                                        }
-                                    })
-                                    .collect();
-                                let projector = expressions
-                                    .make_projector_with_schema_metadata(
-                                        &binding.schema,
-                                        target_arrow,
-                                    )?;
-                                out_schema = Arc::clone(projector.output_schema());
-                                operators.push(Operator::Projection(projector));
-                            }
-                            let ordering = project_ordering(
-                                &binding.schema,
-                                binding.ordering,
-                                &operators,
-                            )?;
-                            let base = LoweredNode::Open(Box::new(OpenPipeline {
-                                source,
-                                #[cfg(feature = "parquet")]
-                                parquet_scan_meta: None,
-                                operators,
-                                schema: out_schema,
-                                ordering,
-                            }));
-                            return self.apply_post_nodes(base, post_nodes).await;
-                        }
-                        CseKind::FilterFactored {
-                            shared_plan,
-                            residual_filter,
-                            ..
-                        } => {
-                            let binding = if let Some(existing) =
-                                self.cse_stages.get(&occ.group_id).cloned()
-                            {
-                                existing
-                            } else {
-                                let stages_before = self.stages.len();
-                                let sq_before = self.scalar_subquery_specs.len();
-                                let cse_before = self.cse_stages.len();
-                                let candidate_res =
-                                    self.lower_node(shared_plan.as_ref(), false).await?;
-                                let candidate = match candidate_res {
-                                    Ok(n) => n,
-                                    Err(reason) => return Ok(Err(reason)),
-                                };
-                                match self.should_share_cse_node(&candidate, &occ).await {
-                                    Some(spill_budget) => {
-                                        let sealed = self.seal_into_stage_with_budget(
-                                            candidate,
-                                            Some(format!("cse_{}", occ.group_id)),
-                                            spill_budget,
-                                        )?;
-                                        self.cse_stages
-                                            .insert(occ.group_id, sealed.clone());
-                                        sealed
-                                    }
-                                    None => {
-                                        self.rejected_cse_groups.insert(occ.group_id);
-                                        if self.scalar_subquery_specs.len() == sq_before
-                                            && self.cse_stages.len() == cse_before
-                                        {
-                                            self.stages.truncate(stages_before);
-                                            let prev_bypass =
-                                                self.bypass_cse_ptr.replace(node_ptr);
-                                            let fallback_res =
-                                                self.lower_node(node, false).await?;
-                                            self.bypass_cse_ptr = prev_bypass;
-                                            let fallback = match fallback_res {
-                                                Ok(n) => n,
-                                                Err(reason) => return Ok(Err(reason)),
-                                            };
-                                            return self
-                                                .apply_post_nodes(fallback, post_nodes)
-                                                .await;
-                                        }
-                                        let sealed = self.seal_into_stage_with_budget(
-                                            candidate,
-                                            Some(format!("cse_{}", occ.group_id)),
-                                            None,
-                                        )?;
-                                        self.cse_stages
-                                            .insert(occ.group_id, sealed.clone());
-                                        sealed
-                                    }
-                                }
-                            };
-
-                            let source = Source::Stage(StageSource {
-                                stage_id: binding.stage_id,
-                                schema: Arc::clone(&binding.schema),
-                                ordered: binding.ordered,
-                            });
-                            let mut operators = Vec::new();
-                            let mut out_schema = Arc::clone(&binding.schema);
-
-                            if let Some(ref canon_pred) = residual_filter {
-                                let shared_df = shared_plan.schema();
-                                let Some(resolved) =
-                                    resolve_canon_expr_to_dfschema(canon_pred, shared_df)
-                                else {
-                                    return internal_err!(
-                                        "failed to resolve filter-factored residual predicate"
-                                    );
-                                };
-                                let predicate = create_physical_expr(
-                                    &resolved,
-                                    shared_df,
-                                    self.session.execution_props(),
-                                    &self.planning_ctx,
-                                )?;
-                                operators.push(Operator::Filter {
-                                    predicate,
-                                    projection: None,
-                                });
-                            }
-
-                            let target_arrow = node.schema().as_arrow();
-                            if target_arrow != binding.schema.as_ref()
-                                && target_arrow.fields().len()
-                                    == binding.schema.fields().len()
-                            {
-                                let expressions: ProjectionExprs = binding
-                                    .schema
-                                    .fields()
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(idx, src_field)| {
-                                        let dst_field = target_arrow.field(idx);
-                                        ProjectionExpr {
-                                            expr: Arc::new(Column::new(
-                                                src_field.name(),
-                                                idx,
-                                            )),
-                                            alias: dst_field.name().clone(),
-                                        }
-                                    })
-                                    .collect();
-                                let projector = expressions
-                                    .make_projector_with_schema_metadata(
-                                        &binding.schema,
-                                        target_arrow,
-                                    )?;
-                                out_schema = Arc::clone(projector.output_schema());
-                                operators.push(Operator::Projection(projector));
-                            }
-
-                            let ordering = project_ordering(
-                                &binding.schema,
-                                binding.ordering,
-                                &operators,
-                            )?;
-                            let base = LoweredNode::Open(Box::new(OpenPipeline {
-                                source,
-                                #[cfg(feature = "parquet")]
-                                parquet_scan_meta: None,
-                                operators,
-                                schema: out_schema,
-                                ordering,
-                            }));
-                            return self.apply_post_nodes(base, post_nodes).await;
-                        }
-                        CseKind::SharedScan {
-                            shared_scan_plan,
-                            col_mapping,
-                            branch_specs,
-                            redundant_filter_ptrs,
-                            is_mem_table,
-                        } => {
-                            let binding = if let Some(existing) =
-                                self.cse_stages.get(&occ.group_id).cloned()
-                            {
-                                existing
-                            } else {
-                                let candidate_res = self
-                                    .lower_node(shared_scan_plan.as_ref(), false)
-                                    .await?;
-                                let candidate = match candidate_res {
-                                    Ok(n) => n,
-                                    Err(reason) => return Ok(Err(reason)),
-                                };
-                                let Some(spill_budget) = self
-                                    .should_share_scan_node(
-                                        &candidate,
-                                        &occ,
-                                        &branch_specs,
-                                        is_mem_table,
-                                    )
-                                    .await
-                                else {
-                                    self.rejected_cse_groups.insert(occ.group_id);
-                                    let prev_bypass =
-                                        self.bypass_cse_ptr.replace(node_ptr);
-                                    let fallback_res =
-                                        self.lower_node(node, false).await?;
-                                    self.bypass_cse_ptr = prev_bypass;
-                                    let fallback = match fallback_res {
-                                        Ok(n) => n,
-                                        Err(reason) => return Ok(Err(reason)),
-                                    };
-                                    return self
-                                        .apply_post_nodes(fallback, post_nodes)
-                                        .await;
-                                };
-                                let sealed = self.seal_into_stage_with_budget(
-                                    candidate,
-                                    Some(format!("cse_scan_{}", occ.group_id)),
-                                    spill_budget,
-                                )?;
-                                self.cse_stages.insert(occ.group_id, sealed.clone());
-                                sealed
-                            };
-
-                            let source = Source::Stage(StageSource {
-                                stage_id: binding.stage_id,
-                                schema: Arc::clone(&binding.schema),
-                                ordered: binding.ordered,
-                            });
-                            let mut operators = Vec::new();
-                            let mut out_schema = Arc::clone(&binding.schema);
-                            let target_arrow = node.schema().as_arrow();
-                            let is_identity = col_mapping.len()
-                                == binding.schema.fields().len()
-                                && col_mapping
-                                    .iter()
-                                    .enumerate()
-                                    .all(|(i, &src)| i == src)
-                                && target_arrow == binding.schema.as_ref();
-                            if !is_identity {
-                                let expressions: ProjectionExprs = col_mapping
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(out_idx, &src_idx)| {
-                                        let src_field = binding.schema.field(src_idx);
-                                        let dst_field = target_arrow.field(out_idx);
-                                        ProjectionExpr {
-                                            expr: Arc::new(Column::new(
-                                                src_field.name(),
-                                                src_idx,
-                                            )),
-                                            alias: dst_field.name().clone(),
-                                        }
-                                    })
-                                    .collect();
-                                let projector = expressions
-                                    .make_projector_with_schema_metadata(
-                                        &binding.schema,
-                                        target_arrow,
-                                    )?;
-                                out_schema = Arc::clone(projector.output_schema());
-                                operators.push(Operator::Projection(projector));
-                            }
-                            let ordering = project_ordering(
-                                &binding.schema,
-                                binding.ordering,
-                                &operators,
-                            )?;
-                            let base = LoweredNode::Open(Box::new(OpenPipeline {
-                                source,
-                                #[cfg(feature = "parquet")]
-                                parquet_scan_meta: None,
-                                operators,
-                                schema: out_schema,
-                                ordering,
-                            }));
-                            let remaining_post: Vec<&LogicalPlan> =
-                                if redundant_filter_ptrs.is_empty() {
-                                    post_nodes
-                                } else {
-                                    post_nodes
-                                        .into_iter()
-                                        .filter(|p| {
-                                            !redundant_filter_ptrs
-                                                .contains(&std::ptr::from_ref(*p).addr())
-                                        })
-                                        .collect()
-                                };
-                            return self.apply_post_nodes(base, remaining_post).await;
-                        }
-                    }
+                    return self
+                        .lower_cse_occurrence(node, node_ptr, occ, post_nodes)
+                        .await;
                 }
 
                 match node {

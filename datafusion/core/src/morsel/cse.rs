@@ -492,7 +492,8 @@ fn subtree_has_filter_excluding_candidate(
     self_join_rel_id: Option<JoinRelId>,
     self_skeleton_id: Option<SkeletonId>,
 ) -> bool {
-    let mut found = false;
+    let mut found_filter = false;
+    let mut found_external_scan = false;
     let _ = plan.apply(|node| {
         let ptr = plan_ptr(node);
         if let Some(info) = analyzer.nodes.get(&ptr)
@@ -514,14 +515,13 @@ fn subtree_has_filter_excluding_candidate(
             LogicalPlan::Filter(filter)
                 if !is_trivially_true_filter(&filter.predicate) =>
             {
-                found = true;
-                return Ok(TreeNodeRecursion::Stop);
+                found_filter = true;
             }
-            LogicalPlan::TableScan(scan)
-                if scan.filters.iter().any(|f| !is_trivially_true_filter(f)) =>
-            {
-                found = true;
-                return Ok(TreeNodeRecursion::Stop);
+            LogicalPlan::TableScan(scan) => {
+                found_external_scan = true;
+                if scan.filters.iter().any(|f| !is_trivially_true_filter(f)) {
+                    found_filter = true;
+                }
             }
             LogicalPlan::Join(join)
                 if join
@@ -529,17 +529,23 @@ fn subtree_has_filter_excluding_candidate(
                     .as_ref()
                     .is_some_and(|f| !is_trivially_true_filter(f)) =>
             {
-                found = true;
-                return Ok(TreeNodeRecursion::Stop);
+                found_filter = true;
             }
             LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(_)) => {
                 return Ok(TreeNodeRecursion::Jump);
             }
             _ => {}
         }
+        if found_filter && (self_skeleton_id.is_none() || found_external_scan) {
+            return Ok(TreeNodeRecursion::Stop);
+        }
         Ok(TreeNodeRecursion::Continue)
     });
-    found
+    if self_skeleton_id.is_some() {
+        found_filter && found_external_scan
+    } else {
+        found_filter
+    }
 }
 
 fn split_logical_conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
@@ -2084,7 +2090,7 @@ impl<'plan> Analyzer<'plan> {
             visited_groups: HashSet::new(),
             visited_subqueries: HashSet::new(),
         };
-        collector.walk(root, &[], false, false);
+        collector.walk(root, &[], false, false, false);
 
         for sites in collector.sites_by_table.into_values() {
             if sites.len() < 2 {
@@ -3485,6 +3491,25 @@ struct SharedScanCollector<'a, 'plan> {
     visited_subqueries: HashSet<Subquery>,
 }
 
+fn is_potentially_metadata_foldable_aggregate(agg: &Aggregate) -> bool {
+    if !agg.group_expr.is_empty() || agg.aggr_expr.is_empty() {
+        return false;
+    }
+    agg.aggr_expr.iter().all(|expr| {
+        let Expr::AggregateFunction(af) = strip_alias(expr) else {
+            return false;
+        };
+        if af.params.distinct
+            || af.params.filter.is_some()
+            || !af.params.order_by.is_empty()
+            || af.params.null_treatment.is_some()
+        {
+            return false;
+        }
+        matches!(af.func.name(), "count" | "min" | "max")
+    })
+}
+
 impl<'plan> SharedScanCollector<'_, 'plan> {
     fn walk(
         &mut self,
@@ -3492,6 +3517,7 @@ impl<'plan> SharedScanCollector<'_, 'plan> {
         outer_join_siblings: &[&'plan LogicalPlan],
         directly_under_join: bool,
         under_fetch_limit: bool,
+        under_metadata_foldable_agg: bool,
     ) {
         if let LogicalPlan::SubqueryAlias(alias) = plan {
             self.walk(
@@ -3499,18 +3525,20 @@ impl<'plan> SharedScanCollector<'_, 'plan> {
                 outer_join_siblings,
                 directly_under_join,
                 under_fetch_limit,
+                under_metadata_foldable_agg,
             );
             return;
         }
         if let LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) = plan {
             if cte.scans().is_ok_and(|s| !s.is_empty()) {
-                self.walk(cte.body(), &[], false, false);
+                self.walk(cte.body(), &[], false, false, false);
             }
             self.walk(
                 cte.continuation(),
                 outer_join_siblings,
                 false,
                 under_fetch_limit,
+                false,
             );
             return;
         }
@@ -3520,7 +3548,7 @@ impl<'plan> SharedScanCollector<'_, 'plan> {
             if matches!(occ.kind, CseKind::Structural { .. })
                 && self.visited_groups.insert(occ.group_id)
             {
-                self.walk_children(occ.representative, &[], false, false);
+                self.walk_children(occ.representative, &[], false, false, false);
             }
             return;
         }
@@ -3533,6 +3561,7 @@ impl<'plan> SharedScanCollector<'_, 'plan> {
                 outer_join_siblings,
                 directly_under_join,
                 under_fetch_limit,
+                under_metadata_foldable_agg,
             )
             && handled
         {
@@ -3544,17 +3573,20 @@ impl<'plan> SharedScanCollector<'_, 'plan> {
             outer_join_siblings,
             directly_under_join,
             under_fetch_limit,
+            under_metadata_foldable_agg,
         );
     }
 
     /// Returns `Some(true)` if `plan` terminates in a `TableScan` and was
     /// fully handled (either recorded as a candidate or cleanly skipped).
+    #[inline(never)]
     fn try_collect_scan_chain(
         &mut self,
         plan: &'plan LogicalPlan,
         outer_join_siblings: &[&'plan LogicalPlan],
         directly_under_join: bool,
         under_fetch_limit: bool,
+        under_metadata_foldable_agg: bool,
     ) -> Option<bool> {
         let mut filter_nodes: Vec<&'plan Filter> = Vec::new();
         let mut filter_ptrs: Vec<usize> = Vec::new();
@@ -3587,7 +3619,7 @@ impl<'plan> SharedScanCollector<'_, 'plan> {
                                 && let Some(&sub_root) =
                                     self.analyzer.subquery_roots.get(sq)
                             {
-                                self.walk(sub_root, &[], false, false);
+                                self.walk(sub_root, &[], false, false, false);
                             }
                         }
                     }
@@ -3649,6 +3681,16 @@ impl<'plan> SharedScanCollector<'_, 'plan> {
                         }
                     }
 
+                    // Preserve zero-byte Parquet metadata-only aggregate folding
+                    // (`MIN`/`MAX`/`COUNT` over an unfiltered Parquet scan).
+                    if !is_mem_table
+                        && under_metadata_foldable_agg
+                        && pred_conjuncts.is_empty()
+                        && scan.filters.is_empty()
+                    {
+                        return Some(true);
+                    }
+
                     let provider_ptr = Arc::as_ptr(&provider).cast::<()>().addr();
                     let under_filtered_outer_join = outer_join_siblings
                         .iter()
@@ -3680,6 +3722,7 @@ impl<'plan> SharedScanCollector<'_, 'plan> {
         outer_join_siblings: &[&'plan LogicalPlan],
         directly_under_join: bool,
         under_fetch_limit: bool,
+        under_metadata_foldable_agg: bool,
     ) {
         let mut sqs: Vec<&'plan Subquery> = Vec::new();
         for_each_scalar_subquery(plan, |sq| sqs.push(sq));
@@ -3687,7 +3730,7 @@ impl<'plan> SharedScanCollector<'_, 'plan> {
             if self.visited_subqueries.insert(sq.clone())
                 && let Some(&sub_root) = self.analyzer.subquery_roots.get(sq)
             {
-                self.walk(sub_root, &[], false, false);
+                self.walk(sub_root, &[], false, false, false);
             }
         }
 
@@ -3696,12 +3739,12 @@ impl<'plan> SharedScanCollector<'_, 'plan> {
                 let mut left_sibs = Vec::with_capacity(outer_join_siblings.len() + 1);
                 left_sibs.extend_from_slice(outer_join_siblings);
                 left_sibs.push(&join.right);
-                self.walk(&join.left, &left_sibs, true, under_fetch_limit);
+                self.walk(&join.left, &left_sibs, true, under_fetch_limit, false);
 
                 let mut right_sibs = Vec::with_capacity(outer_join_siblings.len() + 1);
                 right_sibs.extend_from_slice(outer_join_siblings);
                 right_sibs.push(&join.left);
-                self.walk(&join.right, &right_sibs, true, under_fetch_limit);
+                self.walk(&join.right, &right_sibs, true, under_fetch_limit, false);
             }
             LogicalPlan::Aggregate(agg) => {
                 // An ungrouped scalar aggregate always consumes 100% of its
@@ -3715,13 +3758,14 @@ impl<'plan> SharedScanCollector<'_, 'plan> {
                 } else {
                     (outer_join_siblings, under_fetch_limit)
                 };
-                self.walk(&agg.input, sibs, false, next_limit);
+                let foldable = is_potentially_metadata_foldable_aggregate(agg);
+                self.walk(&agg.input, sibs, false, next_limit, foldable);
             }
             LogicalPlan::Window(window) => {
-                self.walk(&window.input, &[], false, false);
+                self.walk(&window.input, &[], false, false, false);
             }
             LogicalPlan::Distinct(Distinct::All(input)) => {
-                self.walk(input, outer_join_siblings, false, under_fetch_limit);
+                self.walk(input, outer_join_siblings, false, under_fetch_limit, false);
             }
             LogicalPlan::Sort(sort) => {
                 let (sibs, next_limit) = if sort.fetch.is_none() {
@@ -3729,7 +3773,7 @@ impl<'plan> SharedScanCollector<'_, 'plan> {
                 } else {
                     (&[][..], true)
                 };
-                self.walk(&sort.input, sibs, false, next_limit);
+                self.walk(&sort.input, sibs, false, next_limit, false);
             }
             LogicalPlan::Limit(limit) => {
                 let is_zero_fetch =
@@ -3739,23 +3783,37 @@ impl<'plan> SharedScanCollector<'_, 'plan> {
                 }
                 let has_fetch =
                     !matches!(limit.get_fetch_type(), Ok(FetchType::Literal(None)));
-                self.walk(&limit.input, &[], false, under_fetch_limit || has_fetch);
+                self.walk(
+                    &limit.input,
+                    &[],
+                    false,
+                    under_fetch_limit || has_fetch,
+                    false,
+                );
             }
             LogicalPlan::Projection(proj) => self.walk(
                 &proj.input,
                 outer_join_siblings,
                 directly_under_join,
                 under_fetch_limit,
+                under_metadata_foldable_agg,
             ),
             LogicalPlan::Filter(filter) => self.walk(
                 &filter.input,
                 outer_join_siblings,
                 directly_under_join,
                 under_fetch_limit,
+                false,
             ),
             LogicalPlan::Union(union) => {
                 for input in &union.inputs {
-                    self.walk(input, outer_join_siblings, false, under_fetch_limit);
+                    self.walk(
+                        input,
+                        outer_join_siblings,
+                        false,
+                        under_fetch_limit,
+                        false,
+                    );
                 }
             }
             _ => {}
