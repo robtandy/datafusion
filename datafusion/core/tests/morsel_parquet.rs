@@ -409,10 +409,7 @@ async fn unsupported_parquet_queries_delegate_only_in_prefer_mode() -> Result<()
         .await?;
     }
     for (sql, reason) in [
-        (
-            "SELECT id, ROW_NUMBER() OVER (ORDER BY id) FROM t",
-            "Window",
-        ),
+        ("SELECT MEDIAN(id) FROM t", "median"),
         ("SELECT id, year FROM partitioned", "partition columns"),
         ("SELECT input_file_name() FROM t", "projection expression"),
     ] {

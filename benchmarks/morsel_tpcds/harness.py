@@ -156,17 +156,74 @@ def _strip_string_literals(sql: str) -> str:
     return "".join(out)
 
 
+_SQL_TOKEN_RE = re.compile(
+    r"[A-Za-z_][A-Za-z0-9_]*|[(),.;]|--[^\n]*|/\*.*?\*/",
+    re.DOTALL,
+)
+_FROM_END_KEYWORDS = frozenset(
+    {
+        "where",
+        "group",
+        "having",
+        "order",
+        "limit",
+        "union",
+        "intersect",
+        "except",
+        "window",
+        "select",
+        "set",
+        "qualify",
+    }
+)
+_JOIN_MOD_KEYWORDS = frozenset(
+    {"inner", "left", "right", "full", "outer", "cross", "natural", "semi", "anti"}
+)
+
+
 def extract_referenced_tables(statements: tuple[str, ...]) -> tuple[str, ...]:
-    """Identify which of the 24 standard TPC-DS tables appear in the query SQL."""
-    cleaned = _strip_string_literals("\n".join(statements)).lower()
-    found = [
-        table
-        for table in sorted(TPCDS_TABLES)
-        if re.search(rf"\b{re.escape(table)}\b", cleaned)
+    """Identify which of the 24 standard TPC-DS tables appear in FROM/JOIN clauses."""
+    cleaned = _strip_string_literals("\n".join(statements))
+    tokens = [
+        t.lower()
+        for t in _SQL_TOKEN_RE.findall(cleaned)
+        if not t.startswith("--") and not t.startswith("/*")
     ]
+    found: set[str] = set()
+    in_from = [False]
+    expect_table = [False]
+    for tok in tokens:
+        if tok == "(":
+            in_from.append(False)
+            expect_table.append(False)
+        elif tok == ")":
+            if len(in_from) > 1:
+                in_from.pop()
+                expect_table.pop()
+            expect_table[-1] = False
+        elif tok == ";":
+            in_from[-1] = False
+            expect_table[-1] = False
+        elif tok == "from":
+            in_from[-1] = True
+            expect_table[-1] = True
+        elif in_from[-1]:
+            if tok in _FROM_END_KEYWORDS:
+                in_from[-1] = False
+                expect_table[-1] = False
+            elif tok in (",", "join"):
+                expect_table[-1] = True
+            elif tok in _JOIN_MOD_KEYWORDS:
+                pass
+            elif tok in ("on", "using"):
+                expect_table[-1] = False
+            elif expect_table[-1]:
+                if tok in TPCDS_TABLES:
+                    found.add(tok)
+                expect_table[-1] = False
     if not found:
         raise ValueError("no TPC-DS table references found in SQL")
-    return tuple(found)
+    return tuple(sorted(found))
 
 
 def has_top_level_order_by(sql: str) -> bool:

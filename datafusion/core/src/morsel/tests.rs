@@ -3290,3 +3290,368 @@ async fn multi_stage_dag_topological_barrier_mid_dag_drop_and_validator() -> Res
 
     Ok(())
 }
+
+#[cfg(feature = "sql")]
+struct ObservedWindow {
+    plan: MorselExec,
+    scans: Observations,
+    finalizing: mpsc::UnboundedReceiver<()>,
+    resume: Arc<Semaphore>,
+    results: mpsc::UnboundedReceiver<usize>,
+}
+
+#[cfg(feature = "sql")]
+async fn observed_window(fail_at: Option<usize>) -> Result<ObservedWindow> {
+    use crate::execution::context::SessionContext;
+    use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
+    use datafusion_expr::{ColumnarValue, Volatility, create_udf};
+    use datafusion_physical_expr::ScalarFunctionExpr;
+
+    let (mut pipeline, scans) = observed_pipeline(fail_at)?;
+    let input_schema = Arc::clone(pipeline.source.schema());
+    let ctx = SessionContext::new();
+    let mem = Arc::new(MemTable::try_new(Arc::clone(&input_schema), vec![vec![]])?);
+    ctx.register_table("t", mem)?;
+    let sql =
+        "SELECT id, ROW_NUMBER() OVER (PARTITION BY id % 4 ORDER BY id) AS rn FROM t";
+    let logical = ctx.sql(sql).await?.into_optimized_plan()?;
+    let win_node = match &logical {
+        LogicalPlan::Projection(p) => match p.input.as_ref() {
+            LogicalPlan::Window(w) => w,
+            other => panic!("unexpected plan: {other:?}"),
+        },
+        LogicalPlan::Window(w) => w,
+        other => panic!("unexpected plan: {other:?}"),
+    };
+    let mut sink = WindowSink::try_new_with_context(
+        win_node,
+        &input_schema,
+        &ctx.state(),
+        &PhysicalPlanningContext::default(),
+    )?
+    .expect("valid window sink");
+    let win_schema = Arc::clone(sink.schema());
+    let (entered, finalizing) = mpsc::unbounded_channel();
+    let resume = Arc::new(Semaphore::new(0));
+    sink.finalize_gate = Some(FinalizeGate {
+        entered,
+        resume: Arc::clone(&resume),
+    });
+
+    let rn_col_index = input_schema.fields().len();
+    let (started, results) = mpsc::unbounded_channel();
+    let observe = create_udf(
+        "observe_window",
+        vec![DataType::UInt64],
+        DataType::UInt64,
+        Volatility::Volatile,
+        Arc::new(move |args| {
+            let ColumnarValue::Array(rns) = &args[0] else {
+                unreachable!()
+            };
+            started.send(rns.len()).unwrap();
+            Ok(ColumnarValue::Array(Arc::clone(rns)))
+        }),
+    );
+    let observe_expr = Arc::new(ScalarFunctionExpr::try_new(
+        Arc::new(observe),
+        vec![Arc::new(Column::new(
+            win_schema.field(rn_col_index).name(),
+            rn_col_index,
+        ))],
+        &win_schema,
+        Arc::default(),
+    )?);
+    let projector = ProjectionExprs::new([ProjectionExpr::new(observe_expr, "rn")])
+        .make_projector(&win_schema)?;
+    let result_schema = Arc::clone(projector.output_schema());
+    pipeline.sink = Sink::Window {
+        sink,
+        result_operators: vec![Operator::Projection(projector)],
+        post_sort: None,
+    };
+    pipeline.sink_capacity = AGGREGATE_RESULT_CAPACITY;
+    Ok(ObservedWindow {
+        plan: MorselExec::new(pipeline, result_schema),
+        scans,
+        finalizing,
+        resume,
+        results,
+    })
+}
+
+#[cfg(feature = "sql")]
+#[tokio::test]
+async fn window_result_waits_for_finalization_and_cleans_up() -> Result<()> {
+    let ObservedWindow {
+        plan,
+        mut scans,
+        mut finalizing,
+        resume,
+        mut results,
+    } = observed_window(None).await?;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+    let ctx = task_with_pool_and_batch_size(Arc::clone(&pool), 4)?;
+    let pipeline = Arc::downgrade(&plan.pipeline);
+    let mut stream = plan.execute(0, ctx)?;
+    assert!(futures::poll!(stream.next()).is_pending());
+    assert_eq!(
+        timeout(DEADLINE, finalizing.recv()).await.unwrap(),
+        Some(())
+    );
+    let seen = observe_n(&mut scans, INPUT_BATCHES).await;
+    assert_eq!(seen.len(), INPUT_BATCHES);
+    assert_eq!(
+        results.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty),
+        "window result pipeline started before finalization"
+    );
+    assert!(pool.reserved() > 0);
+
+    resume.add_permits(1);
+    let mut total_rows = 0;
+    while let Some(batch) = timeout(DEADLINE, stream.next()).await.unwrap() {
+        let batch = batch?;
+        assert!(batch.num_rows() <= 4);
+        total_rows += batch.num_rows();
+    }
+    assert_eq!(total_rows, INPUT_BATCHES);
+    assert_eq!(
+        plan.metrics()
+            .and_then(|m| m.sum_by_name("window_finalizations"))
+            .map_or(0, |v| v.as_usize()),
+        1
+    );
+    drop(stream);
+    drop(plan);
+    assert_workers_stopped(&pipeline).await;
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+#[cfg(feature = "sql")]
+#[tokio::test]
+async fn dropping_window_before_finalization_never_starts_result_and_frees_memory()
+-> Result<()> {
+    let ObservedWindow {
+        plan,
+        mut finalizing,
+        mut results,
+        scans: _scans,
+        ..
+    } = observed_window(None).await?;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+    let ctx = task_with_pool_and_batch_size(Arc::clone(&pool), 4)?;
+    let pipeline = Arc::downgrade(&plan.pipeline);
+    let mut stream = plan.execute(0, ctx)?;
+    assert!(futures::poll!(stream.next()).is_pending());
+    assert_eq!(
+        timeout(DEADLINE, finalizing.recv()).await.unwrap(),
+        Some(())
+    );
+    drop(stream);
+    assert_eq!(
+        plan.metrics()
+            .and_then(|m| m.sum_by_name("window_finalizations"))
+            .map_or(0, |v| v.as_usize()),
+        0
+    );
+    drop(plan);
+    assert_workers_stopped(&pipeline).await;
+    assert_eq!(pool.reserved(), 0);
+    assert_eq!(
+        finalizing.try_recv(),
+        Err(mpsc::error::TryRecvError::Disconnected)
+    );
+    assert_eq!(
+        results.try_recv(),
+        Err(mpsc::error::TryRecvError::Disconnected)
+    );
+    Ok(())
+}
+
+#[cfg(feature = "sql")]
+#[tokio::test]
+async fn window_worker_error_skips_finalization_and_frees_memory() -> Result<()> {
+    let ObservedWindow {
+        plan,
+        mut finalizing,
+        mut results,
+        scans: _scans,
+        ..
+    } = observed_window(Some(3)).await?;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+    let ctx = task_with_pool_and_batch_size(Arc::clone(&pool), 4)?;
+    let pipeline = Arc::downgrade(&plan.pipeline);
+    let mut stream = plan.execute(0, ctx)?;
+    let error = timeout(DEADLINE, stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(error.to_string().contains("test morsel failure"), "{error}");
+    assert!(timeout(DEADLINE, stream.next()).await.unwrap().is_none());
+    assert_eq!(pool.reserved(), 0);
+    assert_eq!(
+        plan.metrics()
+            .and_then(|m| m.sum_by_name("window_finalizations"))
+            .map_or(0, |v| v.as_usize()),
+        0
+    );
+    drop(stream);
+    drop(plan);
+    assert_workers_stopped(&pipeline).await;
+    assert_eq!(
+        finalizing.try_recv(),
+        Err(mpsc::error::TryRecvError::Disconnected)
+    );
+    assert_eq!(
+        results.try_recv(),
+        Err(mpsc::error::TryRecvError::Disconnected)
+    );
+    Ok(())
+}
+
+#[cfg(feature = "sql")]
+#[tokio::test]
+async fn window_out_of_core_paths_hit_ingest_recursive_split_and_sorted_fallback()
+-> Result<()> {
+    use crate::execution::SessionStateBuilder;
+    use crate::execution::context::SessionContext;
+    use arrow::array::{Int64Array, StringArray};
+    use datafusion_common::hash_utils::{RandomState, create_hashes};
+    use datafusion_execution::config::SessionConfig;
+    use datafusion_execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
+    use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion_physical_plan::collect;
+
+    const GROUP_HASH_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
+    let rs = RandomState::with_seed(GROUP_HASH_SEED);
+
+    let mine_keys = |count: usize, collide_l1: bool| -> Result<Vec<i64>> {
+        let mut out = Vec::with_capacity(count);
+        let mut base = 0i64;
+        let mut hashes = vec![0u64; 8192];
+        while out.len() < count {
+            let cands: Vec<i64> = (base..base + 8192).collect();
+            let arr: arrow::array::ArrayRef = Arc::new(Int64Array::from(cands.clone()));
+            hashes.fill(0);
+            create_hashes(&[arr], &rs, &mut hashes)?;
+            for (i, &h) in hashes.iter().enumerate() {
+                let matched = if collide_l1 {
+                    (h >> 47).trailing_zeros() >= 10
+                } else {
+                    (h >> 51).trailing_zeros() >= 6
+                };
+                if matched {
+                    out.push(cands[i]);
+                    if out.len() >= count {
+                        break;
+                    }
+                }
+            }
+            base += 8192;
+        }
+        Ok(out)
+    };
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, true),
+        Field::new("o", DataType::Int64, false),
+        Field::new("pad", DataType::Utf8, false),
+    ]));
+    let pad_str = "x".repeat(160);
+
+    let make_table = |keys: &[i64]| -> Result<Arc<MemTable>> {
+        let mut batches = Vec::new();
+        for rep in 0..3i64 {
+            for chunk in keys.chunks(256) {
+                let mut ks = Vec::with_capacity(chunk.len());
+                let mut os = Vec::with_capacity(chunk.len());
+                let mut pads = Vec::with_capacity(chunk.len());
+                for (j, &k) in chunk.iter().enumerate() {
+                    ks.push(Some(k));
+                    os.push((j as i64 * 17 + rep * 7) % 1000);
+                    pads.push(format!("{pad_str}_{rep}_{j:04}"));
+                }
+                batches.push(RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int64Array::from(ks)),
+                        Arc::new(Int64Array::from(os)),
+                        Arc::new(StringArray::from(pads)),
+                    ],
+                )?);
+            }
+        }
+        Ok(Arc::new(MemTable::try_new(
+            Arc::clone(&schema),
+            vec![batches],
+        )?))
+    };
+
+    let run_query = |table: Arc<MemTable>| async move {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256 * 1024));
+        let mut config = SessionConfig::new()
+            .with_target_partitions(2)
+            .with_batch_size(256);
+        config.options_mut().execution.morsel_mode = MorselMode::Required;
+        config.options_mut().execution.sort_spill_reservation_bytes = 32 * 1024;
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool))
+            .with_disk_manager_builder(
+                DiskManagerBuilder::default().with_mode(DiskManagerMode::OsTmpDirectory),
+            )
+            .build_arc()?;
+        let state = SessionStateBuilder::new_with_default_features()
+            .with_config(config)
+            .with_runtime_env(runtime)
+            .with_query_planner(Arc::new(MorselQueryPlanner::new(
+                NonZeroUsize::new(2).unwrap(),
+            )))
+            .build();
+        let ctx = SessionContext::new_with_state(state);
+        ctx.register_table("t", table)?;
+        let plan = ctx
+            .sql(
+                "SELECT k, o, pad, ROW_NUMBER() OVER (PARTITION BY k ORDER BY o, pad) AS rn FROM t",
+            )
+            .await?
+            .create_physical_plan()
+            .await?;
+        let batches = collect(plan, ctx.task_ctx()).await?;
+        assert!(!batches.is_empty());
+        assert_eq!(pool.reserved(), 0);
+        Ok::<_, datafusion_common::DataFusionError>(())
+    };
+
+    // Case 1: L0-colliding, L1-spread keys -> hits ingestion spill + recursive radix split.
+    let ingest_before = window::TEST_INGEST_SPILL_COUNT.load(Ordering::Relaxed);
+    let split_before = window::TEST_RECURSIVE_SPLIT_COUNT.load(Ordering::Relaxed);
+    let l0_keys = mine_keys(1_500, false)?;
+    run_query(make_table(&l0_keys)?).await?;
+    assert!(
+        window::TEST_INGEST_SPILL_COUNT.load(Ordering::Relaxed) > ingest_before,
+        "expected ingestion-time spill in WindowPartitionStore::push_permuted_batch"
+    );
+    assert!(
+        window::TEST_RECURSIVE_SPLIT_COUNT.load(Ordering::Relaxed) > split_before,
+        "expected recursive radix split in finalize_spilled_partition"
+    );
+
+    // Case 2: L0+L1 colliding keys -> hits ingestion spill + finalize_sorted_spill_fallback.
+    let ingest_before2 = window::TEST_INGEST_SPILL_COUNT.load(Ordering::Relaxed);
+    let fallback_before = window::TEST_SORTED_FALLBACK_COUNT.load(Ordering::Relaxed);
+    let l01_keys = mine_keys(1_024, true)?;
+    run_query(make_table(&l01_keys)?).await?;
+    assert!(
+        window::TEST_INGEST_SPILL_COUNT.load(Ordering::Relaxed) > ingest_before2,
+        "expected ingestion-time spill for L0+L1 colliding keys"
+    );
+    assert!(
+        window::TEST_SORTED_FALLBACK_COUNT.load(Ordering::Relaxed) > fallback_before,
+        "expected finalize_sorted_spill_fallback for L0+L1 colliding keys"
+    );
+
+    Ok(())
+}

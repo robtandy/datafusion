@@ -74,6 +74,7 @@ mod radix_agg;
 mod radix_join;
 mod sort;
 mod spill;
+mod window;
 
 #[cfg(feature = "parquet")]
 use adaptive_filter::CompiledFilter;
@@ -114,6 +115,7 @@ use sort::{
     TopNState,
 };
 use spill::SpillContext;
+use window::{FinalizedWindow, WindowSink, WindowState};
 #[cfg(test)]
 mod tests;
 
@@ -152,6 +154,7 @@ fn sink_result_capacity(sink: &Sink, workers: NonZeroUsize) -> usize {
         Sink::Count { .. } => COUNT_RESULT_CAPACITY,
         Sink::GroupCount { .. } => GROUP_COUNT_RESULT_CAPACITY,
         Sink::Aggregate { .. }
+        | Sink::Window { .. }
         | Sink::LimitedDistinct { .. }
         | Sink::LimitedAggregate { .. } => AGGREGATE_RESULT_CAPACITY,
         Sink::TopN { .. } => TOPN_RESULT_CAPACITY,
@@ -1368,6 +1371,11 @@ enum Sink {
         result_operators: Vec<Operator>,
         post_sort: Option<PostSort>,
     },
+    Window {
+        sink: WindowSink,
+        result_operators: Vec<Operator>,
+        post_sort: Option<PostSort>,
+    },
     LimitedDistinct {
         sink: LimitedDistinctSink,
         result_operators: Vec<Operator>,
@@ -1414,6 +1422,9 @@ impl Sink {
             } | Self::Aggregate {
                 post_sort: None,
                 ..
+            } | Self::Window {
+                post_sort: None,
+                ..
             }
         )
     }
@@ -1422,7 +1433,8 @@ impl Sink {
         match self {
             Self::Count { post_sort, .. }
             | Self::GroupCount { post_sort, .. }
-            | Self::Aggregate { post_sort, .. } => {
+            | Self::Aggregate { post_sort, .. }
+            | Self::Window { post_sort, .. } => {
                 *post_sort = Some(ps);
             }
             _ => unreachable!("can_attach_post_sort checked before attach_post_sort"),
@@ -1442,6 +1454,11 @@ impl Sink {
                 ..
             }
             | Self::Aggregate {
+                result_operators,
+                post_sort,
+                ..
+            }
+            | Self::Window {
                 result_operators,
                 post_sort,
                 ..
@@ -1507,6 +1524,10 @@ impl Sink {
             | Self::Aggregate {
                 post_sort: Some(ps),
                 ..
+            }
+            | Self::Window {
+                post_sort: Some(ps),
+                ..
             } => Some(ps.ordering_and_result_ops()),
             Self::Result
             | Self::Count {
@@ -1516,6 +1537,9 @@ impl Sink {
                 post_sort: None, ..
             }
             | Self::Aggregate {
+                post_sort: None, ..
+            }
+            | Self::Window {
                 post_sort: None, ..
             }
             | Self::Limit { .. }
@@ -1643,6 +1667,7 @@ enum WorkerSink {
     Count(CountState),
     GroupCount(Box<GroupCountState>),
     Aggregate(Box<AggregateState>),
+    Window(Box<WindowState>),
     LimitedDistinct(Box<LimitedDistinctWorkerState>),
     LimitedAggregate(Box<LimitedAggregateWorkerState>),
     TopN(Box<TopNState>),
@@ -1664,6 +1689,7 @@ enum WorkerState {
     Count(CountState),
     GroupCount(Box<GroupCountState>),
     Aggregate(Box<AggregateState>),
+    Window(Box<WindowState>),
     LimitedAggregate(Box<LimitedAggregateWorkerState>),
     SortedRuns(Vec<SortedRun>),
     HashJoinBuild(Box<HashJoinBuildState>),
@@ -1734,6 +1760,7 @@ struct BuildEmissionTargets<'a> {
     combined_count: Option<&'a mut CountState>,
     combined_group: Option<&'a mut Option<GroupCountState>>,
     combined_agg: Option<&'a mut Option<AggregateState>>,
+    combined_window: Option<&'a mut Option<WindowState>>,
     combined_limited_agg: Option<&'a mut Option<LimitedAggregateCombiner>>,
     shared_limited_distinct: Option<&'a Arc<SharedLimitedDistinct>>,
     shared_frozen_groups: Option<&'a Arc<SharedFrozenGroups>>,
@@ -2007,6 +2034,11 @@ impl Pipeline {
                     return Ok(TreeNodeRecursion::Stop);
                 }
             }
+            Sink::Window { sink, .. } => {
+                if sink.apply_expressions(f)? == TreeNodeRecursion::Stop {
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+            }
             Sink::LimitedDistinct { sink, .. } => {
                 if sink.apply_expressions(f)? == TreeNodeRecursion::Stop {
                     return Ok(TreeNodeRecursion::Stop);
@@ -2050,6 +2082,11 @@ impl Pipeline {
                 ..
             }
             | Sink::Aggregate {
+                result_operators,
+                post_sort,
+                ..
+            }
+            | Sink::Window {
                 result_operators,
                 post_sort,
                 ..
@@ -2230,6 +2267,12 @@ impl Pipeline {
                     .expect("aggregate reservation")
                     .into_spillable_reservation();
                 WorkerSink::Aggregate(Box::new(sink.new_state_with_spill(res, spill)?))
+            }
+            Sink::Window { sink, .. } => {
+                let (res, spill) = sink_memory
+                    .expect("window reservation")
+                    .into_spillable_reservation();
+                WorkerSink::Window(Box::new(sink.new_state_with_spill(res, spill)))
             }
             Sink::LimitedDistinct { sink, .. } => {
                 let (shared, res) = sink_memory
@@ -2892,6 +2935,10 @@ impl Pipeline {
                 local.add_view_spillable(&view, tx)?;
                 Ok(true)
             }),
+            WorkerSink::Window(local) => worker.process(|| {
+                local.add_view_spillable(view, tx)?;
+                Ok(true)
+            }),
             WorkerSink::LimitedDistinct(local) => {
                 worker.process(|| local.add_view(&view, tx))
             }
@@ -3122,6 +3169,14 @@ impl Pipeline {
                 }
                 Ok(true)
             }),
+            WorkerSink::Window(local) => worker.process(|| {
+                let view =
+                    apply_operators_view_with_filters(&self.operators, view, filters)?;
+                if !view.is_empty() {
+                    local.add_view_spillable(view, tx)?;
+                }
+                Ok(true)
+            }),
             WorkerSink::LimitedDistinct(local) => worker.process(|| {
                 let view =
                     apply_operators_view_with_filters(&self.operators, view, filters)?;
@@ -3196,6 +3251,7 @@ impl Pipeline {
             WorkerSink::Count(local) => return Ok(WorkerState::Count(local)),
             WorkerSink::GroupCount(local) => return Ok(WorkerState::GroupCount(local)),
             WorkerSink::Aggregate(local) => return Ok(WorkerState::Aggregate(local)),
+            WorkerSink::Window(local) => return Ok(WorkerState::Window(local)),
             WorkerSink::LimitedDistinct(_) => return Ok(WorkerState::None),
             WorkerSink::LimitedAggregate(local) => {
                 return Ok(WorkerState::LimitedAggregate(local));
@@ -3702,6 +3758,13 @@ impl Pipeline {
                     Ok(!tx.is_closed())
                 }
             }
+            WorkerState::Window(local) => {
+                if let Some(Some(combined)) = targets.combined_window.as_deref_mut() {
+                    combined.merge(*local, tx)
+                } else {
+                    Ok(!tx.is_closed())
+                }
+            }
             WorkerState::LimitedAggregate(local) => {
                 if let Some(Some(combined)) = targets.combined_limited_agg.as_deref_mut()
                 {
@@ -3755,11 +3818,15 @@ impl Pipeline {
             ))
         } else if matches!(
             self.sink,
-            Sink::Aggregate { .. } | Sink::GroupCount { .. } | Sink::TopN { .. }
+            Sink::Aggregate { .. }
+                | Sink::Window { .. }
+                | Sink::GroupCount { .. }
+                | Sink::TopN { .. }
         ) {
             let consumer_name = match self.sink {
                 Sink::GroupCount { .. } => "MorselGroupCount",
                 Sink::TopN { .. } => "MorselTopN",
+                Sink::Window { .. } => "MorselWindow",
                 _ => "MorselAggregate",
             };
             let res = MemoryConsumer::new(consumer_name)
@@ -5239,6 +5306,7 @@ impl Pipeline {
                 combined_count: None,
                 combined_group: None,
                 combined_agg: None,
+                combined_window: None,
                 combined_limited_agg: None,
                 shared_limited_distinct: None,
                 shared_frozen_groups: None,
@@ -5329,7 +5397,8 @@ impl Pipeline {
         match &self.sink {
             Sink::Count { post_sort, .. }
             | Sink::GroupCount { post_sort, .. }
-            | Sink::Aggregate { post_sort, .. } => post_sort.as_ref(),
+            | Sink::Aggregate { post_sort, .. }
+            | Sink::Window { post_sort, .. } => post_sort.as_ref(),
             Sink::Result
             | Sink::TopN { .. }
             | Sink::Sort { .. }
@@ -5445,10 +5514,13 @@ impl Pipeline {
             FinalizedAggOutput::Count(_) => false,
             FinalizedAggOutput::GroupCount(f) => f.has_spilled(),
             FinalizedAggOutput::Aggregate(f) => f.has_spilled(),
+            FinalizedAggOutput::Window(f) => f.has_spilled(),
         };
         let sort_workers = match &finalized_agg {
             FinalizedAggOutput::Count(_) => 1,
-            FinalizedAggOutput::GroupCount(_) | FinalizedAggOutput::Aggregate(_) => {
+            FinalizedAggOutput::GroupCount(_)
+            | FinalizedAggOutput::Aggregate(_)
+            | FinalizedAggOutput::Window(_) => {
                 if agg_spilled {
                     1
                 } else {
@@ -5491,6 +5563,18 @@ impl Pipeline {
                             .await?;
                     }
                     FinalizedAggOutput::Aggregate(finalized) => {
+                        finalized
+                            .emit(
+                                ResultOpsRef::Pipeline(Arc::clone(&pipeline)),
+                                agg_workers,
+                                batch_size,
+                                &pool,
+                                agg_tx,
+                                None,
+                            )
+                            .await?;
+                    }
+                    FinalizedAggOutput::Window(finalized) => {
                         finalized
                             .emit(
                                 ResultOpsRef::Pipeline(Arc::clone(&pipeline)),
@@ -6013,6 +6097,9 @@ impl Pipeline {
             Sink::Aggregate { sink, .. } => sink
                 .partial_schema()
                 .and_then(|s| SpillContext::try_new(context, metrics, Arc::clone(s))),
+            Sink::Window { sink, .. } => {
+                SpillContext::try_new(context, metrics, Arc::clone(sink.input_schema()))
+            }
             Sink::LimitedDistinct { sink, .. } => {
                 SpillContext::try_new(context, metrics, sink.partial_schema())
             }
@@ -6032,6 +6119,11 @@ impl Pipeline {
             ),
             Sink::Aggregate { .. } => Some(
                 MemoryConsumer::new("MorselAggregate")
+                    .with_can_spill(sink_spill.is_some())
+                    .register(context.memory_pool()),
+            ),
+            Sink::Window { .. } => Some(
+                MemoryConsumer::new("MorselWindow")
                     .with_can_spill(sink_spill.is_some())
                     .register(context.memory_pool()),
             ),
@@ -6076,6 +6168,15 @@ impl Pipeline {
                     .with_can_spill(sink_spill.is_some())
                     .register(context.memory_pool());
                 Some(sink.new_state_with_spill(res, sink_spill.clone())?)
+            }
+            _ => None,
+        };
+        let mut combined_window = match &self.sink {
+            Sink::Window { sink, .. } => {
+                let res = MemoryConsumer::new("MorselWindow")
+                    .with_can_spill(sink_spill.is_some())
+                    .register(context.memory_pool());
+                Some(sink.new_state_with_spill(res, sink_spill.clone()))
             }
             _ => None,
         };
@@ -6202,10 +6303,13 @@ impl Pipeline {
                     ))
                 } else if matches!(
                     self.sink,
-                    Sink::Aggregate { .. } | Sink::GroupCount { .. }
+                    Sink::Aggregate { .. }
+                        | Sink::Window { .. }
+                        | Sink::GroupCount { .. }
                 ) {
                     let consumer_name = match self.sink {
                         Sink::GroupCount { .. } => "MorselGroupCount",
+                        Sink::Window { .. } => "MorselWindow",
                         _ => "MorselAggregate",
                     };
                     let res = MemoryConsumer::new(consumer_name)
@@ -6278,6 +6382,13 @@ impl Pipeline {
                         WorkerState::Aggregate(local) => {
                             if let Some(combined) = combined_agg.as_mut()
                                 && !combined.merge_from(*local, &cancel_tx).await?
+                            {
+                                return Ok(());
+                            }
+                        }
+                        WorkerState::Window(local) => {
+                            if let Some(combined) = combined_window.as_mut()
+                                && !combined.merge(*local, &cancel_tx)?
                             {
                                 return Ok(());
                             }
@@ -6461,6 +6572,7 @@ impl Pipeline {
                         }
                         drop(combined_group);
                         drop(combined_agg);
+                        drop(combined_window);
                         drop(combined_limited_agg);
                         drop(sorted_runs);
                         abort_and_drain(&mut tasks).await;
@@ -6476,6 +6588,7 @@ impl Pipeline {
                         }
                         drop(combined_group);
                         drop(combined_agg);
+                        drop(combined_window);
                         drop(combined_limited_agg);
                         drop(sorted_runs);
                         abort_and_drain(&mut tasks).await;
@@ -6494,6 +6607,7 @@ impl Pipeline {
                                 }
                                 drop(combined_group);
                                 drop(combined_agg);
+                                drop(combined_window);
                                 drop(combined_limited_agg);
                                 drop(sorted_runs);
                                 abort_and_drain(&mut tasks).await;
@@ -6509,6 +6623,7 @@ impl Pipeline {
                                 }
                                 drop(combined_group);
                                 drop(combined_agg);
+                                drop(combined_window);
                                 drop(combined_limited_agg);
                                 drop(sorted_runs);
                                 abort_and_drain(&mut tasks).await;
@@ -6524,6 +6639,7 @@ impl Pipeline {
                                 }
                                 drop(combined_group);
                                 drop(combined_agg);
+                                drop(combined_window);
                                 drop(combined_limited_agg);
                                 drop(sorted_runs);
                                 abort_and_drain(&mut tasks).await;
@@ -6550,6 +6666,7 @@ impl Pipeline {
                         }
                         drop(combined_group);
                         drop(combined_agg);
+                        drop(combined_window);
                         drop(combined_limited_agg);
                         drop(sorted_runs);
                         abort_and_drain(&mut tasks).await;
@@ -6565,6 +6682,7 @@ impl Pipeline {
                         }
                         drop(combined_group);
                         drop(combined_agg);
+                        drop(combined_window);
                         drop(combined_limited_agg);
                         drop(sorted_runs);
                         abort_and_drain(&mut tasks).await;
@@ -6580,6 +6698,7 @@ impl Pipeline {
                         }
                         drop(combined_group);
                         drop(combined_agg);
+                        drop(combined_window);
                         drop(combined_limited_agg);
                         drop(sorted_runs);
                         abort_and_drain(&mut tasks).await;
@@ -6599,6 +6718,7 @@ impl Pipeline {
                             }
                             drop(combined_group);
                             drop(combined_agg);
+                            drop(combined_window);
                             drop(combined_limited_agg);
                             drop(sorted_runs);
                             abort_and_drain(&mut tasks).await;
@@ -6619,6 +6739,7 @@ impl Pipeline {
                                     }
                                     drop(combined_group);
                                     drop(combined_agg);
+                                    drop(combined_window);
                                     drop(combined_limited_agg);
                                     drop(sorted_runs);
                                     abort_and_drain(&mut tasks).await;
@@ -6634,6 +6755,7 @@ impl Pipeline {
                                     }
                                     drop(combined_group);
                                     drop(combined_agg);
+                                    drop(combined_window);
                                     drop(combined_limited_agg);
                                     drop(sorted_runs);
                                     abort_and_drain(&mut tasks).await;
@@ -6656,6 +6778,7 @@ impl Pipeline {
                                     }
                                     drop(combined_group);
                                     drop(combined_agg);
+                                    drop(combined_window);
                                     drop(combined_limited_agg);
                                     drop(sorted_runs);
                                     abort_and_drain(&mut tasks).await;
@@ -6671,6 +6794,46 @@ impl Pipeline {
                                     }
                                     drop(combined_group);
                                     drop(combined_agg);
+                                    drop(combined_window);
+                                    drop(combined_limited_agg);
+                                    drop(sorted_runs);
+                                    abort_and_drain(&mut tasks).await;
+                                    cancel_union_runner(&mut union_runner).await;
+                                    drop(sink_reservation);
+                                    drop(shared_sort_memory);
+                                    drop(finalized_tables);
+                                    return Err(err);
+                                }
+                            }
+                        }
+                    }
+                    WorkerState::Window(local) => {
+                        if let Some(combined) = combined_window.as_mut() {
+                            match combined.merge(*local, &cancel_tx) {
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    if let Some(n) = &union_stop_notify {
+                                        n.notify_waiters();
+                                    }
+                                    drop(combined_group);
+                                    drop(combined_agg);
+                                    drop(combined_window);
+                                    drop(combined_limited_agg);
+                                    drop(sorted_runs);
+                                    abort_and_drain(&mut tasks).await;
+                                    cancel_union_runner(&mut union_runner).await;
+                                    drop(sink_reservation);
+                                    drop(shared_sort_memory);
+                                    drop(finalized_tables);
+                                    return Ok(());
+                                }
+                                Err(err) => {
+                                    if let Some(n) = &union_stop_notify {
+                                        n.notify_waiters();
+                                    }
+                                    drop(combined_group);
+                                    drop(combined_agg);
+                                    drop(combined_window);
                                     drop(combined_limited_agg);
                                     drop(sorted_runs);
                                     abort_and_drain(&mut tasks).await;
@@ -6693,6 +6856,7 @@ impl Pipeline {
                                     }
                                     drop(combined_group);
                                     drop(combined_agg);
+                                    drop(combined_window);
                                     drop(combined_limited_agg);
                                     drop(sorted_runs);
                                     abort_and_drain(&mut tasks).await;
@@ -6708,6 +6872,7 @@ impl Pipeline {
                                     }
                                     drop(combined_group);
                                     drop(combined_agg);
+                                    drop(combined_window);
                                     drop(combined_limited_agg);
                                     drop(sorted_runs);
                                     abort_and_drain(&mut tasks).await;
@@ -6752,6 +6917,7 @@ impl Pipeline {
                             Ok(Err(err)) => {
                                 drop(combined_group);
                                 drop(combined_agg);
+                                drop(combined_window);
                                 drop(combined_limited_agg);
                                 drop(sorted_runs);
                                 runner.cancel_and_drain().await;
@@ -6763,6 +6929,7 @@ impl Pipeline {
                             Err(err) if err.is_panic() => {
                                 drop(combined_group);
                                 drop(combined_agg);
+                                drop(combined_window);
                                 drop(combined_limited_agg);
                                 drop(sorted_runs);
                                 runner.cancel_and_drain().await;
@@ -6774,6 +6941,7 @@ impl Pipeline {
                             Err(err) => {
                                 drop(combined_group);
                                 drop(combined_agg);
+                                drop(combined_window);
                                 drop(combined_limited_agg);
                                 drop(sorted_runs);
                                 runner.cancel_and_drain().await;
@@ -6803,6 +6971,7 @@ impl Pipeline {
                 combined_count: Some(&mut combined_count),
                 combined_group: Some(&mut combined_group),
                 combined_agg: Some(&mut combined_agg),
+                combined_window: Some(&mut combined_window),
                 combined_limited_agg: Some(&mut combined_limited_agg),
                 shared_limited_distinct: shared_limited_distinct.as_ref(),
                 shared_frozen_groups: shared_frozen_groups.as_ref(),
@@ -6831,6 +7000,7 @@ impl Pipeline {
                 Ok(false) => {
                     drop(combined_group);
                     drop(combined_agg);
+                    drop(combined_window);
                     drop(sorted_runs);
                     drop(sink_reservation);
                     drop(shared_sort_memory);
@@ -6840,6 +7010,7 @@ impl Pipeline {
                 Err(err) => {
                     drop(combined_group);
                     drop(combined_agg);
+                    drop(combined_window);
                     drop(sorted_runs);
                     drop(sink_reservation);
                     drop(shared_sort_memory);
@@ -6965,6 +7136,47 @@ impl Pipeline {
                         if post_sort.is_some() {
                             self.run_post_sort_stage(
                                 FinalizedAggOutput::Aggregate(Box::new(finalized)),
+                                output.batch_size,
+                                context,
+                                metrics,
+                                tx,
+                                measurement,
+                            )
+                            .await?;
+                        } else {
+                            finalized
+                                .emit(
+                                    ResultOpsRef::Pipeline(Arc::clone(&self)),
+                                    self.workers.get(),
+                                    output.batch_size,
+                                    context.memory_pool(),
+                                    tx,
+                                    measurement.cloned(),
+                                )
+                                .await?;
+                        }
+                    }
+                }
+            }
+            Sink::Window {
+                sink, post_sort, ..
+            } => {
+                if !tx.is_closed() && !cancel_tx.is_closed() {
+                    #[cfg(test)]
+                    if let Some(gate) = &sink.finalize_gate {
+                        gate.wait().await;
+                    }
+                    if !tx.is_closed()
+                        && !cancel_tx.is_closed()
+                        && let Some(combined) = combined_window.take()
+                    {
+                        let finalized = sink.finalize(combined);
+                        MetricBuilder::new(metrics)
+                            .counter("window_finalizations", 0)
+                            .add(1);
+                        if post_sort.is_some() {
+                            self.run_post_sort_stage(
+                                FinalizedAggOutput::Window(Box::new(finalized)),
                                 output.batch_size,
                                 context,
                                 metrics,
@@ -7190,6 +7402,7 @@ enum FinalizedAggOutput {
     Count(FinalizedCount),
     GroupCount(Box<FinalizedGroupCounts>),
     Aggregate(Box<FinalizedAggregate>),
+    Window(Box<FinalizedWindow>),
 }
 
 struct PipelineRun {
@@ -7256,6 +7469,7 @@ impl MorselExec {
                 Sink::Count { .. }
                 | Sink::GroupCount { .. }
                 | Sink::Aggregate { .. }
+                | Sink::Window { .. }
                 | Sink::LimitedDistinct { .. }
                 | Sink::LimitedAggregate { .. }
                 | Sink::TopN { .. }
@@ -7408,6 +7622,19 @@ fn display_pipeline_body(
             write!(f, " -> ")?;
             sink.display_summary(f)?;
             write!(f, "; FinalizedAggregateSource")?;
+            display_operators(result_operators, f)?;
+            if let Some(ps) = post_sort {
+                ps.display_summary(f)?;
+            }
+        }
+        Sink::Window {
+            sink,
+            result_operators,
+            post_sort,
+        } => {
+            write!(f, " -> ")?;
+            sink.display_summary(f)?;
+            write!(f, "; FinalizedWindowSource")?;
             display_operators(result_operators, f)?;
             if let Some(ps) = post_sort {
                 ps.display_summary(f)?;

@@ -78,6 +78,11 @@ enum ExactNode {
         aggr_expr: Vec<Expr>,
         output_types: Vec<(DataType, bool)>,
     },
+    Window {
+        input: ExactId,
+        window_expr: Vec<Expr>,
+        output_types: Vec<(DataType, bool)>,
+    },
     DistinctAll {
         input: ExactId,
     },
@@ -269,6 +274,11 @@ fn for_each_plan_expr<'plan>(plan: &'plan LogicalPlan, mut f: impl FnMut(&'plan 
                 f(e);
             }
             for e in &agg.aggr_expr {
+                f(e);
+            }
+        }
+        LogicalPlan::Window(window) => {
+            for e in &window.window_expr {
                 f(e);
             }
         }
@@ -662,6 +672,26 @@ impl<'plan> Analyzer<'plan> {
                     group_expr,
                     aggr_expr,
                     output_types: schema_types(&agg.schema),
+                });
+                NodeAnalysis {
+                    exact_id,
+                    has_blocking: true,
+                    has_join: child.has_join,
+                    join_rel: None,
+                }
+            }
+            LogicalPlan::Window(window) => {
+                let child = self.analyze_plan(&window.input)?;
+                let mut window_expr = Vec::with_capacity(window.window_expr.len());
+                for e in &window.window_expr {
+                    window_expr.push(
+                        self.canonicalize_expr_with_schema(e, window.input.schema())?,
+                    );
+                }
+                let exact_id = self.intern_exact(ExactNode::Window {
+                    input: child.exact_id,
+                    window_expr,
+                    output_types: schema_types(&window.schema),
                 });
                 NodeAnalysis {
                     exact_id,
@@ -1311,6 +1341,9 @@ impl<'plan> RoundCounter<'plan> {
                     && under_filtered_outer_join;
                 self.walk(&agg.input, analyzer, already_selected, propagate, false);
             }
+            LogicalPlan::Window(window) => {
+                self.walk(&window.input, analyzer, already_selected, false, false);
+            }
             LogicalPlan::Distinct(Distinct::All(input)) => {
                 self.walk(
                     input,
@@ -1488,6 +1521,9 @@ impl<'plan> MaximalCollector<'_, 'plan> {
                     outer_join_siblings
                 };
                 self.walk(&agg.input, sibs, false);
+            }
+            LogicalPlan::Window(window) => {
+                self.walk(&window.input, &[], false);
             }
             LogicalPlan::Distinct(Distinct::All(input)) => {
                 self.walk(input, outer_join_siblings, false);

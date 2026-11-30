@@ -26,7 +26,7 @@ use datafusion_execution::memory_pool::MemoryLimit;
 use datafusion_expr::expr::physical_name;
 use datafusion_expr::logical_plan::{
     Aggregate, Distinct, EmptyRelation, Join, Limit, MaterializedCteId,
-    MaterializedCtePlan, Sort, TableScan, Union, Values,
+    MaterializedCtePlan, Sort, TableScan, Union, Values, Window,
 };
 use datafusion_expr::physical_planning_context::{
     PhysicalPlanningContext, ScalarSubqueryResults, SubqueryIndex,
@@ -71,6 +71,7 @@ use super::parquet::{
     bind_dag_dynamic_topn_filters,
 };
 use super::sort::{SortSink, TopNSink};
+use super::window::WindowSink;
 use super::{
     BoxFuture, Lowering, MemorySource, MorselExec, MorselQueryPlanner, Operator,
     Pipeline, PostSort, SideEstimate, Sink, Source, UnionSource, assign_join_build_ids,
@@ -1400,6 +1401,9 @@ impl DagBuilder<'_, '_> {
                 LogicalPlan::Aggregate(aggregate) => {
                     self.lower_aggregate_plan(aggregate, post_nodes).await
                 }
+                LogicalPlan::Window(window) => {
+                    self.lower_window_plan(window, post_nodes).await
+                }
                 LogicalPlan::Sort(sort) => {
                     self.lower_sort_plan(sort, 0, sort.fetch, post_nodes).await
                 }
@@ -2608,6 +2612,64 @@ impl DagBuilder<'_, '_> {
             source: open.source,
             operators: open.operators,
             sink,
+            schema: out_schema,
+            ordering: None,
+            estimate,
+        }))))
+    }
+
+    async fn lower_window_plan(
+        &mut self,
+        window: &Window,
+        post_nodes: Vec<&LogicalPlan>,
+    ) -> Result<std::result::Result<LoweredNode, String>> {
+        for expr in &window.window_expr {
+            if let Err(reason) = self.ensure_expr_scalar_subqueries(expr).await? {
+                return Ok(Err(reason));
+            }
+        }
+
+        let open = match self.lower_as_open(&window.input, false).await? {
+            Ok(v) => v,
+            Err(reason) => return Ok(Err(reason)),
+        };
+
+        let input_est = estimate_side_size(&open.source, &open.operators, &self.stages);
+        let sink = match WindowSink::try_new_with_context(
+            window,
+            &open.schema,
+            self.session,
+            &self.planning_ctx,
+        )? {
+            Ok(sink) => sink,
+            Err(reason) => return Ok(Err(reason)),
+        };
+
+        let (result_operators, out_schema) = match self
+            .lower_operators(post_nodes, Arc::clone(sink.schema()))
+            .await?
+        {
+            Ok(v) => v,
+            Err(reason) => return Ok(Err(reason)),
+        };
+
+        let extra_bytes = (input_est.mem_rows.unwrap_or(0) as u64)
+            .saturating_mul(window.window_expr.len() as u64)
+            .saturating_mul(8);
+        let estimate = SideEstimate {
+            is_empty: input_est.is_empty,
+            mem_rows: input_est.mem_rows,
+            approx_bytes: input_est.approx_bytes.saturating_add(extra_bytes),
+        };
+
+        Ok(Ok(LoweredNode::Blocking(Box::new(BlockingPipeline {
+            source: open.source,
+            operators: open.operators,
+            sink: Sink::Window {
+                sink,
+                result_operators,
+                post_sort: None,
+            },
             schema: out_schema,
             ordering: None,
             estimate,

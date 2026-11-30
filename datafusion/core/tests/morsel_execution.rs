@@ -91,7 +91,7 @@ async fn sql_mode_selects_the_planner_for_new_queries() -> Result<()> {
     let ctx = SessionContext::new();
     ctx.register_table("items", items(false)?)?;
     let scan = "SELECT id FROM items";
-    let unsupported = "SELECT id, ROW_NUMBER() OVER () FROM items";
+    let unsupported = "SELECT MEDIAN(id) FROM items";
     let before_set = ctx.sql(scan).await?;
     assert_ne!(physical(&ctx, scan).await?.name(), "MorselExec");
 
@@ -119,7 +119,7 @@ async fn sql_mode_selects_the_planner_for_new_queries() -> Result<()> {
     assert_eq!(physical(&ctx, count).await?.name(), "MorselExec");
     let err = physical(&ctx, unsupported).await.unwrap_err().to_string();
     assert!(
-        err.contains("morsel_mode=required") && err.contains("Window"),
+        err.contains("morsel_mode=required") && err.to_lowercase().contains("median"),
         "{err}"
     );
     assert!(
@@ -149,8 +149,8 @@ async fn explain_and_views_do_not_bypass_required_mode() -> Result<()> {
         .await?;
     for query in [
         "SELECT * FROM totals",
-        "SELECT id, ROW_NUMBER() OVER () FROM items",
-        "EXPLAIN SELECT id, ROW_NUMBER() OVER () FROM items",
+        "SELECT MEDIAN(id) FROM items",
+        "EXPLAIN SELECT MEDIAN(id) FROM items",
         "EXPLAIN FORMAT PGJSON SELECT * FROM totals",
         "EXPLAIN ANALYZE SELECT * FROM totals",
     ] {
@@ -253,7 +253,7 @@ async fn required_mode_checks_explicit_planners() -> Result<()> {
         .collect()
         .await?;
     assert_eq!(physical(&explicit, scan).await?.name(), "MorselExec");
-    let err = physical(&explicit, "SELECT id, ROW_NUMBER() OVER () FROM items")
+    let err = physical(&explicit, "SELECT MEDIAN(id) FROM items")
         .await
         .unwrap_err()
         .to_string();
@@ -520,7 +520,6 @@ async fn falls_back_to_the_default_planner_for_the_whole_query() -> Result<()> {
         )?;
     }
     for sql in [
-        "SELECT id, ROW_NUMBER() OVER () FROM items",
         "SELECT MEDIAN(id) FROM items WHERE threshold > 0",
         "SELECT COUNT(*) FILTER (WHERE id > 0) FROM items WHERE threshold > 0",
         "SELECT COUNT(DISTINCT id), SUM(DISTINCT threshold) FROM items WHERE threshold > 0",

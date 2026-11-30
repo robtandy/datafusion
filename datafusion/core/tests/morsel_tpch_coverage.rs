@@ -1605,7 +1605,6 @@ async fn still_unsupported_operators_reject_in_required_and_fallback_in_prefer()
     }
 
     for sql in [
-        "SELECT n_nationkey, ROW_NUMBER() OVER (ORDER BY n_nationkey) FROM nation",
         "SELECT DISTINCT ON (n_regionkey) n_regionkey, n_nationkey FROM nation ORDER BY n_regionkey, n_nationkey",
         "SELECT COUNT(DISTINCT n_regionkey), SUM(DISTINCT n_nationkey) FROM nation",
         "SELECT MEDIAN(p_size) FROM part",

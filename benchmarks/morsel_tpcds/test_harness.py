@@ -74,6 +74,16 @@ class QueryParsingTests(unittest.TestCase):
             )
         )
 
+    def test_extract_referenced_tables_ignores_aliases(self):
+        # q49 aliases a column `AS item` and a subquery `) store` without scanning those tables.
+        self.assertNotIn("item", harness.WORKLOADS["q49"].tables)
+        self.assertNotIn("store", harness.WORKLOADS["q49"].tables)
+        # q51 aliases CTE `store_v1` as `store` without scanning the `store` table.
+        self.assertEqual(
+            harness.WORKLOADS["q51"].tables,
+            ("date_dim", "store_sales", "web_sales"),
+        )
+
 
 class RejectionClassificationTests(unittest.TestCase):
     def test_classify_morsel_rejection_categories(self):
@@ -467,7 +477,7 @@ class EndToEndSmokeTests(unittest.TestCase):
             self.skipTest("MORSEL_TPCDS_RUNNER not set")
 
         # q03 (admitted: star join + agg + TopN), q01 (ClickHouse dialect-incompatible),
-        # q12 (rejected by Morsel: Window), q05 (rejected by Morsel: ROLLUP + UNION).
+        # q05 (admitted: ROLLUP + UNION), q12 (admitted: Window).
         smoke_queries = ["q03", "q01", "q05", "q12"]
         audit = harness.audit_suite(
             self.data_dir,
@@ -481,10 +491,11 @@ class EndToEndSmokeTests(unittest.TestCase):
         self.assertTrue(audit["queries"]["q03"]["parity_verified"])
         self.assertIsInstance(audit["queries"]["q03"]["degenerate_result"], bool)
         self.assertIn("degenerate_admitted_queries", audit["summary"])
-        self.assertFalse(audit["queries"]["q05"]["admitted"])
-        self.assertFalse(audit["queries"]["q12"]["admitted"])
-        self.assertIn("Window", audit["queries"]["q12"]["all_blockers"])
-        self.assertGreaterEqual(audit["summary"]["rejected_count"], 2)
+        self.assertTrue(audit["queries"]["q05"]["admitted"])
+        self.assertTrue(audit["queries"]["q05"]["parity_verified"])
+        self.assertTrue(audit["queries"]["q12"]["admitted"])
+        self.assertTrue(audit["queries"]["q12"]["parity_verified"])
+        self.assertEqual(audit["summary"]["rejected_count"], 0)
 
         arms = (
             harness.DEFAULT_4WAY_ARMS
@@ -508,7 +519,7 @@ class EndToEndSmokeTests(unittest.TestCase):
         self.assertIn("morsel_pushdown", ver["verified"]["q03"]["arms"])
         self.assertIsInstance(ver["verified"]["q03"]["degenerate_result"], bool)
         self.assertIn("degenerate_admitted_queries", ver)
-        self.assertNotIn("morsel_pushdown", ver["verified"]["q12"]["arms"])
+        self.assertIn("morsel_pushdown", ver["verified"]["q12"]["arms"])
         if self.ch_bin is not None:
             self.assertIn("clickhouse_default", ver["verified"]["q03"]["arms"])
             self.assertIn("q01", ver["clickhouse_incompatible"])
@@ -553,7 +564,7 @@ class EndToEndSmokeTests(unittest.TestCase):
         self.assertTrue(
             any(t["case"] == "q03" and t["arm"] == "morsel_pushdown" for t in trials)
         )
-        self.assertFalse(
+        self.assertTrue(
             any(t["case"] == "q12" and t["arm"] == "morsel_pushdown" for t in trials)
         )
 

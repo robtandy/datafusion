@@ -867,8 +867,8 @@ async fn morsel_mode_required_and_prefer_for_unsupported_sort_limit_shapes() -> 
 
     for (sql, expected_substr) in [
         (
-            "SELECT id, ROW_NUMBER() OVER (ORDER BY id) FROM t ORDER BY id",
-            "window",
+            "SELECT id, MEDIAN(id) FROM t GROUP BY id ORDER BY id",
+            "median",
         ),
         ("SELECT id FROM mt ORDER BY m", "unsupported sort key"),
     ] {
