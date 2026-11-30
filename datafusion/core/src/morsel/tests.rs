@@ -3222,11 +3222,9 @@ async fn multi_stage_dag_topological_barrier_mid_dag_drop_and_validator() -> Res
             sink_capacity: 2,
         }),
         output_schema: Arc::clone(&s1),
-        estimate: SideEstimate {
-            is_empty: true,
-            mem_rows: Some(0),
-            approx_bytes: 0,
-        },
+        estimate: EstimatedCardinality::empty(),
+        col_domains: vec![Some(0)],
+        is_heuristic_estimate: false,
         dependencies: vec![StageId(0)],
         spill_budget_bytes: None,
     };
@@ -3263,11 +3261,9 @@ async fn multi_stage_dag_topological_barrier_mid_dag_drop_and_validator() -> Res
             sink_capacity: 2,
         }),
         output_schema: Arc::clone(&s1),
-        estimate: SideEstimate {
-            is_empty: true,
-            mem_rows: Some(0),
-            approx_bytes: 0,
-        },
+        estimate: EstimatedCardinality::empty(),
+        col_domains: vec![Some(0)],
+        is_heuristic_estimate: false,
         dependencies: vec![],
         spill_budget_bytes: None,
     };
@@ -3654,4 +3650,341 @@ async fn window_out_of_core_paths_hit_ingest_recursive_split_and_sorted_fallback
     );
 
     Ok(())
+}
+
+#[test]
+fn estimated_cardinality_choose_build_side_byte_size_tiebreak_and_absent() {
+    use datafusion_common::stats::Precision;
+    use hash_join::BuildSide;
+    use planner::{EstimatedCardinality, SideBuildInfo, choose_build_side};
+
+    let plain = SideBuildInfo::default();
+    let stage = SideBuildInfo {
+        is_stage: true,
+        ..Default::default()
+    };
+
+    // Smaller build byte cost wins even when `num_rows` is larger.
+    let narrow_many = EstimatedCardinality::exact(1_000, 4_000);
+    let wide_few = EstimatedCardinality::exact(200, 100_000);
+    assert_eq!(
+        choose_build_side(narrow_many, wide_few, plain, plain),
+        BuildSide::Left
+    );
+    assert_eq!(
+        choose_build_side(wide_few, narrow_many, plain, plain),
+        BuildSide::Right
+    );
+
+    // Equal `total_byte_size` breaks ties by `num_rows`.
+    let fewer_rows = EstimatedCardinality::exact(50, 4_000);
+    let more_rows = EstimatedCardinality::exact(500, 4_000);
+    assert_eq!(
+        choose_build_side(fewer_rows, more_rows, plain, plain),
+        BuildSide::Left
+    );
+    assert_eq!(
+        choose_build_side(more_rows, fewer_rows, plain, plain),
+        BuildSide::Right
+    );
+
+    // When `total_byte_size` is `Precision::Absent`, fall back to `num_rows`.
+    let rows_only_small = EstimatedCardinality {
+        num_rows: Precision::Inexact(100),
+        total_byte_size: Precision::Absent,
+    };
+    let rows_only_large = EstimatedCardinality {
+        num_rows: Precision::Inexact(10_000),
+        total_byte_size: Precision::Absent,
+    };
+    assert_eq!(
+        choose_build_side(rows_only_small, rows_only_large, plain, plain),
+        BuildSide::Left
+    );
+    assert_eq!(
+        choose_build_side(rows_only_large, rows_only_small, plain, plain),
+        BuildSide::Right
+    );
+
+    // Exact empty side always wins over non-empty or absent side.
+    assert_eq!(
+        choose_build_side(
+            EstimatedCardinality::empty(),
+            EstimatedCardinality::absent(),
+            plain,
+            plain,
+        ),
+        BuildSide::Left
+    );
+    assert_eq!(
+        choose_build_side(
+            EstimatedCardinality::absent(),
+            EstimatedCardinality::empty(),
+            plain,
+            plain,
+        ),
+        BuildSide::Right
+    );
+
+    // Absent estimates on either/both sides fall back deterministically with zero regression.
+    assert_eq!(
+        choose_build_side(
+            EstimatedCardinality::absent(),
+            EstimatedCardinality::absent(),
+            plain,
+            plain,
+        ),
+        BuildSide::Right
+    );
+    assert_eq!(
+        choose_build_side(
+            EstimatedCardinality::absent(),
+            EstimatedCardinality::absent(),
+            plain,
+            stage,
+        ),
+        BuildSide::Left
+    );
+    assert_eq!(
+        choose_build_side(
+            EstimatedCardinality::exact(100, 800),
+            EstimatedCardinality::absent(),
+            plain,
+            plain,
+        ),
+        BuildSide::Right
+    );
+
+    // Exact small stage (e.g. ungrouped agg / exact Limit) beats a larger non-stage
+    // even within 2x, while an inexact stage (grouped agg) keeps the 2x cross-stage
+    // dynamic filter preference.
+    let exact_stage = EstimatedCardinality {
+        num_rows: Precision::Exact(10),
+        total_byte_size: Precision::Inexact(160),
+    };
+    let non_stage_close = EstimatedCardinality::exact(15, 240);
+    assert_eq!(
+        choose_build_side(exact_stage, non_stage_close, stage, plain),
+        BuildSide::Left
+    );
+    let inexact_stage = EstimatedCardinality::inexact(1_000, 16_000);
+    let non_stage_within_2x = EstimatedCardinality::exact(1_500, 24_000);
+    assert_eq!(
+        choose_build_side(inexact_stage, non_stage_within_2x, stage, plain),
+        BuildSide::Right
+    );
+    let non_stage_much_larger = EstimatedCardinality::exact(10_000, 160_000);
+    assert_eq!(
+        choose_build_side(inexact_stage, non_stage_much_larger, stage, plain),
+        BuildSide::Left
+    );
+
+    // Hysteresis: a nested-join pipeline whose base source is smaller than
+    // `other` requires >= 2x advantage; when flipping it would trap a larger
+    // base fact scan inside a nested build it requires >= 6x (exact NDV) or
+    // >= 8x (heuristic); and it never flips over a flat side filtered by an
+    // unresolved scalar subquery.
+    let nested_smaller_src = SideBuildInfo {
+        has_nested_join: true,
+        probe_source_cost: Some(100_000),
+        ..Default::default()
+    };
+    let nested_larger_src_exact = SideBuildInfo {
+        has_nested_join: true,
+        probe_source_cost: Some(1_000_000),
+        ..Default::default()
+    };
+    let nested_larger_src_heur = SideBuildInfo {
+        has_nested_join: true,
+        is_heuristic_estimate: true,
+        probe_source_cost: Some(1_000_000),
+        ..Default::default()
+    };
+    let flat_sq = SideBuildInfo {
+        is_heuristic_estimate: true,
+        has_scalar_subquery_filter: true,
+        ..Default::default()
+    };
+    let left_small = EstimatedCardinality::inexact(1_000, 16_000); // cost 64_000
+    let right_1_5x = EstimatedCardinality::exact(1_500, 24_000); // cost 96_000 (1.5x)
+    let right_3x = EstimatedCardinality::exact(3_000, 48_000); // cost 192_000 (3x)
+    let right_7x = EstimatedCardinality::exact(7_000, 112_000); // cost 448_000 (7x)
+    let right_10x = EstimatedCardinality::exact(10_000, 160_000); // cost 640_000 (10x)
+    assert_eq!(
+        choose_build_side(left_small, right_1_5x, nested_smaller_src, plain),
+        BuildSide::Right
+    );
+    assert_eq!(
+        choose_build_side(left_small, right_3x, nested_smaller_src, plain),
+        BuildSide::Left
+    );
+    assert_eq!(
+        choose_build_side(left_small, right_3x, nested_larger_src_exact, plain),
+        BuildSide::Right
+    );
+    assert_eq!(
+        choose_build_side(left_small, right_7x, nested_larger_src_exact, plain),
+        BuildSide::Left
+    );
+    assert_eq!(
+        choose_build_side(left_small, right_7x, nested_larger_src_heur, plain),
+        BuildSide::Right
+    );
+    assert_eq!(
+        choose_build_side(left_small, right_10x, nested_larger_src_heur, plain),
+        BuildSide::Left
+    );
+    assert_eq!(
+        choose_build_side(left_small, right_10x, nested_larger_src_heur, flat_sq),
+        BuildSide::Right
+    );
+}
+
+#[test]
+fn estimated_cardinality_propagation_limit_union_project_filter_and_stage() {
+    use datafusion_common::stats::Precision;
+    use datafusion_expr::Operator as ExprOperator;
+    use datafusion_physical_expr::expressions::{
+        BinaryExpr, IsNotNullExpr, IsNullExpr, in_list,
+    };
+    use planner::{
+        EstimatedCardinality, estimate_pipeline_cardinality,
+        estimate_predicate_selectivity,
+    };
+
+    let narrow = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+    let wide = Arc::new(Schema::new(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("s1", DataType::Utf8, false),
+        Field::new("s2", DataType::Utf8, false),
+    ]));
+
+    // `apply_limit`: min(rows - skip, fetch) and exact zero on fetch=0 or skip>=rows.
+    let base = EstimatedCardinality::exact(100, 1_600);
+    assert_eq!(
+        base.apply_limit(0, Some(0), &narrow),
+        EstimatedCardinality::empty()
+    );
+    assert_eq!(
+        base.apply_limit(150, Some(10), &narrow),
+        EstimatedCardinality::empty()
+    );
+    let lim = base.apply_limit(20, Some(50), &narrow);
+    assert_eq!(lim.num_rows, Precision::Exact(50));
+    assert_eq!(lim.total_byte_size, Precision::Inexact(800));
+    let lim_larger = base.apply_limit(20, Some(500), &narrow);
+    assert_eq!(lim_larger.num_rows, Precision::Exact(80));
+    let lim_absent = EstimatedCardinality::absent().apply_limit(0, Some(10), &narrow);
+    assert_eq!(lim_absent.num_rows, Precision::Inexact(10));
+
+    // `add` (Union): sums exact/inexact and propagates Absent.
+    let sum_exact =
+        EstimatedCardinality::exact(10, 80).add(EstimatedCardinality::exact(25, 200));
+    assert_eq!(sum_exact, EstimatedCardinality::exact(35, 280));
+    let sum_mixed =
+        EstimatedCardinality::exact(10, 80).add(EstimatedCardinality::inexact(25, 200));
+    assert_eq!(sum_mixed, EstimatedCardinality::inexact(35, 280));
+    let sum_absent =
+        EstimatedCardinality::exact(10, 80).add(EstimatedCardinality::absent());
+    assert_eq!(sum_absent, EstimatedCardinality::absent());
+
+    // `project`: preserves num_rows and scales byte size with schema width.
+    let proj_narrow = EstimatedCardinality::exact(100, 5_200).project(&wide, &narrow);
+    assert_eq!(proj_narrow.num_rows, Precision::Exact(100));
+    assert!(proj_narrow.total_byte_size.get_value().unwrap() < &1_000);
+
+    // Filter selectivity heuristics: equality, bounded range, IN, IS NULL / NOT NULL,
+    // literal false, and contradictory equalities.
+    let col_a: Arc<dyn PhysicalExpr> = Arc::new(Column::new("a", 0));
+    let lit1: Arc<dyn PhysicalExpr> = Arc::new(Literal::new(ScalarValue::Int32(Some(1))));
+    let lit2: Arc<dyn PhysicalExpr> = Arc::new(Literal::new(ScalarValue::Int32(Some(2))));
+    let lit10: Arc<dyn PhysicalExpr> =
+        Arc::new(Literal::new(ScalarValue::Int32(Some(10))));
+
+    let eq1: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+        Arc::clone(&col_a),
+        ExprOperator::Eq,
+        Arc::clone(&lit1),
+    ));
+    let eq2: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+        Arc::clone(&col_a),
+        ExprOperator::Eq,
+        Arc::clone(&lit2),
+    ));
+    let ge1: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+        Arc::clone(&col_a),
+        ExprOperator::GtEq,
+        Arc::clone(&lit1),
+    ));
+    let le10: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+        Arc::clone(&col_a),
+        ExprOperator::LtEq,
+        Arc::clone(&lit10),
+    ));
+    let range: Arc<dyn PhysicalExpr> =
+        Arc::new(BinaryExpr::new(Arc::clone(&ge1), ExprOperator::And, le10));
+    let contra: Arc<dyn PhysicalExpr> =
+        Arc::new(BinaryExpr::new(Arc::clone(&eq1), ExprOperator::And, eq2));
+    let in_list_expr: Arc<dyn PhysicalExpr> = in_list(
+        Arc::clone(&col_a),
+        vec![Arc::clone(&lit1), Arc::clone(&lit2)],
+        &false,
+        narrow.as_ref(),
+    )
+    .unwrap();
+    let is_null: Arc<dyn PhysicalExpr> = Arc::new(IsNullExpr::new(Arc::clone(&col_a)));
+    let is_not_null: Arc<dyn PhysicalExpr> =
+        Arc::new(IsNotNullExpr::new(Arc::clone(&col_a)));
+    let lit_false: Arc<dyn PhysicalExpr> =
+        Arc::new(Literal::new(ScalarValue::Boolean(Some(false))));
+
+    assert!((estimate_predicate_selectivity(&eq1, 0.20) - 0.15).abs() < 1e-9);
+    assert!((estimate_predicate_selectivity(&ge1, 0.20) - 0.33).abs() < 1e-9);
+    assert!((estimate_predicate_selectivity(&range, 0.20) - 0.20).abs() < 1e-9);
+    assert!((estimate_predicate_selectivity(&in_list_expr, 0.20) - 0.20).abs() < 1e-9);
+    assert!((estimate_predicate_selectivity(&is_null, 0.20) - 0.05).abs() < 1e-9);
+    assert!((estimate_predicate_selectivity(&is_not_null, 0.20) - 0.95).abs() < 1e-9);
+    assert_eq!(estimate_predicate_selectivity(&contra, 0.20), 0.0);
+    assert_eq!(estimate_predicate_selectivity(&lit_false, 0.20), 0.0);
+
+    // `StageSource` with a downstream `Filter` propagates selectivity (fixing
+    // old behavior where `Source::Stage` ignored post-stage filters).
+    let stage_spec = StageSpec {
+        id: StageId(0),
+        label: "stage_0".into(),
+        pipeline: Arc::new(Pipeline {
+            source: Source::Memory(MemorySource {
+                table: "t".into(),
+                batches: vec![],
+                projection: None,
+                schema: Arc::clone(&narrow),
+            }),
+            operators: vec![],
+            workers: NonZeroUsize::new(1).unwrap(),
+            sink: Sink::Result,
+            sink_capacity: 2,
+        }),
+        output_schema: Arc::clone(&narrow),
+        estimate: EstimatedCardinality::exact(10_000, 40_000),
+        col_domains: vec![None],
+        is_heuristic_estimate: false,
+        dependencies: vec![],
+        spill_budget_bytes: None,
+    };
+    let stage_src = Source::Stage(StageSource {
+        stage_id: StageId(0),
+        schema: Arc::clone(&narrow),
+        ordered: false,
+    });
+    let stage_filtered = estimate_pipeline_cardinality(
+        &stage_src,
+        &[Operator::Filter {
+            predicate: eq1,
+            projection: None,
+        }],
+        &[stage_spec],
+        0.20,
+    );
+    assert_eq!(stage_filtered.num_rows, Precision::Inexact(1_500));
+    assert_eq!(stage_filtered.total_byte_size, Precision::Inexact(6_000));
 }

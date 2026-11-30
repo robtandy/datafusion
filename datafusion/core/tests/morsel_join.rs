@@ -6203,3 +6203,731 @@ async fn left_mark_radix_spill_and_bnl_skew_parity() -> Result<()> {
 
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wave7b_cardinality_aware_build_side_flips_compressed_parquet_and_filtered_join()
+-> Result<()> {
+    // Reproduces the core Wave 7B problem:
+    // - `dim_small`: 4,000 rows with selective string filter (`tag = 'HOT'`, ~40 rows).
+    // - `mid`: 10,000 rows with wide Utf8 payload, joined to `dim_small` (~100 surviving rows).
+    // - `big_compressed`: 200,000 rows of highly compressible low-cardinality columns
+    //   (tiny Parquet file size, but 200K rows in memory!).
+    // Old file-size-only `SideEstimate` builds a 200K-row hash table on `big_compressed`
+    // instead of flipping the ~100-row filtered `mid ⋈ dim_small` onto the build side
+    // and pushing dynamic filters into `big_compressed`.
+    let dim_schema = Arc::new(Schema::new(vec![
+        Field::new("d_id", DataType::Int32, false),
+        Field::new("tag", DataType::Utf8, false),
+    ]));
+    let dim_batch = RecordBatch::try_new(
+        Arc::clone(&dim_schema),
+        vec![
+            Arc::new(Int32Array::from_iter_values(0..4_000i32)),
+            Arc::new(StringArray::from_iter_values((0..4_000i32).map(|i| {
+                if i % 100 == 0 {
+                    "HOT".to_owned()
+                } else {
+                    format!("COLD_{:04}", i % 50)
+                }
+            }))),
+        ],
+    )?;
+    let dim_dir = write_parquet_files(&[dim_batch], 1, 4_000)?;
+
+    let mid_schema = Arc::new(Schema::new(vec![
+        Field::new("m_id", DataType::Int32, false),
+        Field::new("m_dim_id", DataType::Int32, false),
+        Field::new("m_big_id", DataType::Int32, false),
+        Field::new("m_pad1", DataType::Utf8, false),
+        Field::new("m_pad2", DataType::Utf8, false),
+        Field::new("m_pad3", DataType::Utf8, false),
+    ]));
+    let mid_batch = RecordBatch::try_new(
+        Arc::clone(&mid_schema),
+        vec![
+            Arc::new(Int32Array::from_iter_values(0..10_000i32)),
+            Arc::new(Int32Array::from_iter_values(
+                (0..10_000i32).map(|i| i % 4_000),
+            )),
+            Arc::new(Int32Array::from_iter_values(
+                (0..10_000i32).map(|i| (i * 19) % 200_000),
+            )),
+            Arc::new(StringArray::from_iter_values(
+                (0..10_000i32).map(|i| format!("mid-payload-alpha-{i:08}-abcdefghijkl")),
+            )),
+            Arc::new(StringArray::from_iter_values(
+                (0..10_000i32).map(|i| format!("mid-payload-beta--{i:08}-mnopqrstuvwx")),
+            )),
+            Arc::new(StringArray::from_iter_values(
+                (0..10_000i32).map(|i| format!("mid-payload-gamma-{i:08}-yz0123456789")),
+            )),
+        ],
+    )?;
+    let mid_dir = write_parquet_files(&[mid_batch], 1, 5_000)?;
+
+    let big_schema = Arc::new(Schema::new(vec![
+        Field::new("b_id", DataType::Int32, false),
+        Field::new("b_grp", DataType::Utf8, false),
+        Field::new("b_flag", DataType::Utf8, false),
+        Field::new("b_cat", DataType::Utf8, false),
+    ]));
+    let big_batch = RecordBatch::try_new(
+        Arc::clone(&big_schema),
+        vec![
+            Arc::new(Int32Array::from_iter_values(0..200_000i32)),
+            Arc::new(StringArray::from_iter_values(
+                (0..200_000i32).map(|i| if i % 2 == 0 { "A" } else { "B" }),
+            )),
+            Arc::new(StringArray::from_iter_values(
+                (0..200_000i32).map(|i| if i % 3 == 0 { "X" } else { "Y" }),
+            )),
+            Arc::new(StringArray::from_iter_values(
+                (0..200_000i32).map(|i| if i % 5 == 0 { "P" } else { "Q" }),
+            )),
+        ],
+    )?;
+    let big_dir = write_parquet_files(&[big_batch], 2, 50_000)?;
+
+    let make_ctx = |mode: &str| {
+        let dp = dim_dir.path().to_str().unwrap().to_owned();
+        let mp = mid_dir.path().to_str().unwrap().to_owned();
+        let bp = big_dir.path().to_str().unwrap().to_owned();
+        let mode = mode.to_owned();
+        async move {
+            let mut cfg = SessionConfig::new().with_target_partitions(4);
+            cfg.options_mut().execution.parquet.pushdown_filters = true;
+            cfg.options_mut().execution.parquet.pruning = true;
+            cfg.options_mut().execution.collect_statistics = true;
+            let ctx = SessionContext::new_with_config(cfg);
+            ctx.register_parquet("dim_small", &dp, ParquetReadOptions::default())
+                .await?;
+            ctx.register_parquet("mid", &mp, ParquetReadOptions::default())
+                .await?;
+            ctx.register_parquet("big_compressed", &bp, ParquetReadOptions::default())
+                .await?;
+            ctx.sql(&format!("SET datafusion.execution.morsel_mode = '{mode}'"))
+                .await?;
+            Ok::<_, DataFusionError>(ctx)
+        }
+    };
+
+    let stock = make_ctx("off").await?;
+    let native = make_ctx("required").await?;
+
+    let sql = "SELECT m.m_id, m.m_pad1, b.b_id \
+               FROM mid m \
+               INNER JOIN dim_small d ON m.m_dim_id = d.d_id \
+               INNER JOIN big_compressed b ON m.m_big_id = b.b_id \
+               WHERE d.tag = 'HOT'";
+    let (plan, _) = assert_native_parity(&stock, &native, sql).await?;
+    let plan_str = displayable(plan.as_ref()).indent(true).to_string();
+    assert!(
+        !plan_str.contains("Build: NativeParquet[big_compressed"),
+        "200K-row `big_compressed` must be the probe side, not built into a hash table:\n{plan_str}"
+    );
+    assert!(
+        metric(plan.as_ref(), "join_dynamic_filters_pushed") > 0,
+        "expected dynamic join filters pushed into flipped larger probe side:\n{plan_str}"
+    );
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wave7b_all_swappable_join_types_flip_exact_parquet_stats_schema_order_and_residual_filter()
+-> Result<()> {
+    // Two Parquet tables with exact footer statistics (`small_pq`: 400 rows,
+    // `big_pq`: 15,000 rows), including NULL keys, duplicates, and distinct
+    // column names so logical output schema order and residual `Join::filter`
+    // column remapping are verified in both orientations for every swappable
+    // join type: Inner, Left, Right, LeftSemi/RightSemi, LeftAnti/RightAnti,
+    // LeftMark, Full, and Cross.
+    let small_schema = Arc::new(Schema::new(vec![
+        Field::new("sk", DataType::Int32, true),
+        Field::new("sv", DataType::Int32, false),
+        Field::new("sflag", DataType::Int32, false),
+        Field::new("slabel", DataType::Utf8, false),
+    ]));
+    let small_batch = RecordBatch::try_new(
+        Arc::clone(&small_schema),
+        vec![
+            Arc::new(Int32Array::from_iter((0..400i32).map(|i| {
+                if i % 40 == 0 {
+                    None
+                } else {
+                    Some((i % 150) * 3)
+                }
+            }))),
+            Arc::new(Int32Array::from_iter_values(
+                (0..400i32).map(|i| (i * 7) % 100),
+            )),
+            Arc::new(Int32Array::from_iter_values(
+                (0..400i32).map(|i| i32::from(i % 10 == 0)),
+            )),
+            Arc::new(StringArray::from_iter_values(
+                (0..400i32).map(|i| format!("s_{i:04}")),
+            )),
+        ],
+    )?;
+    let small_dir = write_parquet_files(&[small_batch], 1, 400)?;
+
+    let big_schema = Arc::new(Schema::new(vec![
+        Field::new("bk", DataType::Int32, true),
+        Field::new("bv", DataType::Int32, false),
+        Field::new("bflag", DataType::Int32, false),
+        Field::new("blabel", DataType::Utf8, false),
+    ]));
+    let big_batch = RecordBatch::try_new(
+        Arc::clone(&big_schema),
+        vec![
+            Arc::new(Int32Array::from_iter(
+                (0..15_000i32).map(|i| if i % 97 == 0 { None } else { Some(i % 2_000) }),
+            )),
+            Arc::new(Int32Array::from_iter_values(
+                (0..15_000i32).map(|i| (i * 11) % 100),
+            )),
+            Arc::new(Int32Array::from_iter_values(
+                (0..15_000i32).map(|i| i32::from(i % 25 == 0)),
+            )),
+            Arc::new(StringArray::from_iter_values(
+                (0..15_000i32).map(|i| format!("b_{i:05}")),
+            )),
+        ],
+    )?;
+    let big_batches = vec![
+        big_batch.slice(0, 5_000),
+        big_batch.slice(5_000, 5_000),
+        big_batch.slice(10_000, 5_000),
+    ];
+    let big_dir = write_parquet_files(&big_batches, 2, 2_500)?;
+
+    let make_ctx = |mode: &str| {
+        let sp = small_dir.path().to_str().unwrap().to_owned();
+        let bp = big_dir.path().to_str().unwrap().to_owned();
+        let mode = mode.to_owned();
+        async move {
+            let mut cfg = SessionConfig::new().with_target_partitions(4);
+            cfg.options_mut().execution.parquet.pushdown_filters = true;
+            cfg.options_mut().execution.parquet.pruning = true;
+            cfg.options_mut().execution.collect_statistics = true;
+            let ctx = SessionContext::new_with_config(cfg);
+            ctx.register_parquet("small_pq", &sp, ParquetReadOptions::default())
+                .await?;
+            ctx.register_parquet("big_pq", &bp, ParquetReadOptions::default())
+                .await?;
+            ctx.sql(&format!("SET datafusion.execution.morsel_mode = '{mode}'"))
+                .await?;
+            Ok::<_, DataFusionError>(ctx)
+        }
+    };
+
+    let stock = make_ctx("off").await?;
+    let native = make_ctx("required").await?;
+
+    // `(label, sql, expect_dynamic_filter_pushed)`
+    let cases: &[(&str, &str, bool)] = &[
+        // Inner (both directions + residual filter + schema order)
+        (
+            "inner_small_left",
+            "SELECT s.sk, s.slabel, b.bk, b.blabel \
+             FROM small_pq s INNER JOIN big_pq b ON s.sk = b.bk AND s.sv < b.bv",
+            true,
+        ),
+        (
+            "inner_small_right",
+            "SELECT b.bk, b.blabel, s.sk, s.slabel \
+             FROM big_pq b INNER JOIN small_pq s ON b.bk = s.sk AND s.sv < b.bv",
+            true,
+        ),
+        // Left Outer (small on left -> flipped BuildOuter + dynamic filter into big_pq!)
+        (
+            "left_small_left_flipped_build_outer",
+            "SELECT s.sk, s.slabel, b.bk, b.blabel \
+             FROM small_pq s LEFT JOIN big_pq b ON s.sk = b.bk AND s.sv < b.bv",
+            true,
+        ),
+        (
+            "left_small_right_probe_outer",
+            "SELECT b.bk, b.blabel, s.sk, s.slabel \
+             FROM big_pq b LEFT JOIN small_pq s ON b.bk = s.sk AND s.sv < b.bv",
+            false,
+        ),
+        // Right Outer (both directions + residual filter)
+        (
+            "right_small_right_flipped_build_outer",
+            "SELECT b.bk, b.blabel, s.sk, s.slabel \
+             FROM big_pq b RIGHT JOIN small_pq s ON b.bk = s.sk AND s.sv < b.bv",
+            true,
+        ),
+        (
+            "right_small_left_probe_outer",
+            "SELECT s.sk, s.slabel, b.bk, b.blabel \
+             FROM small_pq s RIGHT JOIN big_pq b ON s.sk = b.bk AND s.sv < b.bv",
+            false,
+        ),
+        // LeftSemi / RightSemi (EXISTS in both directions + residual filter)
+        (
+            "semi_small_outer_flipped_build_semi",
+            "SELECT s.sk, s.sv, s.slabel FROM small_pq s \
+             WHERE EXISTS (SELECT 1 FROM big_pq b WHERE b.bk = s.sk AND b.bv > s.sv)",
+            true,
+        ),
+        (
+            "semi_big_outer_probe_semi",
+            "SELECT b.bk, b.bv, b.blabel FROM big_pq b \
+             WHERE EXISTS (SELECT 1 FROM small_pq s WHERE s.sk = b.bk AND s.sv < b.bv)",
+            true,
+        ),
+        // LeftAnti / RightAnti (NOT EXISTS in both directions + residual filter)
+        (
+            "anti_small_outer_flipped_build_anti",
+            "SELECT s.sk, s.sv, s.slabel FROM small_pq s \
+             WHERE NOT EXISTS (SELECT 1 FROM big_pq b WHERE b.bk = s.sk AND b.bv > s.sv)",
+            true,
+        ),
+        (
+            "anti_big_outer_probe_anti",
+            "SELECT b.bk, b.bv, b.blabel FROM big_pq b \
+             WHERE NOT EXISTS (SELECT 1 FROM small_pq s WHERE s.sk = b.bk AND s.sv < b.bv)",
+            false,
+        ),
+        // LeftMark (OR EXISTS in both directions + residual filter)
+        (
+            "mark_small_outer_flipped_build_mark",
+            "SELECT s.sk, s.sv, s.slabel FROM small_pq s \
+             WHERE s.sflag = 1 OR EXISTS (SELECT 1 FROM big_pq b WHERE b.bk = s.sk AND b.bv > s.sv)",
+            true,
+        ),
+        (
+            "mark_big_outer_probe_mark",
+            "SELECT b.bk, b.bv, b.blabel FROM big_pq b \
+             WHERE b.bflag = 1 OR EXISTS (SELECT 1 FROM small_pq s WHERE s.sk = b.bk AND s.sv < b.bv)",
+            false,
+        ),
+        // Full Outer (both directions + residual filter + schema order)
+        (
+            "full_small_left",
+            "SELECT s.sk, s.slabel, b.bk, b.blabel \
+             FROM small_pq s FULL OUTER JOIN big_pq b ON s.sk = b.bk AND s.sv < b.bv",
+            false,
+        ),
+        (
+            "full_small_right",
+            "SELECT b.bk, b.blabel, s.sk, s.slabel \
+             FROM big_pq b FULL OUTER JOIN small_pq s ON b.bk = s.sk AND s.sv < b.bv",
+            false,
+        ),
+        // Cross Join (both directions + non-equi filter + schema order)
+        (
+            "cross_small_left",
+            "SELECT s.sk, s.slabel, b.bk, b.blabel \
+             FROM (SELECT sk, sv, slabel FROM small_pq WHERE sv < 5) s \
+             CROSS JOIN (SELECT bk, bv, blabel FROM big_pq WHERE bv < 3) b \
+             WHERE s.sv + b.bv = 4",
+            false,
+        ),
+        (
+            "cross_small_right",
+            "SELECT b.bk, b.blabel, s.sk, s.slabel \
+             FROM (SELECT bk, bv, blabel FROM big_pq WHERE bv < 3) b \
+             CROSS JOIN (SELECT sk, sv, slabel FROM small_pq WHERE sv < 5) s \
+             WHERE s.sv + b.bv = 4",
+            false,
+        ),
+    ];
+
+    for &(label, sql, expect_dyn_filter) in cases {
+        let stock_plan = stock.sql(sql).await?.create_physical_plan().await?;
+        let (native_plan, _) = assert_native_parity(&stock, &native, sql).await?;
+        assert_eq!(
+            native_plan.schema().fields().len(),
+            stock_plan.schema().fields().len(),
+            "{label}: output schema column count mismatch"
+        );
+        for (nf, sf) in native_plan
+            .schema()
+            .fields()
+            .iter()
+            .zip(stock_plan.schema().fields().iter())
+        {
+            assert_eq!(
+                (nf.name(), nf.data_type()),
+                (sf.name(), sf.data_type()),
+                "{label}: output schema field mismatch"
+            );
+        }
+        let plan_str = displayable(native_plan.as_ref()).indent(true).to_string();
+        assert!(
+            plan_str.contains("Build: NativeParquet[small_pq"),
+            "{label}: expected smaller `small_pq` on build side, got:\n{plan_str}"
+        );
+        assert!(
+            !plan_str.contains("Build: NativeParquet[big_pq"),
+            "{label}: larger `big_pq` must not be placed on build side, got:\n{plan_str}"
+        );
+        if expect_dyn_filter {
+            assert!(
+                metric(native_plan.as_ref(), "join_dynamic_filters_pushed") > 0,
+                "{label}: expected dynamic join filter pushed into larger `big_pq` probe side:\n{plan_str}"
+            );
+        }
+    }
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wave7b_filtered_inputs_stage_sources_and_absent_stats_parity() -> Result<()> {
+    // Verifies cardinality propagation through:
+    // - filtered Parquet scan vs medium unfiltered Parquet scan,
+    // - ungrouped Aggregate (exact 1 row), grouped Aggregate + HAVING,
+    //   Limit, Window + post-window Filter, Union, Values, and EmptyRelation,
+    // - `collect_statistics = false` (`Precision::Absent` row counts) and
+    //   `optimizer.join_reordering = false` non-regression.
+    let big_schema = Arc::new(Schema::new(vec![
+        Field::new("bk", DataType::Int32, false),
+        Field::new("bgrp", DataType::Int32, false),
+        Field::new("bval", DataType::Int64, false),
+        Field::new("bpad", DataType::Utf8, false),
+    ]));
+    let big_batch = RecordBatch::try_new(
+        Arc::clone(&big_schema),
+        vec![
+            Arc::new(Int32Array::from_iter_values(
+                (0..20_000i32).map(|i| i % 5_000),
+            )),
+            Arc::new(Int32Array::from_iter_values(
+                (0..20_000i32).map(|i| i % 100),
+            )),
+            Arc::new(Int64Array::from_iter_values(
+                (0..20_000i32).map(|i| (i as i64) * 3),
+            )),
+            Arc::new(StringArray::from_iter_values(
+                (0..20_000i32).map(|i| format!("big-payload-{i:06}")),
+            )),
+        ],
+    )?;
+    let big_dir = write_parquet_files(&[big_batch], 2, 5_000)?;
+
+    let med_schema = Arc::new(Schema::new(vec![
+        Field::new("mk", DataType::Int32, false),
+        Field::new("mval", DataType::Int64, false),
+        Field::new("mpad", DataType::Utf8, false),
+    ]));
+    let med_batch = RecordBatch::try_new(
+        Arc::clone(&med_schema),
+        vec![
+            Arc::new(Int32Array::from_iter_values(0..5_000i32)),
+            Arc::new(Int64Array::from_iter_values(
+                (0..5_000i32).map(|i| (i as i64) * 5),
+            )),
+            Arc::new(StringArray::from_iter_values(
+                (0..5_000i32).map(|i| format!("med-payload-{i:05}")),
+            )),
+        ],
+    )?;
+    let med_dir = write_parquet_files(&[med_batch], 1, 2_500)?;
+
+    let make_ctx = |mode: &str, collect_stats: bool, join_reordering: bool| {
+        let bp = big_dir.path().to_str().unwrap().to_owned();
+        let mp = med_dir.path().to_str().unwrap().to_owned();
+        let mode = mode.to_owned();
+        async move {
+            let mut cfg = SessionConfig::new().with_target_partitions(4);
+            cfg.options_mut().execution.parquet.pushdown_filters = true;
+            cfg.options_mut().execution.parquet.pruning = true;
+            cfg.options_mut().execution.collect_statistics = collect_stats;
+            cfg.options_mut().optimizer.join_reordering = join_reordering;
+            let ctx = SessionContext::new_with_config(cfg);
+            ctx.register_parquet("big_t", &bp, ParquetReadOptions::default())
+                .await?;
+            ctx.register_parquet("med_t", &mp, ParquetReadOptions::default())
+                .await?;
+            ctx.sql(&format!("SET datafusion.execution.morsel_mode = '{mode}'"))
+                .await?;
+            Ok::<_, DataFusionError>(ctx)
+        }
+    };
+
+    let stock = make_ctx("off", true, true).await?;
+    let native = make_ctx("required", true, true).await?;
+
+    // 1. Filtered `big_t` (~200 rows via `bgrp = 7` on 0..99) joined to 5K `med_t`
+    //    flips filtered `big_t` onto BUILD and pushes dynamic filter into `med_t`.
+    let filtered_sql = "SELECT b.bk, b.bval, m.mval, m.mpad \
+                        FROM big_t b INNER JOIN med_t m ON b.bk = m.mk \
+                        WHERE b.bgrp = 7";
+    let (plan, _) = assert_native_parity(&stock, &native, filtered_sql).await?;
+    let plan_str = displayable(plan.as_ref()).indent(true).to_string();
+    assert!(
+        plan_str.contains("Build: NativeParquet[big_t"),
+        "expected selectively filtered `big_t` on build side, got:\n{plan_str}"
+    );
+    assert!(
+        metric(plan.as_ref(), "join_dynamic_filters_pushed") > 0,
+        "expected dynamic filter pushed into `med_t`:\n{plan_str}"
+    );
+
+    // 2. Ungrouped Aggregate (exact 1 row) on Left joined to 20K `big_t` on Right -> Stage on BUILD.
+    let ungrouped_agg_sql = "SELECT a.max_k, b.bval \
+                             FROM (SELECT MAX(mk) AS max_k FROM med_t) a \
+                             INNER JOIN big_t b ON a.max_k = b.bk";
+    let (plan, _) = assert_native_parity(&stock, &native, ungrouped_agg_sql).await?;
+    let plan_str = displayable(plan.as_ref()).indent(true).to_string();
+    assert!(
+        !plan_str.contains("Build: NativeParquet[big_t"),
+        "ungrouped 1-row aggregate must stay on build side over 20K `big_t`:\n{plan_str}"
+    );
+
+    // 3. Limit(10) on Left joined to 20K `big_t` on Right -> Stage on BUILD.
+    let limit_sql = "SELECT l.mk, b.bval \
+                     FROM (SELECT mk FROM med_t ORDER BY mk LIMIT 10) l \
+                     INNER JOIN big_t b ON l.mk = b.bk";
+    let (plan, _) = assert_native_parity(&stock, &native, limit_sql).await?;
+    let plan_str = displayable(plan.as_ref()).indent(true).to_string();
+    assert!(
+        !plan_str.contains("Build: NativeParquet[big_t"),
+        "LIMIT 10 stage must stay on build side over 20K `big_t`:\n{plan_str}"
+    );
+
+    // 4. Grouped Aggregate + HAVING on Left joined to 20K `big_t` -> Stage on BUILD.
+    let having_sql = "SELECT g.bgrp, b.bval \
+                      FROM (SELECT bgrp, SUM(bval) AS s FROM big_t GROUP BY bgrp HAVING SUM(bval) > 5000000) g \
+                      INNER JOIN big_t b ON g.bgrp = b.bk";
+    let (plan, _) = assert_native_parity(&stock, &native, having_sql).await?;
+    let plan_str = displayable(plan.as_ref()).indent(true).to_string();
+    assert!(
+        plan_str.contains("Build: StageSource["),
+        "small grouped Aggregate+HAVING stage must be on build side:\n{plan_str}"
+    );
+
+    // 5. Window + post-window Filter (`rn <= 2`) on `med_t` (5K -> filtered) joined to 20K `big_t`.
+    let window_sql = "SELECT w.mk, w.rn, b.bval \
+                      FROM (SELECT mk, ROW_NUMBER() OVER (PARTITION BY mk % 10 ORDER BY mval) AS rn FROM med_t) w \
+                      INNER JOIN big_t b ON w.mk = b.bk \
+                      WHERE w.rn <= 2";
+    let (plan, _) = assert_native_parity(&stock, &native, window_sql).await?;
+    let plan_str = displayable(plan.as_ref()).indent(true).to_string();
+    assert!(
+        plan_str.contains("Build: StageSource["),
+        "filtered Window stage must be on build side over 20K `big_t`:\n{plan_str}"
+    );
+
+    // 6. Values & Union of small inputs joined to 20K `big_t` -> small side on BUILD.
+    let values_sql = "SELECT v.k, b.bval \
+                      FROM (VALUES (1), (2), (3), (42)) AS v(k) \
+                      INNER JOIN big_t b ON v.k = b.bk";
+    let (plan, _) = assert_native_parity(&stock, &native, values_sql).await?;
+    let plan_str = displayable(plan.as_ref()).indent(true).to_string();
+    assert!(
+        !plan_str.contains("Build: NativeParquet[big_t"),
+        "small VALUES must be on build side over 20K `big_t`:\n{plan_str}"
+    );
+
+    let union_sql = "SELECT u.k, b.bval \
+                     FROM (SELECT mk AS k FROM med_t WHERE mk < 20 \
+                           UNION ALL \
+                           SELECT mk AS k FROM med_t WHERE mk >= 4980) u \
+                     INNER JOIN big_t b ON u.k = b.bk";
+    let (plan, _) = assert_native_parity(&stock, &native, union_sql).await?;
+    let plan_str = displayable(plan.as_ref()).indent(true).to_string();
+    assert!(
+        !plan_str.contains("Build: NativeParquet[big_t"),
+        "small filtered UNION ALL must be on build side over 20K `big_t`:\n{plan_str}"
+    );
+
+    // 7. `collect_statistics = false` (absent row stats) and `join_reordering = false`
+    //    must preserve exact parity with zero regression.
+    let stock_nostats = make_ctx("off", false, true).await?;
+    let native_nostats = make_ctx("required", false, true).await?;
+    assert_native_parity(&stock_nostats, &native_nostats, filtered_sql).await?;
+    assert_native_parity(&stock_nostats, &native_nostats, values_sql).await?;
+
+    let stock_noreorder = make_ctx("off", true, false).await?;
+    let native_noreorder = make_ctx("required", true, false).await?;
+    assert_native_parity(&stock_noreorder, &native_noreorder, filtered_sql).await?;
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wave7b_hysteresis_keeps_cte_self_join_flat_and_scalar_subquery_fact_on_probe()
+-> Result<()> {
+    // (a) Multi-consumer CTE self-join on a Utf8 key (q04-style):
+    //     Several filtered consumers of shared aggregate stages joined on a
+    //     Utf8 key must keep a flat left-deep probe pipeline without nesting
+    //     `HashJoinProbe` operators inside `[Build: ...]`.
+    let cust_schema = Arc::new(Schema::new(vec![
+        Field::new("ck", DataType::Int32, false),
+        Field::new("cid", DataType::Utf8, false),
+        Field::new("cname", DataType::Utf8, false),
+        Field::new("cemail", DataType::Utf8, false),
+    ]));
+    let cust_batch = RecordBatch::try_new(
+        Arc::clone(&cust_schema),
+        vec![
+            Arc::new(Int32Array::from_iter_values(0..2_000i32)),
+            Arc::new(StringArray::from_iter_values(
+                (0..2_000i32).map(|i| format!("CUST_{i:06}")),
+            )),
+            Arc::new(StringArray::from_iter_values(
+                (0..2_000i32).map(|i| format!("Customer Name Number {i:06}")),
+            )),
+            Arc::new(StringArray::from_iter_values(
+                (0..2_000i32).map(|i| format!("customer_{i:06}@example.org")),
+            )),
+        ],
+    )?;
+    let cust_dir = write_parquet_files(&[cust_batch], 1, 2_000)?;
+
+    let dt_schema = Arc::new(Schema::new(vec![
+        Field::new("dk", DataType::Int32, false),
+        Field::new("d_year", DataType::Int32, false),
+        Field::new("d_seq", DataType::Int32, false),
+    ]));
+    let dt_batch = RecordBatch::try_new(
+        Arc::clone(&dt_schema),
+        vec![
+            Arc::new(Int32Array::from_iter_values(0..3_000i32)),
+            Arc::new(Int32Array::from_iter_values(
+                (0..3_000i32).map(|i| 1995 + (i / 300)),
+            )),
+            Arc::new(Int32Array::from_iter_values((0..3_000i32).map(|i| i / 30))),
+        ],
+    )?;
+    let dt_dir = write_parquet_files(&[dt_batch], 1, 3_000)?;
+
+    let fact_schema = Arc::new(Schema::new(vec![
+        Field::new("f_ck", DataType::Int32, false),
+        Field::new("f_dk", DataType::Int32, false),
+        Field::new("f_addr", DataType::Int32, false),
+        Field::new("f_amt", DataType::Int64, false),
+    ]));
+    let fact_batch = RecordBatch::try_new(
+        Arc::clone(&fact_schema),
+        vec![
+            Arc::new(Int32Array::from_iter_values(
+                (0..30_000i32).map(|i| i % 2_000),
+            )),
+            Arc::new(Int32Array::from_iter_values(
+                (0..30_000i32).map(|i| 1_800 + (i % 600)),
+            )),
+            Arc::new(Int32Array::from_iter_values(
+                (0..30_000i32).map(|i| i % 4_000),
+            )),
+            Arc::new(Int64Array::from_iter_values(
+                (0..30_000i32).map(|i| 10 + (i % 50) as i64),
+            )),
+        ],
+    )?;
+    let fact_batches = vec![
+        fact_batch.slice(0, 15_000),
+        fact_batch.slice(15_000, 15_000),
+    ];
+    let fact_dir = write_parquet_files(&fact_batches, 2, 10_000)?;
+
+    let addr_schema = Arc::new(Schema::new(vec![
+        Field::new("ak", DataType::Int32, false),
+        Field::new("aregion", DataType::Utf8, false),
+    ]));
+    let addr_batch = RecordBatch::try_new(
+        Arc::clone(&addr_schema),
+        vec![
+            Arc::new(Int32Array::from_iter_values(0..4_000i32)),
+            Arc::new(StringArray::from_iter_values(
+                (0..4_000i32).map(|i| format!("REG_{:02}", i % 40)),
+            )),
+        ],
+    )?;
+    let addr_dir = write_parquet_files(&[addr_batch], 1, 4_000)?;
+
+    let make_ctx = |mode: &str| {
+        let cp = cust_dir.path().to_str().unwrap().to_owned();
+        let dp = dt_dir.path().to_str().unwrap().to_owned();
+        let fp = fact_dir.path().to_str().unwrap().to_owned();
+        let ap = addr_dir.path().to_str().unwrap().to_owned();
+        let mode = mode.to_owned();
+        async move {
+            let mut cfg = SessionConfig::new().with_target_partitions(4);
+            cfg.options_mut().execution.parquet.pushdown_filters = true;
+            cfg.options_mut().execution.parquet.pruning = true;
+            cfg.options_mut().execution.collect_statistics = true;
+            let ctx = SessionContext::new_with_config(cfg);
+            ctx.register_parquet("cust", &cp, ParquetReadOptions::default())
+                .await?;
+            ctx.register_parquet("dt", &dp, ParquetReadOptions::default())
+                .await?;
+            ctx.register_parquet("fact", &fp, ParquetReadOptions::default())
+                .await?;
+            ctx.register_parquet("addr", &ap, ParquetReadOptions::default())
+                .await?;
+            ctx.sql(&format!("SET datafusion.execution.morsel_mode = '{mode}'"))
+                .await?;
+            Ok::<_, DataFusionError>(ctx)
+        }
+    };
+
+    let stock = make_ctx("off").await?;
+    let native = make_ctx("required").await?;
+
+    // (a) CTE self-join with 4 filtered consumers of one shared aggregate stage
+    //     joined on Utf8 `cid` (2001/2002 with wider projection on one consumer
+    //     and `tot > 0` on others).
+    let cte_self_join_sql = "\
+        WITH yearly AS ( \
+            SELECT c.cid, c.cname, c.cemail, d.d_year, SUM(f.f_amt) AS tot \
+            FROM cust c \
+            INNER JOIN fact f ON c.ck = f.f_ck \
+            INNER JOIN dt d ON f.f_dk = d.dk \
+            WHERE d.d_year IN (2001, 2002) \
+            GROUP BY c.cid, c.cname, c.cemail, d.d_year \
+        ) \
+        SELECT y2.cid, y2.cname, y2.cemail, y1.tot + y2.tot + y3.tot + y4.tot AS s \
+        FROM yearly y1 \
+        INNER JOIN yearly y2 ON y1.cid = y2.cid \
+        INNER JOIN yearly y3 ON y1.cid = y3.cid \
+        INNER JOIN yearly y4 ON y1.cid = y4.cid \
+        WHERE y1.d_year = 2001 AND y1.tot > 0 \
+          AND y2.d_year = 2002 \
+          AND y3.d_year = 2001 AND y3.tot > 50 \
+          AND y4.d_year = 2002 AND y4.tot > 20 \
+          AND y2.tot >= y1.tot";
+    let (cte_plan, _) = assert_native_parity(&stock, &native, cte_self_join_sql).await?;
+    let cte_str = displayable(cte_plan.as_ref()).indent(true).to_string();
+    for seg in extract_build_segments(&cte_str) {
+        assert!(
+            !seg.contains("HashJoinProbe"),
+            "CTE self-join must not nest HashJoinProbe inside a build pipeline:\n  offending build: {seg}\n  full plan:\n{cte_str}"
+        );
+    }
+
+    // (b) Fact ⋈ dims join where one dimension (`dt`) has a scalar-subquery
+    //     range filter (`d_seq BETWEEN (SELECT ...) AND (SELECT ...)`): the
+    //     fact scan must stay on the probe side rather than becoming a nested
+    //     build under `dt`.
+    let scalar_sq_fact_sql = "\
+        WITH picked AS ( \
+            SELECT DISTINCT ck FROM cust WHERE ck < 100 \
+        ) \
+        SELECT COUNT(*), SUM(f.f_amt) \
+        FROM fact f \
+        INNER JOIN picked p ON f.f_ck = p.ck \
+        INNER JOIN addr a ON f.f_addr = a.ak \
+        INNER JOIN dt d ON f.f_dk = d.dk \
+        WHERE d.d_seq >= (SELECT MIN(d_seq) + 1 FROM dt WHERE d_year = 2001) \
+          AND d.d_seq <= (SELECT MIN(d_seq) + 3 FROM dt WHERE d_year = 2001)";
+    let (sq_plan, _) = assert_native_parity(&stock, &native, scalar_sq_fact_sql).await?;
+    let sq_str = displayable(sq_plan.as_ref()).indent(true).to_string();
+    for seg in extract_build_segments(&sq_str) {
+        assert!(
+            !seg.contains("NativeParquet[fact"),
+            "fact scan must stay on probe side when joining scalar-subquery-filtered dim:\n  offending build: {seg}\n  full plan:\n{sq_str}"
+        );
+    }
+    assert!(
+        metric(sq_plan.as_ref(), "join_dynamic_filters_pushed") > 0,
+        "expected dynamic join filters pushed into `fact` probe scan:\n{sq_str}"
+    );
+
+    Ok(())
+}

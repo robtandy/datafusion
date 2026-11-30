@@ -34,10 +34,11 @@ use datafusion_datasource_parquet::{
 };
 use datafusion_execution::TaskContext;
 use datafusion_expr::expr_rewriter::unnormalize_cols;
+use datafusion_expr::interval_arithmetic::Interval;
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion_expr::{Expr, Operator as ExprOperator, TableScan};
 use datafusion_physical_expr::expressions::{
-    BinaryExpr, Column, DynamicFilterPhysicalExpr, Literal,
+    BinaryExpr, Column, DynamicFilterPhysicalExpr, InListExpr, Literal,
 };
 use datafusion_physical_expr::projection::ProjectionExprs;
 use datafusion_physical_expr::scalar_subquery::ScalarSubqueryExpr;
@@ -69,6 +70,10 @@ use super::join_filter::{
     MAX_REGISTER_BLOOM_ROWS,
 };
 use super::metrics::RunMetrics;
+use super::planner::{
+    EstimatedCardinality, estimate_conjuncts_selectivity, estimate_field_bytes,
+    extract_const_equality_col_name, pipeline_has_non_stage_filter,
+};
 use super::radix_join::RADIX_JOIN_THRESHOLD_ROWS;
 use super::sort::{SharedTopNThreshold, TopNFilterBinding, TopNKeyBinding};
 use super::{Operator, Pipeline, PostSort, Sink, Source, WorkerState, supported_expr};
@@ -125,6 +130,13 @@ fn flatten_physical_or(
     } else {
         out.push(Arc::clone(expr));
     }
+}
+
+pub(super) struct ParquetFilterAnalysis {
+    pub(super) selectivity: f64,
+    pub(super) tightened_domains: Vec<(usize, usize)>,
+    pub(super) used_heuristic: bool,
+    pub(super) has_scalar_subquery: bool,
 }
 
 #[derive(Debug)]
@@ -595,6 +607,347 @@ impl ParquetScan {
         self.config
             .as_ref()
             .map_or(&self.schema, |c| c.file_schema())
+    }
+
+    /// Approximate projected byte size from Parquet file sizes when footer
+    /// row-count statistics are absent (`collect_statistics = false`).
+    fn fallback_file_byte_size(&self) -> Precision<usize> {
+        if self.is_empty() {
+            return Precision::Exact(0);
+        }
+        let file_bytes = self.total_file_bytes();
+        if file_bytes == 0 {
+            return Precision::Absent;
+        }
+        let col_width = |f: &Arc<arrow::datatypes::Field>| match f.data_type() {
+            arrow::datatypes::DataType::Utf8
+            | arrow::datatypes::DataType::LargeUtf8
+            | arrow::datatypes::DataType::Utf8View
+            | arrow::datatypes::DataType::Binary
+            | arrow::datatypes::DataType::LargeBinary
+            | arrow::datatypes::DataType::BinaryView => 4u64,
+            arrow::datatypes::DataType::Decimal128(_, _)
+            | arrow::datatypes::DataType::Decimal256(_, _) => 2u64,
+            _ => 1u64,
+        };
+        let proj_width: u64 = self
+            .schema
+            .fields()
+            .iter()
+            .map(col_width)
+            .sum::<u64>()
+            .max(1);
+        let file_width: u64 = self
+            .file_schema()
+            .fields()
+            .iter()
+            .map(col_width)
+            .sum::<u64>()
+            .max(proj_width);
+        let approx = file_bytes.saturating_mul(4).saturating_mul(proj_width) / file_width;
+        Precision::Inexact(usize::try_from(approx.max(1)).unwrap_or(usize::MAX))
+    }
+
+    /// Return unfiltered base cardinality and per-column upper-bound distinct
+    /// domain estimates (aligned with `self.schema`) from Parquet footer
+    /// statistics, falling back to `fallback_file_byte_size` when statistics
+    /// were not collected.
+    pub(super) fn base_cardinality_and_domains(
+        &self,
+    ) -> (EstimatedCardinality, Vec<Option<usize>>) {
+        let num_cols = self.schema.fields().len();
+        if self.is_empty() {
+            return (EstimatedCardinality::empty(), vec![Some(0); num_cols]);
+        }
+        let Some(config) = &self.config else {
+            return (EstimatedCardinality::empty(), vec![Some(0); num_cols]);
+        };
+        let Ok(stats) = config.partition_statistics(None) else {
+            return (
+                EstimatedCardinality {
+                    num_rows: Precision::Absent,
+                    total_byte_size: self.fallback_file_byte_size(),
+                },
+                vec![None; num_cols],
+            );
+        };
+        let Some(&rows) = stats.num_rows.get_value() else {
+            return (
+                EstimatedCardinality {
+                    num_rows: Precision::Absent,
+                    total_byte_size: self.fallback_file_byte_size(),
+                },
+                vec![None; num_cols],
+            );
+        };
+        if rows == 0 {
+            let zero = if stats.num_rows.is_exact().unwrap_or(false) {
+                EstimatedCardinality::empty()
+            } else {
+                EstimatedCardinality::inexact(0, 0)
+            };
+            return (zero, vec![Some(0); num_cols]);
+        }
+
+        let total_byte_size = if stats.total_byte_size.get_value().is_some() {
+            stats.total_byte_size
+        } else if stats.column_statistics.len() == num_cols {
+            let mut sum = 0usize;
+            let mut all_exact = stats.num_rows.is_exact().unwrap_or(false);
+            for (field, cs) in self
+                .schema
+                .fields()
+                .iter()
+                .zip(stats.column_statistics.iter())
+            {
+                let floor_bytes = if field.data_type().primitive_width().is_none() {
+                    rows.saturating_mul(estimate_field_bytes(field.data_type()) as usize)
+                } else {
+                    0
+                };
+                if let Some(&col_bytes) = cs.byte_size.get_value() {
+                    // Parquet's `uncompressed_size` for dictionary-encoded
+                    // Utf8/Binary columns reflects dictionary page size rather
+                    // than unpacked Arrow memory; floor variable-width columns
+                    // by `rows * estimate_field_bytes` to avoid undercounting.
+                    if col_bytes < floor_bytes {
+                        sum = sum.saturating_add(floor_bytes);
+                        all_exact = false;
+                    } else {
+                        sum = sum.saturating_add(col_bytes);
+                        all_exact &= cs.byte_size.is_exact().unwrap_or(false);
+                    }
+                } else {
+                    let est = rows
+                        .saturating_mul(estimate_field_bytes(field.data_type()) as usize);
+                    sum = sum.saturating_add(est);
+                    all_exact = false;
+                }
+            }
+            if all_exact {
+                Precision::Exact(sum)
+            } else {
+                Precision::Inexact(sum)
+            }
+        } else {
+            let est: usize = self
+                .schema
+                .fields()
+                .iter()
+                .map(|f| {
+                    rows.saturating_mul(estimate_field_bytes(f.data_type()) as usize)
+                })
+                .fold(0usize, usize::saturating_add);
+            Precision::Inexact(est)
+        };
+
+        let col_domains = if stats.column_statistics.len() == num_cols {
+            stats
+                .column_statistics
+                .iter()
+                .map(|cs| {
+                    if let Some(&dc) = cs.distinct_count.get_value()
+                        && dc > 0
+                    {
+                        return Some(dc);
+                    }
+                    if let (Some(min), Some(max)) =
+                        (cs.min_value.get_value(), cs.max_value.get_value())
+                        && let Some(card) = Interval::try_new(min.clone(), max.clone())
+                            .ok()
+                            .and_then(|iv| iv.cardinality())
+                        && card > 0
+                    {
+                        return Some(usize::try_from(card).unwrap_or(usize::MAX));
+                    }
+                    None
+                })
+                .collect()
+        } else {
+            vec![None; num_cols]
+        };
+
+        (
+            EstimatedCardinality {
+                num_rows: stats.num_rows,
+                total_byte_size,
+            },
+            col_domains,
+        )
+    }
+
+    /// Estimate combined filter selectivity of `self.pushed_predicate()` plus
+    /// `extra_predicates` over this scan's Parquet footer column statistics,
+    /// returning selectivity, tightened per-column distinct domain bounds,
+    /// and whether heuristic estimation or unresolved scalar subqueries were
+    /// involved.
+    pub(super) fn analyze_filter_selectivity(
+        &self,
+        extra_predicates: &[Arc<dyn PhysicalExpr>],
+        default_selectivity: f64,
+    ) -> ParquetFilterAnalysis {
+        let mut all_conjuncts: Vec<Arc<dyn PhysicalExpr>> = Vec::new();
+        if let Some(pred) = self.pushed_predicate() {
+            all_conjuncts.extend(split_conjunction(&pred).into_iter().cloned());
+        }
+        let file_schema = self.file_schema();
+        for pred in extra_predicates {
+            for c in split_conjunction(pred) {
+                match reassign_expr_columns(Arc::clone(c), file_schema) {
+                    Ok(rebound) => all_conjuncts.push(rebound),
+                    Err(_) => all_conjuncts.push(Arc::clone(c)),
+                }
+            }
+        }
+        if all_conjuncts.is_empty() {
+            return ParquetFilterAnalysis {
+                selectivity: 1.0,
+                tightened_domains: Vec::new(),
+                used_heuristic: false,
+                has_scalar_subquery: false,
+            };
+        }
+
+        let has_scalar_subquery = all_conjuncts.iter().any(|c| {
+            c.exists(|e| Ok(e.is::<ScalarSubqueryExpr>()))
+                .unwrap_or(false)
+        });
+
+        let mut tightened: Vec<(usize, usize)> = Vec::new();
+        for c in &all_conjuncts {
+            if let Some(name) = extract_const_equality_col_name(c)
+                && let Ok(idx) = self.schema.index_of(name)
+            {
+                tightened.push((idx, 1));
+            }
+        }
+
+        // Check for literal-false or contradictory equality across all conjuncts first.
+        let full_heuristic =
+            estimate_conjuncts_selectivity(&all_conjuncts, default_selectivity, None);
+        if full_heuristic == 0.0 {
+            return ParquetFilterAnalysis {
+                selectivity: 0.0,
+                tightened_domains: tightened,
+                used_heuristic: false,
+                has_scalar_subquery,
+            };
+        }
+
+        let (interval_sel, remaining) =
+            self.analyze_interval_selectivity_inclusive(None, extra_predicates);
+
+        let stats = self.config.as_ref().map(|c| c.statistics());
+        if let Some(ref s) = stats
+            && s.column_statistics.len() == file_schema.fields().len()
+        {
+            let interval_conjs: Vec<Arc<dyn PhysicalExpr>> = all_conjuncts
+                .iter()
+                .filter(|c| {
+                    let cols = collect_columns(c);
+                    !cols.is_empty()
+                        && cols.iter().all(|col| {
+                            s.column_statistics.get(col.index()).is_some_and(|cs| {
+                                cs.min_value.get_value().is_some()
+                                    && cs.max_value.get_value().is_some()
+                            })
+                        })
+                        && datafusion_physical_expr::intervals::utils::check_support(
+                            c,
+                            file_schema,
+                        )
+                })
+                .cloned()
+                .collect();
+            if !interval_conjs.is_empty()
+                && let Ok(ctx) =
+                    datafusion_physical_expr::AnalysisContext::try_from_statistics(
+                        file_schema,
+                        &s.column_statistics,
+                    )
+                && let Ok(res) = datafusion_physical_expr::analyze(
+                    &conjunction(interval_conjs),
+                    ctx,
+                    file_schema,
+                )
+            {
+                for b in res.boundaries {
+                    if let Some(card) =
+                        b.interval.as_ref().and_then(|iv| iv.cardinality())
+                        && card > 0
+                        && let Ok(proj_idx) = self.schema.index_of(b.column.name())
+                    {
+                        tightened.push((
+                            proj_idx,
+                            usize::try_from(card).unwrap_or(usize::MAX),
+                        ));
+                    }
+                }
+            }
+        }
+
+        let mut combined_sel = interval_sel.unwrap_or(1.0);
+        let mut final_remaining = Vec::with_capacity(remaining.len());
+        for c in remaining {
+            if let Some(in_list) = c.downcast_ref::<InListExpr>()
+                && let Some(col) = in_list.expr().downcast_ref::<Column>()
+            {
+                if !in_list.negated()
+                    && !in_list.list().is_empty()
+                    && let Ok(proj_idx) = self.schema.index_of(col.name())
+                {
+                    tightened.push((proj_idx, in_list.list().len()));
+                }
+                if let Some(ref s) = stats
+                    && s.column_statistics.len() == file_schema.fields().len()
+                    && let Some(cs) = s.column_statistics.get(col.index())
+                    && let (Some(min), Some(max)) =
+                        (cs.min_value.get_value(), cs.max_value.get_value())
+                    && let Some(span) = Interval::try_new(min.clone(), max.clone())
+                        .ok()
+                        .and_then(|iv| iv.cardinality())
+                    && span > 0
+                {
+                    let k = in_list.list().len().max(1) as f64;
+                    let in_sel = (k / (span as f64)).clamp(1e-6, 1.0);
+                    let sel = if in_list.negated() {
+                        (1.0 - in_sel).clamp(1e-6, 1.0)
+                    } else {
+                        in_sel
+                    };
+                    combined_sel *= sel;
+                    continue;
+                }
+            }
+            final_remaining.push(c);
+        }
+
+        let mut used_heuristic = has_scalar_subquery;
+        if !final_remaining.is_empty() {
+            let rem_sel = estimate_conjuncts_selectivity(
+                &final_remaining,
+                default_selectivity,
+                None,
+            );
+            if rem_sel == 0.0 {
+                return ParquetFilterAnalysis {
+                    selectivity: 0.0,
+                    tightened_domains: tightened,
+                    used_heuristic: false,
+                    has_scalar_subquery,
+                };
+            }
+            if rem_sel < 1.0 {
+                used_heuristic = true;
+            }
+            combined_sel *= rem_sel;
+        }
+        ParquetFilterAnalysis {
+            selectivity: combined_sel.clamp(1e-6, 1.0),
+            tightened_domains: tightened,
+            used_heuristic,
+            has_scalar_subquery,
+        }
     }
 
     /// Return projected scan statistics only when this scan is completely
@@ -2523,7 +2876,7 @@ fn build_pipeline_is_filtered(pipeline: &Pipeline) -> bool {
         }
         _ => {}
     }
-    if super::pipeline_filter_shift(&pipeline.source, &pipeline.operators) > 0 {
+    if pipeline_has_non_stage_filter(&pipeline.source, &pipeline.operators) {
         return true;
     }
     pipeline.operators.iter().any(|op| {
@@ -2706,13 +3059,13 @@ fn bind_pipeline_dynamic_join_filters_with_stages(
 
         for a_pos in 0..probe_op_indices.len() {
             let a = probe_op_indices[a_pos];
-            let (a_filter_id, a_null_eq, a_probe_keys, a_key_types, a_shift) =
+            let (a_filter_id, a_null_eq, a_probe_keys, a_key_types, a_filtered) =
                 match &operators[a] {
                     Operator::HashProbe(p) if p.kind.allows_dynamic_filter_pushdown() => {
                         let Sink::HashJoinBuild(sink) = &p.build_pipeline.sink else {
                             continue;
                         };
-                        let shift = super::pipeline_filter_shift(
+                        let filtered = pipeline_has_non_stage_filter(
                             &p.build_pipeline.source,
                             &p.build_pipeline.operators,
                         );
@@ -2721,7 +3074,7 @@ fn bind_pipeline_dynamic_join_filters_with_stages(
                             p.null_equality(),
                             p.probe_key_exprs().to_vec(),
                             sink.key_types().to_vec(),
-                            shift,
+                            filtered,
                         )
                     }
                     _ => continue,
@@ -2729,7 +3082,7 @@ fn bind_pipeline_dynamic_join_filters_with_stages(
             // Only propagate forward from genuinely filtered non-Stage builds
             // into unfiltered sibling builds so selective dimension tables run
             // before large unfiltered siblings without inverting stage-vs-dim order.
-            if a_shift == 0 || a_probe_keys.is_empty() {
+            if !a_filtered || a_probe_keys.is_empty() {
                 continue;
             }
 
@@ -2766,11 +3119,10 @@ fn bind_pipeline_dynamic_join_filters_with_stages(
                     {
                         continue;
                     }
-                    let b_shift = super::pipeline_filter_shift(
+                    if pipeline_has_non_stage_filter(
                         &b_probe.build_pipeline.source,
                         &b_probe.build_pipeline.operators,
-                    );
-                    if b_shift > 0 {
+                    ) {
                         continue;
                     }
                     let Sink::HashJoinBuild(b_sink) = &b_probe.build_pipeline.sink else {

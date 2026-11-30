@@ -2107,7 +2107,6 @@ impl AggregateSink {
         self.plan.phys_aggrs.len()
     }
 
-    #[cfg(feature = "parquet")]
     pub(super) fn group_exprs(&self) -> &[Arc<dyn PhysicalExpr>] {
         &self.group_exprs
     }
