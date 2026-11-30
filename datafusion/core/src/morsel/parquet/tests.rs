@@ -1166,6 +1166,7 @@ fn validate_dag_rejects_external_dynamic_join_filter_on_shared_stage() {
         output_schema: Arc::clone(&schema),
         estimate: est,
         col_domains: vec![None],
+        is_heuristic_estimate: false,
         dependencies: vec![],
         spill_budget_bytes: None,
     };
@@ -1186,6 +1187,7 @@ fn validate_dag_rejects_external_dynamic_join_filter_on_shared_stage() {
         output_schema: Arc::clone(&schema),
         estimate: est,
         col_domains: vec![None],
+        is_heuristic_estimate: false,
         dependencies: vec![StageId(0)],
         spill_budget_bytes: None,
     };

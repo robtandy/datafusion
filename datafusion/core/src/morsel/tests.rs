@@ -3224,6 +3224,7 @@ async fn multi_stage_dag_topological_barrier_mid_dag_drop_and_validator() -> Res
         output_schema: Arc::clone(&s1),
         estimate: EstimatedCardinality::empty(),
         col_domains: vec![Some(0)],
+        is_heuristic_estimate: false,
         dependencies: vec![StageId(0)],
         spill_budget_bytes: None,
     };
@@ -3262,6 +3263,7 @@ async fn multi_stage_dag_topological_barrier_mid_dag_drop_and_validator() -> Res
         output_schema: Arc::clone(&s1),
         estimate: EstimatedCardinality::empty(),
         col_domains: vec![Some(0)],
+        is_heuristic_estimate: false,
         dependencies: vec![],
         spill_budget_bytes: None,
     };
@@ -3654,17 +3656,23 @@ async fn window_out_of_core_paths_hit_ingest_recursive_split_and_sorted_fallback
 fn estimated_cardinality_choose_build_side_byte_size_tiebreak_and_absent() {
     use datafusion_common::stats::Precision;
     use hash_join::BuildSide;
-    use planner::{EstimatedCardinality, choose_build_side};
+    use planner::{EstimatedCardinality, SideBuildInfo, choose_build_side};
+
+    let plain = SideBuildInfo::default();
+    let stage = SideBuildInfo {
+        is_stage: true,
+        ..Default::default()
+    };
 
     // Smaller build byte cost wins even when `num_rows` is larger.
     let narrow_many = EstimatedCardinality::exact(1_000, 4_000);
     let wide_few = EstimatedCardinality::exact(200, 100_000);
     assert_eq!(
-        choose_build_side(narrow_many, wide_few, false, false),
+        choose_build_side(narrow_many, wide_few, plain, plain),
         BuildSide::Left
     );
     assert_eq!(
-        choose_build_side(wide_few, narrow_many, false, false),
+        choose_build_side(wide_few, narrow_many, plain, plain),
         BuildSide::Right
     );
 
@@ -3672,11 +3680,11 @@ fn estimated_cardinality_choose_build_side_byte_size_tiebreak_and_absent() {
     let fewer_rows = EstimatedCardinality::exact(50, 4_000);
     let more_rows = EstimatedCardinality::exact(500, 4_000);
     assert_eq!(
-        choose_build_side(fewer_rows, more_rows, false, false),
+        choose_build_side(fewer_rows, more_rows, plain, plain),
         BuildSide::Left
     );
     assert_eq!(
-        choose_build_side(more_rows, fewer_rows, false, false),
+        choose_build_side(more_rows, fewer_rows, plain, plain),
         BuildSide::Right
     );
 
@@ -3690,11 +3698,11 @@ fn estimated_cardinality_choose_build_side_byte_size_tiebreak_and_absent() {
         total_byte_size: Precision::Absent,
     };
     assert_eq!(
-        choose_build_side(rows_only_small, rows_only_large, false, false),
+        choose_build_side(rows_only_small, rows_only_large, plain, plain),
         BuildSide::Left
     );
     assert_eq!(
-        choose_build_side(rows_only_large, rows_only_small, false, false),
+        choose_build_side(rows_only_large, rows_only_small, plain, plain),
         BuildSide::Right
     );
 
@@ -3703,8 +3711,8 @@ fn estimated_cardinality_choose_build_side_byte_size_tiebreak_and_absent() {
         choose_build_side(
             EstimatedCardinality::empty(),
             EstimatedCardinality::absent(),
-            false,
-            false,
+            plain,
+            plain,
         ),
         BuildSide::Left
     );
@@ -3712,8 +3720,8 @@ fn estimated_cardinality_choose_build_side_byte_size_tiebreak_and_absent() {
         choose_build_side(
             EstimatedCardinality::absent(),
             EstimatedCardinality::empty(),
-            false,
-            false,
+            plain,
+            plain,
         ),
         BuildSide::Right
     );
@@ -3723,8 +3731,8 @@ fn estimated_cardinality_choose_build_side_byte_size_tiebreak_and_absent() {
         choose_build_side(
             EstimatedCardinality::absent(),
             EstimatedCardinality::absent(),
-            false,
-            false,
+            plain,
+            plain,
         ),
         BuildSide::Right
     );
@@ -3732,8 +3740,8 @@ fn estimated_cardinality_choose_build_side_byte_size_tiebreak_and_absent() {
         choose_build_side(
             EstimatedCardinality::absent(),
             EstimatedCardinality::absent(),
-            false,
-            true,
+            plain,
+            stage,
         ),
         BuildSide::Left
     );
@@ -3741,8 +3749,8 @@ fn estimated_cardinality_choose_build_side_byte_size_tiebreak_and_absent() {
         choose_build_side(
             EstimatedCardinality::exact(100, 800),
             EstimatedCardinality::absent(),
-            false,
-            false,
+            plain,
+            plain,
         ),
         BuildSide::Right
     );
@@ -3756,19 +3764,79 @@ fn estimated_cardinality_choose_build_side_byte_size_tiebreak_and_absent() {
     };
     let non_stage_close = EstimatedCardinality::exact(15, 240);
     assert_eq!(
-        choose_build_side(exact_stage, non_stage_close, true, false),
+        choose_build_side(exact_stage, non_stage_close, stage, plain),
         BuildSide::Left
     );
     let inexact_stage = EstimatedCardinality::inexact(1_000, 16_000);
     let non_stage_within_2x = EstimatedCardinality::exact(1_500, 24_000);
     assert_eq!(
-        choose_build_side(inexact_stage, non_stage_within_2x, true, false),
+        choose_build_side(inexact_stage, non_stage_within_2x, stage, plain),
         BuildSide::Right
     );
     let non_stage_much_larger = EstimatedCardinality::exact(10_000, 160_000);
     assert_eq!(
-        choose_build_side(inexact_stage, non_stage_much_larger, true, false),
+        choose_build_side(inexact_stage, non_stage_much_larger, stage, plain),
         BuildSide::Left
+    );
+
+    // Hysteresis: a nested-join pipeline whose base source is smaller than
+    // `other` requires >= 2x advantage; when flipping it would trap a larger
+    // base fact scan inside a nested build it requires >= 6x (exact NDV) or
+    // >= 8x (heuristic); and it never flips over a flat side filtered by an
+    // unresolved scalar subquery.
+    let nested_smaller_src = SideBuildInfo {
+        has_nested_join: true,
+        probe_source_cost: Some(100_000),
+        ..Default::default()
+    };
+    let nested_larger_src_exact = SideBuildInfo {
+        has_nested_join: true,
+        probe_source_cost: Some(1_000_000),
+        ..Default::default()
+    };
+    let nested_larger_src_heur = SideBuildInfo {
+        has_nested_join: true,
+        is_heuristic_estimate: true,
+        probe_source_cost: Some(1_000_000),
+        ..Default::default()
+    };
+    let flat_sq = SideBuildInfo {
+        is_heuristic_estimate: true,
+        has_scalar_subquery_filter: true,
+        ..Default::default()
+    };
+    let left_small = EstimatedCardinality::inexact(1_000, 16_000); // cost 64_000
+    let right_1_5x = EstimatedCardinality::exact(1_500, 24_000); // cost 96_000 (1.5x)
+    let right_3x = EstimatedCardinality::exact(3_000, 48_000); // cost 192_000 (3x)
+    let right_7x = EstimatedCardinality::exact(7_000, 112_000); // cost 448_000 (7x)
+    let right_10x = EstimatedCardinality::exact(10_000, 160_000); // cost 640_000 (10x)
+    assert_eq!(
+        choose_build_side(left_small, right_1_5x, nested_smaller_src, plain),
+        BuildSide::Right
+    );
+    assert_eq!(
+        choose_build_side(left_small, right_3x, nested_smaller_src, plain),
+        BuildSide::Left
+    );
+    assert_eq!(
+        choose_build_side(left_small, right_3x, nested_larger_src_exact, plain),
+        BuildSide::Right
+    );
+    assert_eq!(
+        choose_build_side(left_small, right_7x, nested_larger_src_exact, plain),
+        BuildSide::Left
+    );
+    assert_eq!(
+        choose_build_side(left_small, right_7x, nested_larger_src_heur, plain),
+        BuildSide::Right
+    );
+    assert_eq!(
+        choose_build_side(left_small, right_10x, nested_larger_src_heur, plain),
+        BuildSide::Left
+    );
+    assert_eq!(
+        choose_build_side(left_small, right_10x, nested_larger_src_heur, flat_sq),
+        BuildSide::Right
     );
 }
 
@@ -3899,6 +3967,7 @@ fn estimated_cardinality_propagation_limit_union_project_filter_and_stage() {
         output_schema: Arc::clone(&narrow),
         estimate: EstimatedCardinality::exact(10_000, 40_000),
         col_domains: vec![None],
+        is_heuristic_estimate: false,
         dependencies: vec![],
         spill_budget_bytes: None,
     };

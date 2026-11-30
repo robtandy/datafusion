@@ -6749,3 +6749,185 @@ async fn wave7b_filtered_inputs_stage_sources_and_absent_stats_parity() -> Resul
 
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wave7b_hysteresis_keeps_cte_self_join_flat_and_scalar_subquery_fact_on_probe()
+-> Result<()> {
+    // (a) Multi-consumer CTE self-join on a Utf8 key (q04-style):
+    //     Several filtered consumers of shared aggregate stages joined on a
+    //     Utf8 key must keep a flat left-deep probe pipeline without nesting
+    //     `HashJoinProbe` operators inside `[Build: ...]`.
+    let cust_schema = Arc::new(Schema::new(vec![
+        Field::new("ck", DataType::Int32, false),
+        Field::new("cid", DataType::Utf8, false),
+        Field::new("cname", DataType::Utf8, false),
+        Field::new("cemail", DataType::Utf8, false),
+    ]));
+    let cust_batch = RecordBatch::try_new(
+        Arc::clone(&cust_schema),
+        vec![
+            Arc::new(Int32Array::from_iter_values(0..2_000i32)),
+            Arc::new(StringArray::from_iter_values(
+                (0..2_000i32).map(|i| format!("CUST_{i:06}")),
+            )),
+            Arc::new(StringArray::from_iter_values(
+                (0..2_000i32).map(|i| format!("Customer Name Number {i:06}")),
+            )),
+            Arc::new(StringArray::from_iter_values(
+                (0..2_000i32).map(|i| format!("customer_{i:06}@example.org")),
+            )),
+        ],
+    )?;
+    let cust_dir = write_parquet_files(&[cust_batch], 1, 2_000)?;
+
+    let dt_schema = Arc::new(Schema::new(vec![
+        Field::new("dk", DataType::Int32, false),
+        Field::new("d_year", DataType::Int32, false),
+        Field::new("d_seq", DataType::Int32, false),
+    ]));
+    let dt_batch = RecordBatch::try_new(
+        Arc::clone(&dt_schema),
+        vec![
+            Arc::new(Int32Array::from_iter_values(0..3_000i32)),
+            Arc::new(Int32Array::from_iter_values(
+                (0..3_000i32).map(|i| 1995 + (i / 300)),
+            )),
+            Arc::new(Int32Array::from_iter_values((0..3_000i32).map(|i| i / 30))),
+        ],
+    )?;
+    let dt_dir = write_parquet_files(&[dt_batch], 1, 3_000)?;
+
+    let fact_schema = Arc::new(Schema::new(vec![
+        Field::new("f_ck", DataType::Int32, false),
+        Field::new("f_dk", DataType::Int32, false),
+        Field::new("f_addr", DataType::Int32, false),
+        Field::new("f_amt", DataType::Int64, false),
+    ]));
+    let fact_batch = RecordBatch::try_new(
+        Arc::clone(&fact_schema),
+        vec![
+            Arc::new(Int32Array::from_iter_values(
+                (0..30_000i32).map(|i| i % 2_000),
+            )),
+            Arc::new(Int32Array::from_iter_values(
+                (0..30_000i32).map(|i| 1_800 + (i % 600)),
+            )),
+            Arc::new(Int32Array::from_iter_values(
+                (0..30_000i32).map(|i| i % 4_000),
+            )),
+            Arc::new(Int64Array::from_iter_values(
+                (0..30_000i32).map(|i| 10 + (i % 50) as i64),
+            )),
+        ],
+    )?;
+    let fact_batches = vec![
+        fact_batch.slice(0, 15_000),
+        fact_batch.slice(15_000, 15_000),
+    ];
+    let fact_dir = write_parquet_files(&fact_batches, 2, 10_000)?;
+
+    let addr_schema = Arc::new(Schema::new(vec![
+        Field::new("ak", DataType::Int32, false),
+        Field::new("aregion", DataType::Utf8, false),
+    ]));
+    let addr_batch = RecordBatch::try_new(
+        Arc::clone(&addr_schema),
+        vec![
+            Arc::new(Int32Array::from_iter_values(0..4_000i32)),
+            Arc::new(StringArray::from_iter_values(
+                (0..4_000i32).map(|i| format!("REG_{:02}", i % 40)),
+            )),
+        ],
+    )?;
+    let addr_dir = write_parquet_files(&[addr_batch], 1, 4_000)?;
+
+    let make_ctx = |mode: &str| {
+        let cp = cust_dir.path().to_str().unwrap().to_owned();
+        let dp = dt_dir.path().to_str().unwrap().to_owned();
+        let fp = fact_dir.path().to_str().unwrap().to_owned();
+        let ap = addr_dir.path().to_str().unwrap().to_owned();
+        let mode = mode.to_owned();
+        async move {
+            let mut cfg = SessionConfig::new().with_target_partitions(4);
+            cfg.options_mut().execution.parquet.pushdown_filters = true;
+            cfg.options_mut().execution.parquet.pruning = true;
+            cfg.options_mut().execution.collect_statistics = true;
+            let ctx = SessionContext::new_with_config(cfg);
+            ctx.register_parquet("cust", &cp, ParquetReadOptions::default())
+                .await?;
+            ctx.register_parquet("dt", &dp, ParquetReadOptions::default())
+                .await?;
+            ctx.register_parquet("fact", &fp, ParquetReadOptions::default())
+                .await?;
+            ctx.register_parquet("addr", &ap, ParquetReadOptions::default())
+                .await?;
+            ctx.sql(&format!("SET datafusion.execution.morsel_mode = '{mode}'"))
+                .await?;
+            Ok::<_, DataFusionError>(ctx)
+        }
+    };
+
+    let stock = make_ctx("off").await?;
+    let native = make_ctx("required").await?;
+
+    // (a) CTE self-join with 4 filtered consumers of one shared aggregate stage
+    //     joined on Utf8 `cid` (2001/2002 with wider projection on one consumer
+    //     and `tot > 0` on others).
+    let cte_self_join_sql = "\
+        WITH yearly AS ( \
+            SELECT c.cid, c.cname, c.cemail, d.d_year, SUM(f.f_amt) AS tot \
+            FROM cust c \
+            INNER JOIN fact f ON c.ck = f.f_ck \
+            INNER JOIN dt d ON f.f_dk = d.dk \
+            WHERE d.d_year IN (2001, 2002) \
+            GROUP BY c.cid, c.cname, c.cemail, d.d_year \
+        ) \
+        SELECT y2.cid, y2.cname, y2.cemail, y1.tot + y2.tot + y3.tot + y4.tot AS s \
+        FROM yearly y1 \
+        INNER JOIN yearly y2 ON y1.cid = y2.cid \
+        INNER JOIN yearly y3 ON y1.cid = y3.cid \
+        INNER JOIN yearly y4 ON y1.cid = y4.cid \
+        WHERE y1.d_year = 2001 AND y1.tot > 0 \
+          AND y2.d_year = 2002 \
+          AND y3.d_year = 2001 AND y3.tot > 50 \
+          AND y4.d_year = 2002 AND y4.tot > 20 \
+          AND y2.tot >= y1.tot";
+    let (cte_plan, _) = assert_native_parity(&stock, &native, cte_self_join_sql).await?;
+    let cte_str = displayable(cte_plan.as_ref()).indent(true).to_string();
+    for seg in extract_build_segments(&cte_str) {
+        assert!(
+            !seg.contains("HashJoinProbe"),
+            "CTE self-join must not nest HashJoinProbe inside a build pipeline:\n  offending build: {seg}\n  full plan:\n{cte_str}"
+        );
+    }
+
+    // (b) Fact ⋈ dims join where one dimension (`dt`) has a scalar-subquery
+    //     range filter (`d_seq BETWEEN (SELECT ...) AND (SELECT ...)`): the
+    //     fact scan must stay on the probe side rather than becoming a nested
+    //     build under `dt`.
+    let scalar_sq_fact_sql = "\
+        WITH picked AS ( \
+            SELECT DISTINCT ck FROM cust WHERE ck < 100 \
+        ) \
+        SELECT COUNT(*), SUM(f.f_amt) \
+        FROM fact f \
+        INNER JOIN picked p ON f.f_ck = p.ck \
+        INNER JOIN addr a ON f.f_addr = a.ak \
+        INNER JOIN dt d ON f.f_dk = d.dk \
+        WHERE d.d_seq >= (SELECT MIN(d_seq) + 1 FROM dt WHERE d_year = 2001) \
+          AND d.d_seq <= (SELECT MIN(d_seq) + 3 FROM dt WHERE d_year = 2001)";
+    let (sq_plan, _) = assert_native_parity(&stock, &native, scalar_sq_fact_sql).await?;
+    let sq_str = displayable(sq_plan.as_ref()).indent(true).to_string();
+    for seg in extract_build_segments(&sq_str) {
+        assert!(
+            !seg.contains("NativeParquet[fact"),
+            "fact scan must stay on probe side when joining scalar-subquery-filtered dim:\n  offending build: {seg}\n  full plan:\n{sq_str}"
+        );
+    }
+    assert!(
+        metric(sq_plan.as_ref(), "join_dynamic_filters_pushed") > 0,
+        "expected dynamic join filters pushed into `fact` probe scan:\n{sq_str}"
+    );
+
+    Ok(())
+}
