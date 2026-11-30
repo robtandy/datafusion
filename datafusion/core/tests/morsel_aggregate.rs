@@ -4023,3 +4023,291 @@ async fn grouping_sets_radix_and_spill_parity() -> Result<()> {
 
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hierarchical_rollup_1_to_5_cols_nulls_empty_and_fallbacks_parity() -> Result<()>
+{
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("g1", DataType::Int32, true),
+        Field::new("g2", DataType::Utf8, true),
+        Field::new("g3", DataType::Int32, true),
+        Field::new("g4", DataType::Utf8, true),
+        Field::new("g5", DataType::Int32, true),
+        Field::new("v", DataType::Int64, true),
+        Field::new("f", DataType::Float64, true),
+        Field::new("d", DataType::Decimal128(10, 2), true),
+    ]));
+
+    // Include actual NULLs in every key column, all-NULL key rows, and NULL values.
+    let mut parts: Vec<Vec<RecordBatch>> = vec![Vec::new(); 4];
+    for p in 0..4usize {
+        let mut g1s = Vec::new();
+        let mut g2s = Vec::new();
+        let mut g3s = Vec::new();
+        let mut g4s = Vec::new();
+        let mut g5s = Vec::new();
+        let mut vs = Vec::new();
+        let mut fs = Vec::new();
+        let mut ds = Vec::new();
+        for i in 0..64usize {
+            let row = p * 64 + i;
+            if row % 29 == 0 {
+                // Explicit all-NULL key row (must stay distinct from subtotal NULLs!)
+                g1s.push(None);
+                g2s.push(None);
+                g3s.push(None);
+                g4s.push(None);
+                g5s.push(None);
+            } else {
+                g1s.push((row % 4 != 0).then_some((row % 4) as i32));
+                g2s.push((row % 3 != 0).then(|| format!("b{}", row % 3)));
+                g3s.push((row % 5 != 0).then_some((row % 5) as i32));
+                g4s.push((row % 3 != 1).then(|| format!("d{}", row % 3)));
+                g5s.push((row % 4 != 2).then_some((row % 4) as i32));
+            }
+            vs.push((row % 7 != 0).then_some((row as i64 % 50) - 15));
+            fs.push((row % 11 != 0).then_some(((row % 37) as f64) * 0.25));
+            ds.push((row % 13 != 0).then_some(((row as i128 % 900) - 200) * 100));
+        }
+        parts[p].push(RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(g1s)),
+                Arc::new(StringArray::from(g2s)),
+                Arc::new(Int32Array::from(g3s)),
+                Arc::new(StringArray::from(g4s)),
+                Arc::new(Int32Array::from(g5s)),
+                Arc::new(Int64Array::from(vs)),
+                Arc::new(Float64Array::from(fs)),
+                Arc::new(Decimal128Array::from(ds).with_precision_and_scale(10, 2)?),
+            ],
+        )?);
+    }
+
+    let table = Arc::new(MemTable::try_new(Arc::clone(&schema), parts)?);
+    let empty_table = Arc::new(MemTable::try_new(Arc::clone(&schema), vec![vec![]])?);
+
+    let stock = SessionContext::new_with_config(
+        SessionConfig::new()
+            .with_target_partitions(4)
+            .with_batch_size(64),
+    );
+    stock.register_table("t", Arc::clone(&table) as _)?;
+    stock.register_table("empty_t", Arc::clone(&empty_table) as _)?;
+
+    let mut cfg = SessionConfig::new()
+        .with_target_partitions(4)
+        .with_batch_size(64);
+    cfg.options_mut().execution.morsel_mode = datafusion::config::MorselMode::Required;
+    let native = morsel_context_with_config(4, cfg);
+    native.register_table("t", Arc::clone(&table) as _)?;
+    native.register_table("empty_t", Arc::clone(&empty_table) as _)?;
+
+    // 1..5 rollup columns MUST activate hierarchical rollup and match Stock 100%.
+    let hierarchical_queries: &[(&str, &str)] = &[
+        (
+            "SELECT g1, GROUPING(g1) AS gg1, COUNT(*), COUNT(v), SUM(v), AVG(f), AVG(d), MIN(v), MAX(v) FROM t GROUP BY ROLLUP(g1)",
+            "rollup_levels=2(hierarchical)",
+        ),
+        (
+            "SELECT g1, g2, GROUPING(g1) AS gg1, GROUPING(g2) AS gg2, GROUPING(g1, g2) AS gg12, COUNT(*), SUM(v), AVG(f), MIN(g2), MAX(v) FROM t GROUP BY ROLLUP(g1, g2)",
+            "rollup_levels=3(hierarchical)",
+        ),
+        (
+            "SELECT g1, g2, g3, GROUPING(g1, g2, g3) AS gg, COUNT(*), COUNT(v), SUM(v), SUM(d), AVG(f), MIN(v), MAX(v) FROM t GROUP BY ROLLUP(g1, g2, g3)",
+            "rollup_levels=4(hierarchical)",
+        ),
+        (
+            "SELECT g1, g2, g3, g4, GROUPING(g1, g2, g3, g4) AS gg, COUNT(*), SUM(v), AVG(f), MIN(v), MAX(v) FROM t GROUP BY ROLLUP(g1, g2, g3, g4)",
+            "rollup_levels=5(hierarchical)",
+        ),
+        (
+            "SELECT g1, g2, g3, g4, g5, GROUPING(g1, g2, g3, g4, g5) AS gg, COUNT(*), COUNT(v), SUM(v), AVG(f), MIN(v), MAX(v) FROM t GROUP BY ROLLUP(g1, g2, g3, g4, g5)",
+            "rollup_levels=6(hierarchical)",
+        ),
+        // Zero-aggregate hierarchical ROLLUP
+        (
+            "SELECT g1, g2, g3, GROUPING(g1, g2, g3) AS gg FROM t GROUP BY ROLLUP(g1, g2, g3)",
+            "rollup_levels=4(hierarchical)",
+        ),
+        // Empty input MUST emit exactly 1 grand-total row () for 1..5 columns
+        (
+            "SELECT g1, GROUPING(g1) AS gg, COUNT(*), COUNT(v), SUM(v), AVG(f), MIN(v), MAX(v) FROM empty_t GROUP BY ROLLUP(g1)",
+            "rollup_levels=2(hierarchical)",
+        ),
+        (
+            "SELECT g1, g2, g3, GROUPING(g1, g2, g3) AS gg, COUNT(*), COUNT(v), SUM(v), AVG(f), MIN(v), MAX(v) FROM empty_t GROUP BY ROLLUP(g1, g2, g3)",
+            "rollup_levels=4(hierarchical)",
+        ),
+        (
+            "SELECT g1, g2, g3, g4, g5, GROUPING(g1, g2, g3, g4, g5) AS gg, COUNT(*), SUM(v), AVG(d), MIN(v), MAX(v) FROM empty_t GROUP BY ROLLUP(g1, g2, g3, g4, g5)",
+            "rollup_levels=6(hierarchical)",
+        ),
+    ];
+
+    for (sql, expected_tag) in hierarchical_queries {
+        let plan = physical(&native, sql).await?;
+        let plan_str = displayable(plan.as_ref()).indent(true).to_string();
+        assert!(
+            plan_str.contains("MorselExec") && plan_str.contains(expected_tag),
+            "expected '{expected_tag}' for:\n{sql}\ngot:\n{plan_str}"
+        );
+        let expected = stock.sql(sql).await?.collect().await?;
+        let actual = collect(plan, native.task_ctx()).await?;
+        if sql.contains("empty_t") {
+            let total_rows: usize = actual.iter().map(RecordBatch::num_rows).sum();
+            assert_eq!(total_rows, 1, "empty ROLLUP must emit exactly 1 row: {sql}");
+        }
+        assert_float_batch_parity(&expected, &actual, 1e-11, sql)?;
+    }
+
+    // Non-decomposable COUNT(DISTINCT), CUBE, and GROUPING SETS MUST stay on
+    // the general grouping_sets path and still match Stock 100%.
+    let fallback_queries = [
+        "SELECT g1, g2, GROUPING(g1, g2) AS gg, COUNT(DISTINCT g3), SUM(v) FROM t GROUP BY ROLLUP(g1, g2)",
+        "SELECT g1, g2, g3, GROUPING(g1, g2, g3) AS gg, COUNT(*), SUM(v) FROM t GROUP BY CUBE(g1, g2, g3)",
+        "SELECT g1, g2, g3, GROUPING(g1, g2, g3) AS gg, COUNT(*), SUM(v) FROM t GROUP BY GROUPING SETS ((g1, g2, g3), (g1, g2), (g1), ())",
+        "SELECT g1, g2, GROUPING(g1, g2) AS gg, COUNT(*), SUM(v) FROM t GROUP BY GROUPING SETS ((g1), (g2), ())",
+    ];
+    for sql in fallback_queries {
+        let plan = physical(&native, sql).await?;
+        let plan_str = displayable(plan.as_ref()).indent(true).to_string();
+        assert!(
+            plan_str.contains("MorselExec")
+                && plan_str.contains("grouping_sets=")
+                && !plan_str.contains("(hierarchical)"),
+            "expected general grouping_sets fallback for:\n{sql}\ngot:\n{plan_str}"
+        );
+        let expected = stock.sql(sql).await?.collect().await?;
+        let actual = collect(plan, native.task_ctx()).await?;
+        assert_float_batch_parity(&expected, &actual, 1e-11, sql)?;
+    }
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hierarchical_rollup_4col_high_card_radix_and_tight_spill_parity() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("g1", DataType::Int32, true),
+        Field::new("g2", DataType::Int32, true),
+        Field::new("g3", DataType::Utf8, true),
+        Field::new("g4", DataType::Int32, true),
+        Field::new("v", DataType::Int64, true),
+        Field::new("f", DataType::Float64, true),
+    ]));
+
+    // 4-column ROLLUP with ~12,000 finest groups (> RADIX_TRANSITION_GROUPS)
+    // and actual NULLs in all 4 key columns -> tests multi-level radix finalize
+    // AND multi-level tight-memory out-of-core spilling (levels 4 -> 3 -> 2 -> 1 -> 0).
+    let mut parts = Vec::new();
+    for p in 0..4usize {
+        let mut g1s = Vec::with_capacity(8_000);
+        let mut g2s = Vec::with_capacity(8_000);
+        let mut g3s = Vec::with_capacity(8_000);
+        let mut g4s = Vec::with_capacity(8_000);
+        let mut vs = Vec::with_capacity(8_000);
+        let mut fs = Vec::with_capacity(8_000);
+        for i in 0..8_000usize {
+            let idx = p * 8_000 + i;
+            let k1 = (idx % 12) as i32;
+            let k2 = ((idx / 12) % 10) as i32;
+            let k3 = (idx / 120) % 10;
+            let k4 = ((idx / 1_200) % 10) as i32;
+            g1s.push((k1 != 0).then_some(k1));
+            g2s.push((k2 != 0).then_some(k2));
+            g3s.push((k3 != 0).then(|| format!("s_{k3:02}")));
+            g4s.push((k4 != 0).then_some(k4));
+            vs.push((idx % 9 != 0).then_some((idx as i64 % 73) - 20));
+            fs.push((idx % 11 != 0).then_some(((idx % 41) as f64) * 0.5));
+        }
+        parts.push(vec![RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(g1s)),
+                Arc::new(Int32Array::from(g2s)),
+                Arc::new(StringArray::from(g3s)),
+                Arc::new(Int32Array::from(g4s)),
+                Arc::new(Int64Array::from(vs)),
+                Arc::new(Float64Array::from(fs)),
+            ],
+        )?]);
+    }
+    let table = Arc::new(MemTable::try_new(Arc::clone(&schema), parts)?);
+
+    let sql = "SELECT g1, g2, g3, g4, GROUPING(g1, g2, g3, g4) AS gg, \
+                      COUNT(*), COUNT(v), SUM(v), AVG(f), MIN(v), MAX(v) \
+               FROM t GROUP BY ROLLUP(g1, g2, g3, g4)";
+
+    let stock = SessionContext::new_with_config(
+        SessionConfig::new()
+            .with_target_partitions(4)
+            .with_batch_size(4096),
+    );
+    stock.register_table("t", Arc::clone(&table) as _)?;
+    let expected = stock.sql(sql).await?.collect().await?;
+
+    // 1. In-memory parallel multi-level radix rollup (no spill).
+    let mut mem_cfg = SessionConfig::new()
+        .with_target_partitions(4)
+        .with_batch_size(4096);
+    mem_cfg.options_mut().execution.morsel_mode =
+        datafusion::config::MorselMode::Required;
+    let native_mem = morsel_context_with_config(4, mem_cfg);
+    native_mem.register_table("t", Arc::clone(&table) as _)?;
+    let mem_plan = physical(&native_mem, sql).await?;
+    let plan_str = displayable(mem_plan.as_ref()).indent(true).to_string();
+    assert!(
+        plan_str.contains("rollup_levels=5(hierarchical)"),
+        "expected hierarchical rollup plan, got:\n{plan_str}"
+    );
+    let mem_actual = collect(Arc::clone(&mem_plan), native_mem.task_ctx()).await?;
+    assert_eq!(
+        mem_plan
+            .metrics()
+            .and_then(|m| m.spill_count())
+            .unwrap_or(0),
+        0
+    );
+    assert_float_batch_parity(&expected, &mem_actual, 1e-11, sql)?;
+
+    // 2. Tight-memory 384 KiB FairSpillPool forcing multi-level out-of-core spilling.
+    let pool: Arc<dyn MemoryPool> = Arc::new(
+        datafusion::execution::memory_pool::FairSpillPool::new(384 * 1024),
+    );
+    let spill_dir = TempDir::new()?;
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&pool))
+        .with_temp_file_path(spill_dir.path())
+        .build_arc()?;
+    let mut cfg = SessionConfig::new()
+        .with_target_partitions(4)
+        .with_batch_size(1024);
+    cfg.options_mut().execution.morsel_mode = datafusion::config::MorselMode::Required;
+    cfg.options_mut().execution.sort_spill_reservation_bytes = 32 * 1024;
+    let state = SessionStateBuilder::new_with_default_features()
+        .with_config(cfg)
+        .with_runtime_env(runtime)
+        .with_query_planner(Arc::new(MorselQueryPlanner::new(
+            NonZeroUsize::new(4).unwrap(),
+        )))
+        .build();
+    let native_spill = SessionContext::new_with_state(state);
+    native_spill.register_table("t", Arc::clone(&table) as _)?;
+
+    let spill_plan = physical(&native_spill, sql).await?;
+    let spill_actual = collect(Arc::clone(&spill_plan), native_spill.task_ctx()).await?;
+    let spills = spill_plan
+        .metrics()
+        .and_then(|m| m.spill_count())
+        .unwrap_or(0);
+    assert!(
+        spills > 0,
+        "expected multi-level hierarchical rollup to spill under 384 KiB pool"
+    );
+    drop(spill_plan);
+    assert_eq!(pool.reserved(), 0, "memory pool must be fully released");
+    assert_float_batch_parity(&expected, &spill_actual, 1e-11, sql)?;
+
+    Ok(())
+}
