@@ -1957,23 +1957,6 @@ impl<'plan> Analyzer<'plan> {
             return None;
         }
 
-        // Compute common root conjuncts and per-occurrence residual filters.
-        let mut common_root: Vec<Expr> = Vec::new();
-        for c in &root_conjuncts[0] {
-            if root_conjuncts[1..].iter().all(|set| set.contains(c)) {
-                common_root.push(c.clone());
-            }
-        }
-        let mut residual_filters: Vec<Option<Expr>> = Vec::with_capacity(k);
-        for set in &root_conjuncts {
-            let varying: Vec<Expr> = set
-                .iter()
-                .filter(|c| !common_root.contains(c))
-                .cloned()
-                .collect();
-            residual_filters.push(conjunction_expr(varying));
-        }
-
         // Build per-slot rewrite specifications (in top-down path coordinates).
         let mut slot_rewrites: HashMap<Vec<u16>, SlotRewrite> = HashMap::new();
         let mut widened_to_unfiltered = false;
@@ -2030,6 +2013,40 @@ impl<'plan> Analyzer<'plan> {
             });
         }
 
+        // Only omit a root conjunct from per-consumer residual filters when it
+        // is provably enforced by `shared_plan`: every origin `(path, slot_expr)`
+        // of that conjunct in `rep` must appear at the EXACT SAME `path` in
+        // every occurrence `0..k` (so `path` is either unchanged or factors
+        // `slot_expr` out as a top-level common conjunct in the shared plan).
+        let rep_skel = self.nodes.get(&plan_ptr(rep))?.skeleton.as_ref()?;
+        let mut guaranteed_common_root: Vec<Expr> = Vec::new();
+        for pc in &rep_skel.pullable {
+            if pc.origins.is_empty() || guaranteed_common_root.contains(&pc.canon_expr) {
+                continue;
+            }
+            let enforced_at_same_slots = pc.origins.iter().all(|orig| {
+                let mut top_down_path = orig.slot_path.clone();
+                top_down_path.reverse();
+                per_occ_slots.iter().all(|occ_slots| {
+                    occ_slots
+                        .get(&top_down_path)
+                        .is_some_and(|conjs| conjs.contains(&orig.slot_canon_expr))
+                })
+            });
+            if enforced_at_same_slots {
+                guaranteed_common_root.push(pc.canon_expr.clone());
+            }
+        }
+        let mut residual_filters: Vec<Option<Expr>> = Vec::with_capacity(k);
+        for set in &root_conjuncts {
+            let varying: Vec<Expr> = set
+                .iter()
+                .filter(|c| !guaranteed_common_root.contains(c))
+                .cloned()
+                .collect();
+            residual_filters.push(conjunction_expr(varying));
+        }
+
         // Never select a non-blocking (Open) filter-factored candidate that
         // widens a filtered branch to unfiltered: `should_share_cse_node`
         // always rejects it, and selecting it here would shadow inner exact
@@ -2067,7 +2084,7 @@ impl<'plan> Analyzer<'plan> {
             visited_groups: HashSet::new(),
             visited_subqueries: HashSet::new(),
         };
-        collector.walk(root, &[], false);
+        collector.walk(root, &[], false, false);
 
         for sites in collector.sites_by_table.into_values() {
             if sites.len() < 2 {
@@ -3192,6 +3209,15 @@ fn rewrite_plan_slots(
             }
         }
 
+        // Fail closed if `cur` is a transparent `MaterializedCte(Cte)` wrapper
+        // whose continuation may hold the actual slot's `Filter` / `TableScan`.
+        if matches!(
+            cur,
+            LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(_))
+        ) {
+            return None;
+        }
+
         // First rewrite any deeper slots below `cur` (if any exist).
         let base_has_deeper = slot_rewrites
             .keys()
@@ -3413,7 +3439,18 @@ fn rewrite_skeleton_node(
                 schema: Arc::clone(&union.schema),
             }))
         }
-        _ => Some(plan.clone()),
+        _ => {
+            // Fail closed if deeper slot rewrites remain under an unhandled or
+            // transparent wrapper node (e.g. `MaterializedCte(Cte)`).
+            if slot_rewrites
+                .keys()
+                .any(|k| k.len() > cur_path.len() && k.starts_with(cur_path))
+            {
+                None
+            } else {
+                Some(plan.clone())
+            }
+        }
     }
 }
 
@@ -3454,16 +3491,27 @@ impl<'plan> SharedScanCollector<'_, 'plan> {
         plan: &'plan LogicalPlan,
         outer_join_siblings: &[&'plan LogicalPlan],
         directly_under_join: bool,
+        under_fetch_limit: bool,
     ) {
         if let LogicalPlan::SubqueryAlias(alias) = plan {
-            self.walk(&alias.input, outer_join_siblings, directly_under_join);
+            self.walk(
+                &alias.input,
+                outer_join_siblings,
+                directly_under_join,
+                under_fetch_limit,
+            );
             return;
         }
         if let LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) = plan {
             if cte.scans().is_ok_and(|s| !s.is_empty()) {
-                self.walk(cte.body(), &[], false);
+                self.walk(cte.body(), &[], false, false);
             }
-            self.walk(cte.continuation(), outer_join_siblings, false);
+            self.walk(
+                cte.continuation(),
+                outer_join_siblings,
+                false,
+                under_fetch_limit,
+            );
             return;
         }
 
@@ -3472,7 +3520,7 @@ impl<'plan> SharedScanCollector<'_, 'plan> {
             if matches!(occ.kind, CseKind::Structural { .. })
                 && self.visited_groups.insert(occ.group_id)
             {
-                self.walk_children(occ.representative, &[], false);
+                self.walk_children(occ.representative, &[], false, false);
             }
             return;
         }
@@ -3484,13 +3532,19 @@ impl<'plan> SharedScanCollector<'_, 'plan> {
                 plan,
                 outer_join_siblings,
                 directly_under_join,
+                under_fetch_limit,
             )
             && handled
         {
             return;
         }
 
-        self.walk_children(plan, outer_join_siblings, directly_under_join);
+        self.walk_children(
+            plan,
+            outer_join_siblings,
+            directly_under_join,
+            under_fetch_limit,
+        );
     }
 
     /// Returns `Some(true)` if `plan` terminates in a `TableScan` and was
@@ -3500,6 +3554,7 @@ impl<'plan> SharedScanCollector<'_, 'plan> {
         plan: &'plan LogicalPlan,
         outer_join_siblings: &[&'plan LogicalPlan],
         directly_under_join: bool,
+        under_fetch_limit: bool,
     ) -> Option<bool> {
         let mut filter_nodes: Vec<&'plan Filter> = Vec::new();
         let mut filter_ptrs: Vec<usize> = Vec::new();
@@ -3532,11 +3587,17 @@ impl<'plan> SharedScanCollector<'_, 'plan> {
                                 && let Some(&sub_root) =
                                     self.analyzer.subquery_roots.get(sq)
                             {
-                                self.walk(sub_root, &[], false);
+                                self.walk(sub_root, &[], false, false);
                             }
                         }
                     }
 
+                    // Do not fuse scans beneath a streaming `Limit` or
+                    // `Sort { fetch: Some(_) }` (TopN): materializing the full
+                    // scan loses early termination and TopN dynamic-filter pruning.
+                    if under_fetch_limit {
+                        return Some(true);
+                    }
                     if self.already_selected.contains_key(&plan_ptr(cur)) {
                         return Some(true);
                     }
@@ -3618,6 +3679,7 @@ impl<'plan> SharedScanCollector<'_, 'plan> {
         plan: &'plan LogicalPlan,
         outer_join_siblings: &[&'plan LogicalPlan],
         directly_under_join: bool,
+        under_fetch_limit: bool,
     ) {
         let mut sqs: Vec<&'plan Subquery> = Vec::new();
         for_each_scalar_subquery(plan, |sq| sqs.push(sq));
@@ -3625,7 +3687,7 @@ impl<'plan> SharedScanCollector<'_, 'plan> {
             if self.visited_subqueries.insert(sq.clone())
                 && let Some(&sub_root) = self.analyzer.subquery_roots.get(sq)
             {
-                self.walk(sub_root, &[], false);
+                self.walk(sub_root, &[], false, false);
             }
         }
 
@@ -3634,47 +3696,66 @@ impl<'plan> SharedScanCollector<'_, 'plan> {
                 let mut left_sibs = Vec::with_capacity(outer_join_siblings.len() + 1);
                 left_sibs.extend_from_slice(outer_join_siblings);
                 left_sibs.push(&join.right);
-                self.walk(&join.left, &left_sibs, true);
+                self.walk(&join.left, &left_sibs, true, under_fetch_limit);
 
                 let mut right_sibs = Vec::with_capacity(outer_join_siblings.len() + 1);
                 right_sibs.extend_from_slice(outer_join_siblings);
                 right_sibs.push(&join.left);
-                self.walk(&join.right, &right_sibs, true);
+                self.walk(&join.right, &right_sibs, true, under_fetch_limit);
             }
             LogicalPlan::Aggregate(agg) => {
-                let sibs = if agg.group_expr.is_empty()
-                    || matches!(agg.group_expr.as_slice(), [Expr::GroupingSet(_)])
-                {
-                    &[][..]
+                // An ungrouped scalar aggregate always consumes 100% of its
+                // input regardless of an enclosing `LIMIT k` (`k >= 1`), whereas
+                // a grouped aggregate under `LIMIT` can early-stop via
+                // `LimitedAggregateSink` / `LimitedDistinctSink`.
+                let (sibs, next_limit) = if agg.group_expr.is_empty() {
+                    (&[][..], false)
+                } else if matches!(agg.group_expr.as_slice(), [Expr::GroupingSet(_)]) {
+                    (&[][..], under_fetch_limit)
                 } else {
-                    outer_join_siblings
+                    (outer_join_siblings, under_fetch_limit)
                 };
-                self.walk(&agg.input, sibs, false);
+                self.walk(&agg.input, sibs, false, next_limit);
             }
             LogicalPlan::Window(window) => {
-                self.walk(&window.input, &[], false);
+                self.walk(&window.input, &[], false, false);
             }
             LogicalPlan::Distinct(Distinct::All(input)) => {
-                self.walk(input, outer_join_siblings, false);
+                self.walk(input, outer_join_siblings, false, under_fetch_limit);
             }
             LogicalPlan::Sort(sort) => {
-                let sibs = if sort.fetch.is_none() {
-                    outer_join_siblings
+                let (sibs, next_limit) = if sort.fetch.is_none() {
+                    (outer_join_siblings, under_fetch_limit)
                 } else {
-                    &[]
+                    (&[][..], true)
                 };
-                self.walk(&sort.input, sibs, false);
+                self.walk(&sort.input, sibs, false, next_limit);
             }
-            LogicalPlan::Limit(limit) => self.walk(&limit.input, &[], false),
-            LogicalPlan::Projection(proj) => {
-                self.walk(&proj.input, outer_join_siblings, directly_under_join)
+            LogicalPlan::Limit(limit) => {
+                let is_zero_fetch =
+                    matches!(limit.get_fetch_type(), Ok(FetchType::Literal(Some(0))));
+                if is_zero_fetch {
+                    return;
+                }
+                let has_fetch =
+                    !matches!(limit.get_fetch_type(), Ok(FetchType::Literal(None)));
+                self.walk(&limit.input, &[], false, under_fetch_limit || has_fetch);
             }
-            LogicalPlan::Filter(filter) => {
-                self.walk(&filter.input, outer_join_siblings, directly_under_join)
-            }
+            LogicalPlan::Projection(proj) => self.walk(
+                &proj.input,
+                outer_join_siblings,
+                directly_under_join,
+                under_fetch_limit,
+            ),
+            LogicalPlan::Filter(filter) => self.walk(
+                &filter.input,
+                outer_join_siblings,
+                directly_under_join,
+                under_fetch_limit,
+            ),
             LogicalPlan::Union(union) => {
                 for input in &union.inputs {
-                    self.walk(input, outer_join_siblings, false);
+                    self.walk(input, outer_join_siblings, false, under_fetch_limit);
                 }
             }
             _ => {}

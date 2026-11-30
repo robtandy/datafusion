@@ -2448,7 +2448,12 @@ pub(super) fn collect_pipeline_universal_filter_ids(
     }
 }
 
-fn mark_pipeline_universal_filter_id(pipeline: &mut Pipeline, filter_id: usize) {
+fn mark_pipeline_universal_filter_id(
+    pipeline: &mut Pipeline,
+    earlier_stages: &mut [StageSpec],
+    stage_ref_counts: &[usize],
+    filter_id: usize,
+) {
     match &mut pipeline.source {
         Source::Parquet(pq) => {
             if pq
@@ -2460,10 +2465,29 @@ fn mark_pipeline_universal_filter_id(pipeline: &mut Pipeline, filter_id: usize) 
                 pq.universal_shared_filter_ids.push(filter_id);
             }
         }
+        Source::Stage(stage_src)
+            if stage_src.stage_id.0 < earlier_stages.len()
+                && stage_ref_counts[stage_src.stage_id.0] == 1 =>
+        {
+            let (sub_earlier, rest) = earlier_stages.split_at_mut(stage_src.stage_id.0);
+            if let Some(sub_pipeline) = Arc::get_mut(&mut rest[0].pipeline) {
+                mark_pipeline_universal_filter_id(
+                    sub_pipeline,
+                    sub_earlier,
+                    stage_ref_counts,
+                    filter_id,
+                );
+            }
+        }
         Source::Union(union_src) => {
             for branch_arc in &mut union_src.branches {
                 if let Some(branch) = Arc::get_mut(branch_arc) {
-                    mark_pipeline_universal_filter_id(branch, filter_id);
+                    mark_pipeline_universal_filter_id(
+                        branch,
+                        earlier_stages,
+                        stage_ref_counts,
+                        filter_id,
+                    );
                 }
             }
         }
@@ -2474,7 +2498,12 @@ fn mark_pipeline_universal_filter_id(pipeline: &mut Pipeline, filter_id: usize) 
             && let Some(probe) = Arc::get_mut(probe_arc)
             && let Some(build_pipeline) = Arc::get_mut(&mut probe.build_pipeline)
         {
-            mark_pipeline_universal_filter_id(build_pipeline, filter_id);
+            mark_pipeline_universal_filter_id(
+                build_pipeline,
+                earlier_stages,
+                stage_ref_counts,
+                filter_id,
+            );
         }
     }
 }
@@ -3238,7 +3267,12 @@ fn push_universal_filter_into_shared_stages(
                     stage_ref_counts,
                 )?;
                 if sub_bound {
-                    mark_pipeline_universal_filter_id(target_pipeline, filter_id);
+                    mark_pipeline_universal_filter_id(
+                        target_pipeline,
+                        earlier_stages,
+                        stage_ref_counts,
+                        filter_id,
+                    );
                     bound_any = true;
                     any_pushdown |= sub_pushdown;
                 }
