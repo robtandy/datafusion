@@ -2901,9 +2901,9 @@ async fn wave7a_filter_factored_union_all_and_window_cte_reuse() -> Result<()> {
         let mut yrs = Vec::new();
         let mut regs = Vec::new();
         let mut amts = Vec::new();
-        for i in 0..160i64 {
+        for i in 0..400i64 {
             ks.push((i % 10) + 1);
-            yrs.push(2020 + (i % 4) as i32);
+            yrs.push(2015 + (i % 10) as i32);
             regs.push(match i % 4 {
                 0 => "North",
                 1 => "South",
@@ -4041,6 +4041,209 @@ async fn wave7a_shared_scan_skips_limit_and_topn_subqueries() -> Result<()> {
         agg_explain.contains("cse_scan_")
             && agg_explain.contains("(shared, consumers=3)"),
         "LIMIT above ungrouped scalar aggregates should still fuse into cse_scan_, got:\n{agg_explain}"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn wave7a_shared_scan_preserves_parquet_metadata_aggregate_folding() -> Result<()> {
+    let dir = TempDir::new()?;
+    let n = 4_000i64;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from((0..n).collect::<Vec<_>>())) as ArrayRef,
+            Arc::new(Int64Array::from((0..n).map(|i| i * 3).collect::<Vec<_>>())),
+        ],
+    )?;
+    let path = write_parquet_table(&dir, "meta_t", &[batch], 500)?;
+
+    let stock = stock_context(4, 256);
+    let native = morsel_context(4, 256, true, None, None);
+    for ctx in [&stock, &native] {
+        ctx.register_parquet("t", &path, ParquetReadOptions::default())
+            .await?;
+    }
+
+    for sql in [
+        "SELECT (SELECT MIN(k) FROM t) AS lo, (SELECT MAX(k) FROM t) AS hi",
+        "SELECT (SELECT MIN(k) FROM t) AS lo, (SELECT MAX(k) FROM t) AS hi, (SELECT COUNT(*) FROM t) AS cnt",
+    ] {
+        let (plan, _) = assert_parity(&stock, &native, sql, false).await?;
+        let explain = displayable(plan.as_ref()).indent(false).to_string();
+        assert!(
+            explain.contains("MetadataValues[t]") && !explain.contains("cse_scan_"),
+            "metadata-foldable scalar aggregates must use MetadataValues (not cse_scan_), got:\n{explain}"
+        );
+        let bytes_scanned = plan
+            .metrics()
+            .and_then(|m| m.sum_by_name("bytes_scanned"))
+            .map_or(0, |v| v.as_usize());
+        assert_eq!(
+            bytes_scanned, 0,
+            "metadata-foldable scalar aggregates must scan 0 bytes, got {bytes_scanned}\n{explain}"
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn wave7a_filter_factored_partial_outer_join_preserves_dynamic_filter_pruning()
+-> Result<()> {
+    let dir = TempDir::new()?;
+
+    // Fact table `t3` sorted by `(yr, k)` with 8 row groups per year across
+    // 3 years (2021, 2022, 2023) = 24 row groups total.
+    let t3_schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("yr", DataType::Int32, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let mut ks = Vec::new();
+    let mut yrs = Vec::new();
+    let mut vs = Vec::new();
+    for yr in [2021i32, 2022, 2023] {
+        for rg in 0..8i64 {
+            for r in 0..50i64 {
+                ks.push(rg * 50 + r);
+                yrs.push(yr);
+                vs.push(i64::from(yr) + rg * 10 + r);
+            }
+        }
+    }
+    let t3_batch = RecordBatch::try_new(
+        t3_schema,
+        vec![
+            Arc::new(Int64Array::from(ks)) as ArrayRef,
+            Arc::new(Int32Array::from(yrs)),
+            Arc::new(Int64Array::from(vs)),
+        ],
+    )?;
+
+    // Dimension table `d` where only `w < 50` (1 of 8 RGs per year) is 'hot'.
+    let d_schema = Arc::new(Schema::new(vec![
+        Field::new("w", DataType::Int64, false),
+        Field::new("flag", DataType::Utf8, false),
+    ]));
+    let d_batch = RecordBatch::try_new(
+        d_schema,
+        vec![
+            Arc::new(Int64Array::from((0..400i64).collect::<Vec<_>>())) as ArrayRef,
+            Arc::new(StringArray::from(
+                (0..400)
+                    .map(|i| if i < 20 { "hot" } else { "cold" })
+                    .collect::<Vec<_>>(),
+            )),
+        ],
+    )?;
+
+    let t3_path = write_parquet_table(&dir, "t3", &[t3_batch], 50)?;
+    let d_path = write_parquet_table(&dir, "d", &[d_batch], 400)?;
+
+    let metrics = Arc::new(MorselMetrics::default());
+    let stock = stock_context(4, 64);
+    let native = morsel_context(4, 64, true, None, Some(Arc::clone(&metrics)));
+    for ctx in [&stock, &native] {
+        ctx.register_parquet("t3", &t3_path, ParquetReadOptions::default())
+            .await?;
+        ctx.register_parquet("d", &d_path, ParquetReadOptions::default())
+            .await?;
+    }
+
+    // 1. 2-branch mixed case: one consumer joins selective `d`, the other does not.
+    let cte_2_sql = "
+        WITH g AS (SELECT k, yr, SUM(v) AS s FROM t3 GROUP BY k, yr)
+        SELECT
+            (SELECT SUM(a.s) FROM g a JOIN d ON a.k = d.w WHERE d.flag = 'hot' AND a.yr = 2021) AS s21,
+            (SELECT SUM(s) FROM g WHERE yr = 2022) AS s22
+    ";
+    let unshared_2_sql = "
+        SELECT
+            (SELECT SUM(a.s) FROM (SELECT k, yr, SUM(v) AS s FROM t3 WHERE yr = 2021 GROUP BY k, yr) a JOIN d ON a.k = d.w WHERE d.flag = 'hot') AS s21,
+            (SELECT SUM(s) FROM (SELECT k, yr, SUM(v + 0) AS s FROM t3 WHERE yr = 2022 GROUP BY k, yr) b) AS s22
+    ";
+
+    let (cte_2_plan, _) = assert_parity(&stock, &native, cte_2_sql, false).await?;
+    let cte_2_runs = metrics.take_runs();
+    let cte_2_claims: usize = cte_2_runs[0]
+        .sum_by_name("morsels_claimed")
+        .map_or(0, |v| v.as_usize());
+    let cte_2_bytes = cte_2_plan
+        .metrics()
+        .and_then(|m| m.sum_by_name("bytes_scanned"))
+        .map_or(0, |v| v.as_usize());
+
+    let (unsh_2_plan, _) = assert_parity(&stock, &native, unshared_2_sql, false).await?;
+    let unsh_2_runs = metrics.take_runs();
+    let unsh_2_claims: usize = unsh_2_runs[0]
+        .sum_by_name("morsels_claimed")
+        .map_or(0, |v| v.as_usize());
+    let unsh_2_bytes = unsh_2_plan
+        .metrics()
+        .and_then(|m| m.sum_by_name("bytes_scanned"))
+        .map_or(0, |v| v.as_usize());
+
+    assert!(
+        cte_2_claims <= unsh_2_claims,
+        "2-branch partial-outer-join CTE claimed more morsels ({cte_2_claims}) than unshared ({unsh_2_claims})\n{}",
+        displayable(cte_2_plan.as_ref()).indent(false)
+    );
+    assert!(
+        cte_2_bytes <= unsh_2_bytes,
+        "2-branch partial-outer-join CTE scanned more bytes ({cte_2_bytes}) than unshared ({unsh_2_bytes})\n{}",
+        displayable(cte_2_plan.as_ref()).indent(false)
+    );
+
+    // 2. 3-branch mixed case: two dim-filtered years + one unjoined year.
+    let cte_3_sql = "
+        WITH g AS (SELECT k, yr, SUM(v) AS s FROM t3 GROUP BY k, yr)
+        SELECT
+            (SELECT SUM(a.s) FROM g a JOIN d ON a.k = d.w WHERE d.flag = 'hot' AND a.yr = 2021) AS s21,
+            (SELECT SUM(s) FROM g WHERE yr = 2022) AS s22,
+            (SELECT SUM(b.s) FROM g b JOIN d ON b.k = d.w WHERE d.flag = 'hot' AND b.yr = 2023) AS s23
+    ";
+    let unshared_3_sql = "
+        SELECT
+            (SELECT SUM(a.s) FROM (SELECT k, yr, SUM(v) AS s FROM t3 WHERE yr = 2021 GROUP BY k, yr) a JOIN d ON a.k = d.w WHERE d.flag = 'hot') AS s21,
+            (SELECT SUM(s) FROM (SELECT k, yr, SUM(v + 0) AS s FROM t3 WHERE yr = 2022 GROUP BY k, yr) b) AS s22,
+            (SELECT SUM(c.s) FROM (SELECT k, yr, SUM(v + 0 + 0) AS s FROM t3 WHERE yr = 2023 GROUP BY k, yr) c JOIN d ON c.k = d.w WHERE d.flag = 'hot') AS s23
+    ";
+
+    let (cte_3_plan, _) = assert_parity(&stock, &native, cte_3_sql, false).await?;
+    let cte_3_runs = metrics.take_runs();
+    let cte_3_claims: usize = cte_3_runs[0]
+        .sum_by_name("morsels_claimed")
+        .map_or(0, |v| v.as_usize());
+    let cte_3_bytes = cte_3_plan
+        .metrics()
+        .and_then(|m| m.sum_by_name("bytes_scanned"))
+        .map_or(0, |v| v.as_usize());
+
+    let (unsh_3_plan, _) = assert_parity(&stock, &native, unshared_3_sql, false).await?;
+    let unsh_3_runs = metrics.take_runs();
+    let unsh_3_claims: usize = unsh_3_runs[0]
+        .sum_by_name("morsels_claimed")
+        .map_or(0, |v| v.as_usize());
+    let unsh_3_bytes = unsh_3_plan
+        .metrics()
+        .and_then(|m| m.sum_by_name("bytes_scanned"))
+        .map_or(0, |v| v.as_usize());
+
+    assert!(
+        cte_3_claims <= unsh_3_claims,
+        "3-branch partial-outer-join CTE claimed more morsels ({cte_3_claims}) than unshared ({unsh_3_claims})\n{}",
+        displayable(cte_3_plan.as_ref()).indent(false)
+    );
+    assert!(
+        cte_3_bytes <= unsh_3_bytes,
+        "3-branch partial-outer-join CTE scanned more bytes ({cte_3_bytes}) than unshared ({unsh_3_bytes})\n{}",
+        displayable(cte_3_plan.as_ref()).indent(false)
     );
 
     Ok(())
