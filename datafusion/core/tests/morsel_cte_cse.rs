@@ -3630,3 +3630,418 @@ async fn wave7a_oom_and_cancellation_cleanup() -> Result<()> {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn wave7a_universal_dynamic_filter_nested_stage_prefer_required_and_refusal()
+-> Result<()> {
+    let dir = TempDir::new()?;
+
+    // 10 sorted row groups on `k` (RG r has k in [r*10 .. r*10 + 9]) so a
+    // selective `dim` filter (`dk < 10`) prunes 9/10 row groups of `f1` when
+    // universal dynamic join filter pushdown binds across the nested stage.
+    let f1_schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("cat", DataType::Int32, false),
+        Field::new("amt", DataType::Int64, false),
+    ]));
+    let mut ks = Vec::new();
+    let mut cats = Vec::new();
+    let mut amts = Vec::new();
+    for rg in 0..10i64 {
+        for r in 0..100i64 {
+            ks.push(rg * 10 + (r % 10));
+            cats.push((r % 4) as i32);
+            amts.push((rg + 1) * 10 + r);
+        }
+    }
+    let f1_batch = RecordBatch::try_new(
+        f1_schema,
+        vec![
+            Arc::new(Int64Array::from(ks)) as ArrayRef,
+            Arc::new(Int32Array::from(cats)),
+            Arc::new(Int64Array::from(amts)),
+        ],
+    )?;
+
+    let dim_schema = Arc::new(Schema::new(vec![
+        Field::new("dk", DataType::Int64, false),
+        Field::new("tag", DataType::Utf8, false),
+    ]));
+    let dim_batch = RecordBatch::try_new(
+        dim_schema,
+        vec![
+            Arc::new(Int64Array::from((0..100i64).collect::<Vec<_>>())) as ArrayRef,
+            Arc::new(StringArray::from(
+                (0..100)
+                    .map(|i| if i < 5 { "hot" } else { "cold" })
+                    .collect::<Vec<_>>(),
+            )),
+        ],
+    )?;
+
+    let f1_path = write_parquet_table(&dir, "f1", &[f1_batch], 100)?;
+    let dim_path = write_parquet_table(&dir, "dim", &[dim_batch], 100)?;
+
+    let make_ctx = |mode: MorselMode, metrics: Option<Arc<MorselMetrics>>| {
+        let mut config = SessionConfig::new()
+            .with_target_partitions(4)
+            .with_batch_size(64);
+        config.options_mut().execution.morsel_mode = mode;
+        config.options_mut().execution.parquet.pushdown_filters = true;
+        config.options_mut().execution.parquet.reorder_filters = true;
+        config
+            .options_mut()
+            .optimizer
+            .enable_dynamic_filter_pushdown = true;
+        config
+            .options_mut()
+            .optimizer
+            .enable_join_dynamic_filter_pushdown = true;
+        if let Some(m) = metrics {
+            config = config.with_extension(m);
+        }
+        SessionContext::new_with_state(
+            SessionStateBuilder::new_with_default_features()
+                .with_config(config)
+                .with_query_planner(Arc::new(MorselQueryPlanner::new(
+                    NonZeroUsize::new(4).unwrap(),
+                )))
+                .build(),
+        )
+    };
+
+    let stock = stock_context(4, 64);
+    let metrics_req = Arc::new(MorselMetrics::default());
+    let native_req = make_ctx(MorselMode::Required, Some(Arc::clone(&metrics_req)));
+    let native_pref = make_ctx(MorselMode::Prefer, None);
+    for ctx in [&stock, &native_req, &native_pref] {
+        ctx.register_parquet("f1", &f1_path, ParquetReadOptions::default())
+            .await?;
+        ctx.register_parquet("dim", &dim_path, ParquetReadOptions::default())
+            .await?;
+    }
+
+    // 1. Nested aggregate CTE `g` joined with itself AND selective `dim`:
+    //    both consumers of `g` join on `k = d.dk`, so universal dynamic join
+    //    filter pushdown must cross `Stage 1 (cse) -> Stage 0 (f1)` cleanly in
+    //    both Prefer and Required modes and prune `f1` row groups!
+    let nested_univ_sql = "
+        WITH g AS (
+            SELECT k, SUM(s) AS ss
+            FROM (
+                SELECT k, cat, SUM(amt) AS s
+                FROM f1
+                GROUP BY k, cat
+            ) inner_g
+            GROUP BY k
+        )
+        SELECT a.k, a.ss AS s1, b.ss AS s2, d.tag
+        FROM g a
+        JOIN g b ON a.k = b.k
+        JOIN dim d ON a.k = d.dk
+        WHERE d.tag = 'hot'
+        ORDER BY a.k
+    ";
+
+    let (req_plan, req_batches) =
+        assert_parity(&stock, &native_req, nested_univ_sql, true).await?;
+    assert_eq!(
+        req_batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+        5
+    );
+    let req_explain = displayable(req_plan.as_ref()).indent(false).to_string();
+    assert!(
+        req_explain.contains("(shared, consumers=2)"),
+        "expected shared stage for nested aggregate CTE, got:\n{req_explain}"
+    );
+    let dyn_pushed = req_plan
+        .metrics()
+        .and_then(|m| m.sum_by_name("join_dynamic_filters_pushed"))
+        .map_or(0, |v| v.as_usize());
+    assert!(
+        dyn_pushed > 0,
+        "expected universal dynamic join filter to bind across nested stage (dyn_pushed={dyn_pushed})\n{req_explain}"
+    );
+    let runs = metrics_req.take_runs();
+    assert_eq!(runs.len(), 1);
+    let f1_claims: usize = runs[0]
+        .iter()
+        .filter(|m| {
+            m.value().name() == "morsels_claimed"
+                && m.labels()
+                    .iter()
+                    .any(|l| l.name() == "pipeline" && l.value() == "stage_0")
+        })
+        .map(|m| m.value().as_usize())
+        .sum();
+    assert!(
+        f1_claims < 10,
+        "universal dynamic filter should prune f1 row groups (expected < 10, got {f1_claims})\n{req_explain}"
+    );
+
+    // Also verify `MorselMode::Prefer` plans natively without error and matches Stock.
+    let (pref_plan, _) =
+        assert_parity(&stock, &native_pref, nested_univ_sql, true).await?;
+    assert_eq!(pref_plan.name(), "MorselExec");
+
+    // 2. Negative refusal case: `g` has 2 consumers, but ONLY ONE consumer is
+    //    inner-joined with `dim` while the other is NOT constrained by `dim`.
+    //    Universal pushdown MUST be refused so the unfiltered consumer is never
+    //    corrupted by `dim`'s selective filter!
+    let non_universal_sql = "
+        WITH g AS (
+            SELECT k, SUM(s) AS ss
+            FROM (
+                SELECT k, cat, SUM(amt) AS s
+                FROM f1
+                GROUP BY k, cat
+            ) inner_g
+            GROUP BY k
+        )
+        SELECT a.hot_sum, b.all_sum
+        FROM (
+            SELECT SUM(g.ss) AS hot_sum
+            FROM g
+            JOIN dim d ON g.k = d.dk
+            WHERE d.tag = 'hot'
+        ) a
+        CROSS JOIN (
+            SELECT SUM(g.ss) AS all_sum
+            FROM g
+        ) b
+    ";
+    let (nu_plan, _) =
+        assert_parity(&stock, &native_req, non_universal_sql, false).await?;
+    let nu_explain = displayable(nu_plan.as_ref()).indent(false).to_string();
+    assert!(
+        nu_explain.contains("(shared, consumers=2)"),
+        "expected shared stage for non-universal refusal test, got:\n{nu_explain}"
+    );
+    let nu_runs = metrics_req.take_runs();
+    assert_eq!(nu_runs.len(), 1);
+    let nu_f1_claims: usize = nu_runs[0]
+        .iter()
+        .filter(|m| {
+            m.value().name() == "morsels_claimed"
+                && m.labels()
+                    .iter()
+                    .any(|l| l.name() == "pipeline" && l.value() == "stage_0")
+        })
+        .map(|m| m.value().as_usize())
+        .sum();
+    assert_eq!(
+        nu_f1_claims, 10,
+        "non-universal dim filter must NOT prune shared f1 stage (expected all 10 RGs, got {nu_f1_claims})\n{nu_explain}"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn wave7a_filter_factored_different_slot_common_conjunct_preserves_residual()
+-> Result<()> {
+    use datafusion::optimizer::Optimizer;
+
+    let dir = TempDir::new()?;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("yr", DataType::Int32, false),
+        Field::new("amt", DataType::Int64, false),
+    ]));
+    // 50 distinct keys (0..50) across 5 years (2018..2022) = 250 rows.
+    let mut ks = Vec::new();
+    let mut yrs = Vec::new();
+    let mut amts = Vec::new();
+    for k in 0..50i64 {
+        for yr in 2018..2023i32 {
+            ks.push(k);
+            yrs.push(yr);
+            amts.push(k * 10 + i64::from(yr));
+        }
+    }
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(ks)) as ArrayRef,
+            Arc::new(Int32Array::from(yrs)),
+            Arc::new(Int64Array::from(amts)),
+        ],
+    )?;
+    let path = write_parquet_table(&dir, "f1", &[batch], 50)?;
+
+    // Remove `push_down_filter` so the two branches keep `yr = 2020` at
+    // DIFFERENT slots (slot [] above inner Agg vs slot [0, 0] below inner Agg).
+    let make_no_pushdown_ctx = |morsel_mode: MorselMode| {
+        let mut config = SessionConfig::new()
+            .with_target_partitions(4)
+            .with_batch_size(64);
+        config.options_mut().execution.morsel_mode = morsel_mode;
+        let rules: Vec<_> = Optimizer::new()
+            .rules
+            .into_iter()
+            .filter(|r| r.name() != "push_down_filter")
+            .collect();
+        let mut builder = SessionStateBuilder::new_with_default_features()
+            .with_config(config)
+            .with_optimizer_rules(rules);
+        if morsel_mode != MorselMode::Off {
+            builder = builder.with_query_planner(Arc::new(MorselQueryPlanner::new(
+                NonZeroUsize::new(4).unwrap(),
+            )));
+        }
+        SessionContext::new_with_state(builder.build())
+    };
+
+    let stock = make_no_pushdown_ctx(MorselMode::Off);
+    let native = make_no_pushdown_ctx(MorselMode::Required);
+    for ctx in [&stock, &native] {
+        ctx.register_parquet("f1", &path, ParquetReadOptions::default())
+            .await?;
+    }
+
+    async fn build_union_plan(
+        ctx: &SessionContext,
+    ) -> Result<datafusion::logical_expr::LogicalPlan> {
+        use datafusion::logical_expr::{LogicalPlanBuilder, col, lit};
+        let scan1 = ctx.table("f1").await?.into_unoptimized_plan();
+        // Branch 1: Agg(k, yr) <- Filter(yr = 2020) <- Agg(k, yr) <- Filter(k < 10) <- f1
+        let b1 = LogicalPlanBuilder::from(scan1)
+            .filter(col("k").lt(lit(10i64)))?
+            .aggregate(
+                vec![col("k"), col("yr")],
+                Vec::<datafusion::logical_expr::Expr>::new(),
+            )?
+            .filter(col("yr").eq(lit(2020i32)))?
+            .aggregate(
+                vec![col("k"), col("yr")],
+                Vec::<datafusion::logical_expr::Expr>::new(),
+            )?
+            .build()?;
+
+        let scan2 = ctx.table("f1").await?.into_unoptimized_plan();
+        // Branch 2: Agg(k, yr) <- Agg(k, yr) <- Filter(yr = 2020 AND k > 40) <- f1
+        let b2 = LogicalPlanBuilder::from(scan2)
+            .filter(col("yr").eq(lit(2020i32)).and(col("k").gt(lit(40i64))))?
+            .aggregate(
+                vec![col("k"), col("yr")],
+                Vec::<datafusion::logical_expr::Expr>::new(),
+            )?
+            .aggregate(
+                vec![col("k"), col("yr")],
+                Vec::<datafusion::logical_expr::Expr>::new(),
+            )?
+            .build()?;
+
+        LogicalPlanBuilder::from(b1).union(b2)?.build()
+    }
+
+    let stock_lp = build_union_plan(&stock).await?;
+    let native_lp = build_union_plan(&native).await?;
+
+    let stock_df = stock.execute_logical_plan(stock_lp).await?;
+    let expected = stock_df.collect().await?;
+
+    let native_df = native.execute_logical_plan(native_lp).await?;
+    let native_plan = native_df.create_physical_plan().await?;
+    assert_eq!(native_plan.name(), "MorselExec");
+    let actual = collect(Arc::clone(&native_plan), native.task_ctx()).await?;
+
+    let actual_rows = to_rows(&actual, true)?;
+    let expected_rows = to_rows(&expected, true)?;
+    assert_eq!(
+        expected_rows.len(),
+        19,
+        "expected 10 (k<10) + 9 (k>40) = 19 rows for yr=2020"
+    );
+    assert_eq!(
+        actual_rows, expected_rows,
+        "common root conjunct from different slots must NOT be dropped from residual filter"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn wave7a_shared_scan_skips_limit_and_topn_subqueries() -> Result<()> {
+    let dir = TempDir::new()?;
+    let n = 4_000i64;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("qty", DataType::Int32, false),
+        Field::new("price", DataType::Int64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(
+                (0..n)
+                    .map(|i| ((i * 7) % 100) as i32 + 1)
+                    .collect::<Vec<_>>(),
+            )) as ArrayRef,
+            Arc::new(Int64Array::from(
+                (0..n).map(|i| (i * 19) % 10_000).collect::<Vec<_>>(),
+            )),
+        ],
+    )?;
+    let path = write_parquet_table(&dir, "lim_t", &[batch], 500)?;
+
+    let stock = stock_context(4, 256);
+    let native = morsel_context(4, 256, true, None, None);
+    for ctx in [&stock, &native] {
+        ctx.register_parquet("lim_t", &path, ParquetReadOptions::default())
+            .await?;
+    }
+
+    // 1. Multiple filtered TopN (`ORDER BY ... LIMIT n`) subqueries must NOT
+    //    fuse into a fully materialized `cse_scan_` stage (preserves TopN
+    //    dynamic-filter pruning).
+    let topn_sql = "
+        SELECT a.price AS p1, b.price AS p2, c.price AS p3
+        FROM
+            (SELECT price FROM lim_t WHERE qty BETWEEN 1 AND 30 ORDER BY price DESC LIMIT 5) a,
+            (SELECT price FROM lim_t WHERE qty BETWEEN 31 AND 60 ORDER BY price DESC LIMIT 5) b,
+            (SELECT price FROM lim_t WHERE qty BETWEEN 61 AND 90 ORDER BY price DESC LIMIT 5) c
+        ORDER BY p1, p2, p3
+    ";
+    let (topn_plan, _) = assert_parity(&stock, &native, topn_sql, true).await?;
+    let topn_explain = displayable(topn_plan.as_ref()).indent(false).to_string();
+    assert!(
+        !topn_explain.contains("cse_scan_"),
+        "filtered TopN subqueries must NOT fuse into cse_scan_ stage, got:\n{topn_explain}"
+    );
+
+    // 2. Multiple filtered streaming `LIMIT n` subqueries must NOT fuse into a
+    //    fully materialized `cse_scan_` stage (preserves early termination).
+    let limit_sql = "
+        SELECT
+            (SELECT COUNT(*) FROM (SELECT price FROM lim_t WHERE qty BETWEEN 1 AND 30 LIMIT 5) s1) AS c1,
+            (SELECT COUNT(*) FROM (SELECT price FROM lim_t WHERE qty BETWEEN 31 AND 60 LIMIT 5) s2) AS c2,
+            (SELECT COUNT(*) FROM (SELECT price FROM lim_t WHERE qty BETWEEN 61 AND 90 LIMIT 5) s3) AS c3
+    ";
+    let (lim_plan, _) = assert_parity(&stock, &native, limit_sql, false).await?;
+    let lim_explain = displayable(lim_plan.as_ref()).indent(false).to_string();
+    assert!(
+        !lim_explain.contains("cse_scan_"),
+        "filtered LIMIT subqueries must NOT fuse into cse_scan_ stage, got:\n{lim_explain}"
+    );
+
+    // 3. Positive control: `LIMIT 100` ABOVE an ungrouped scalar aggregate
+    //    (which always consumes 100% of its input) STILL fuses into `cse_scan_`.
+    let scalar_agg_limit_sql = "
+        SELECT *
+        FROM
+            (SELECT AVG(price) AS a1 FROM lim_t WHERE qty BETWEEN 1 AND 30) s1,
+            (SELECT AVG(price) AS a2 FROM lim_t WHERE qty BETWEEN 31 AND 60) s2,
+            (SELECT AVG(price) AS a3 FROM lim_t WHERE qty BETWEEN 61 AND 90) s3
+        LIMIT 100
+    ";
+    let (agg_plan, _) =
+        assert_parity(&stock, &native, scalar_agg_limit_sql, false).await?;
+    let agg_explain = displayable(agg_plan.as_ref()).indent(false).to_string();
+    assert!(
+        agg_explain.contains("cse_scan_")
+            && agg_explain.contains("(shared, consumers=3)"),
+        "LIMIT above ungrouped scalar aggregates should still fuse into cse_scan_, got:\n{agg_explain}"
+    );
+
+    Ok(())
+}
