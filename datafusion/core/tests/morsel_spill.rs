@@ -742,7 +742,9 @@ async fn parquet_spilled_join_group_by_and_float_nan_parity() -> Result<()> {
     let expected = stock.sql(sql).await?.collect().await?;
 
     for pushdown in [false, true] {
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(2 * 1024 * 1024));
+        // 1.5 MiB pool forces spill even when zero-payload `p` is chosen as
+        // the build side under exact Parquet statistics.
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1536 * 1024));
         let runtime = runtime_with_pool(Arc::clone(&pool), None)?;
         let ctx = morsel_context_with_pushdown(4, 512, Arc::clone(&runtime), pushdown)?;
         ctx.register_parquet("b", &b_path, ParquetReadOptions::default())

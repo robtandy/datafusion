@@ -1126,8 +1126,8 @@ fn is_small_single_file_build_requires_known_bounded_row_count() {
 
 #[test]
 fn validate_dag_rejects_external_dynamic_join_filter_on_shared_stage() {
-    use crate::morsel::SideEstimate;
     use crate::morsel::dag::{StageId, StageSource, StageSpec, validate_dag};
+    use crate::morsel::planner::EstimatedCardinality;
 
     let schema = Arc::new(arrow::datatypes::Schema::new(vec![
         arrow::datatypes::Field::new("k", arrow::datatypes::DataType::Int64, false),
@@ -1152,11 +1152,7 @@ fn validate_dag_rejects_external_dynamic_join_filter_on_shared_stage() {
         metrics: ExecutionPlanMetricsSet::new(),
     };
 
-    let est = SideEstimate {
-        is_empty: false,
-        mem_rows: Some(10),
-        approx_bytes: 80,
-    };
+    let est = EstimatedCardinality::exact(10, 80);
     let shared_stage = StageSpec {
         id: StageId(0),
         label: "cse_0".into(),
@@ -1169,6 +1165,7 @@ fn validate_dag_rejects_external_dynamic_join_filter_on_shared_stage() {
         }),
         output_schema: Arc::clone(&schema),
         estimate: est,
+        col_domains: vec![None],
         dependencies: vec![],
         spill_budget_bytes: None,
     };
@@ -1188,6 +1185,7 @@ fn validate_dag_rejects_external_dynamic_join_filter_on_shared_stage() {
         }),
         output_schema: Arc::clone(&schema),
         estimate: est,
+        col_domains: vec![None],
         dependencies: vec![StageId(0)],
         spill_budget_bytes: None,
     };
