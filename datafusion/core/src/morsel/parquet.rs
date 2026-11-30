@@ -132,6 +132,13 @@ fn flatten_physical_or(
     }
 }
 
+pub(super) struct ParquetFilterAnalysis {
+    pub(super) selectivity: f64,
+    pub(super) tightened_domains: Vec<(usize, usize)>,
+    pub(super) used_heuristic: bool,
+    pub(super) has_scalar_subquery: bool,
+}
+
 #[derive(Debug)]
 pub(super) struct ParquetScan {
     pub(super) table: String,
@@ -771,15 +778,14 @@ impl ParquetScan {
 
     /// Estimate combined filter selectivity of `self.pushed_predicate()` plus
     /// `extra_predicates` over this scan's Parquet footer column statistics,
-    /// returning `(selectivity, tightened_projected_col_domains)` where each
-    /// entry `(proj_idx, max_distinct)` records an upper bound on distinct
-    /// values after the predicate (e.g. `1` for `col = const`, `2` for
-    /// `d_year >= 2001 AND d_year <= 2002`, `k` for `col IN (k literals)`).
+    /// returning selectivity, tightened per-column distinct domain bounds,
+    /// and whether heuristic estimation or unresolved scalar subqueries were
+    /// involved.
     pub(super) fn analyze_filter_selectivity(
         &self,
         extra_predicates: &[Arc<dyn PhysicalExpr>],
         default_selectivity: f64,
-    ) -> (f64, Vec<(usize, usize)>) {
+    ) -> ParquetFilterAnalysis {
         let mut all_conjuncts: Vec<Arc<dyn PhysicalExpr>> = Vec::new();
         if let Some(pred) = self.pushed_predicate() {
             all_conjuncts.extend(split_conjunction(&pred).into_iter().cloned());
@@ -794,8 +800,18 @@ impl ParquetScan {
             }
         }
         if all_conjuncts.is_empty() {
-            return (1.0, Vec::new());
+            return ParquetFilterAnalysis {
+                selectivity: 1.0,
+                tightened_domains: Vec::new(),
+                used_heuristic: false,
+                has_scalar_subquery: false,
+            };
         }
+
+        let has_scalar_subquery = all_conjuncts.iter().any(|c| {
+            c.exists(|e| Ok(e.is::<ScalarSubqueryExpr>()))
+                .unwrap_or(false)
+        });
 
         let mut tightened: Vec<(usize, usize)> = Vec::new();
         for c in &all_conjuncts {
@@ -810,7 +826,12 @@ impl ParquetScan {
         let full_heuristic =
             estimate_conjuncts_selectivity(&all_conjuncts, default_selectivity, None);
         if full_heuristic == 0.0 {
-            return (0.0, tightened);
+            return ParquetFilterAnalysis {
+                selectivity: 0.0,
+                tightened_domains: tightened,
+                used_heuristic: false,
+                has_scalar_subquery,
+            };
         }
 
         let (interval_sel, remaining) =
@@ -901,6 +922,7 @@ impl ParquetScan {
             final_remaining.push(c);
         }
 
+        let mut used_heuristic = has_scalar_subquery;
         if !final_remaining.is_empty() {
             let rem_sel = estimate_conjuncts_selectivity(
                 &final_remaining,
@@ -908,11 +930,24 @@ impl ParquetScan {
                 None,
             );
             if rem_sel == 0.0 {
-                return (0.0, tightened);
+                return ParquetFilterAnalysis {
+                    selectivity: 0.0,
+                    tightened_domains: tightened,
+                    used_heuristic: false,
+                    has_scalar_subquery,
+                };
+            }
+            if rem_sel < 1.0 {
+                used_heuristic = true;
             }
             combined_sel *= rem_sel;
         }
-        (combined_sel.clamp(1e-6, 1.0), tightened)
+        ParquetFilterAnalysis {
+            selectivity: combined_sel.clamp(1e-6, 1.0),
+            tightened_domains: tightened,
+            used_heuristic,
+            has_scalar_subquery,
+        }
     }
 
     /// Return projected scan statistics only when this scan is completely

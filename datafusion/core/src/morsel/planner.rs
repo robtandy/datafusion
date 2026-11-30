@@ -39,6 +39,7 @@ use datafusion_physical_expr::expressions::{
     BinaryExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr, LikeExpr, Literal,
 };
 use datafusion_physical_expr::projection::{ProjectionExpr, ProjectionExprs};
+use datafusion_physical_expr::scalar_subquery::ScalarSubqueryExpr;
 use datafusion_physical_expr::utils::{collect_columns, split_conjunction};
 use datafusion_physical_expr::{
     EquivalenceProperties, LexOrdering, PhysicalExpr, create_physical_expr,
@@ -91,7 +92,6 @@ pub(super) struct EstimatedCardinality {
 }
 
 impl EstimatedCardinality {
-    #[cfg(test)]
     pub(super) const fn absent() -> Self {
         Self {
             num_rows: Precision::Absent,
@@ -268,6 +268,7 @@ struct BlockingPipeline {
     ordering: Option<LexOrdering>,
     estimate: EstimatedCardinality,
     col_domains: Vec<Option<usize>>,
+    is_heuristic_estimate: bool,
 }
 
 enum LoweredNode {
@@ -927,12 +928,48 @@ pub(super) fn pipeline_has_non_stage_filter(
     false
 }
 
+/// Structural and estimator-confidence hints for one side of a hash join, used
+/// by [`choose_build_side`] to apply hysteresis before creating bushy nested
+/// builds or flipping on uncertain heuristic estimates.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct SideBuildInfo {
+    pub(super) is_stage: bool,
+    pub(super) has_nested_join: bool,
+    pub(super) is_heuristic_estimate: bool,
+    pub(super) has_scalar_subquery_filter: bool,
+    /// Unfiltered build-cost bytes of the root probe source feeding this
+    /// pipeline (used to detect when placing a nested-join pipeline on build
+    /// would trap a larger base fact scan inside a nested build barrier).
+    pub(super) probe_source_cost: Option<usize>,
+}
+
 struct PipelineEstimate {
     cardinality: EstimatedCardinality,
     selectivity: f64,
     col_domains: Vec<Option<usize>>,
     schema: SchemaRef,
     source_is_stage: bool,
+    has_nested_join: bool,
+    is_heuristic_estimate: bool,
+    has_scalar_subquery_filter: bool,
+    probe_source_cost: Option<usize>,
+}
+
+impl PipelineEstimate {
+    fn build_info(&self) -> SideBuildInfo {
+        SideBuildInfo {
+            is_stage: self.source_is_stage,
+            has_nested_join: self.has_nested_join,
+            is_heuristic_estimate: self.is_heuristic_estimate,
+            has_scalar_subquery_filter: self.has_scalar_subquery_filter,
+            probe_source_cost: self.probe_source_cost,
+        }
+    }
+}
+
+fn expr_has_scalar_subquery(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    expr.exists(|e| Ok(e.is::<ScalarSubqueryExpr>()))
+        .unwrap_or(false)
 }
 
 fn batch_logical_data_bytes(batch: &RecordBatch, projection: Option<&[usize]>) -> usize {
@@ -1019,6 +1056,7 @@ fn apply_operators_to_estimate(
                 predicate,
                 projection,
             } => {
+                let has_sq = expr_has_scalar_subquery(predicate);
                 let sel = estimate_predicate_selectivity_with_domains(
                     predicate,
                     default_selectivity,
@@ -1026,6 +1064,12 @@ fn apply_operators_to_estimate(
                 );
                 state.cardinality = state.cardinality.scale(sel);
                 state.selectivity = (state.selectivity * sel).clamp(0.0, 1.0);
+                if has_sq {
+                    state.has_scalar_subquery_filter = true;
+                    state.is_heuristic_estimate = true;
+                } else if sel > 0.0 && sel < 1.0 {
+                    state.is_heuristic_estimate = true;
+                }
                 tighten_eq_domains(predicate, &mut state.col_domains);
                 if let Some(proj) = projection {
                     if let Ok(next_schema) = state.schema.project(proj) {
@@ -1120,6 +1164,10 @@ fn propagate_hash_join_estimate(
             col_domains: vec![Some(0); out_schema.fields().len()],
             schema: out_schema,
             source_is_stage: probe_state.source_is_stage,
+            has_nested_join: true,
+            is_heuristic_estimate: false,
+            has_scalar_subquery_filter: false,
+            probe_source_cost: probe_state.probe_source_cost,
         };
     }
     if probe_est.is_definitely_empty() && !probe.needs_build_emission() {
@@ -1129,6 +1177,10 @@ fn propagate_hash_join_estimate(
             col_domains: vec![Some(0); out_schema.fields().len()],
             schema: out_schema,
             source_is_stage: probe_state.source_is_stage,
+            has_nested_join: true,
+            is_heuristic_estimate: false,
+            has_scalar_subquery_filter: false,
+            probe_source_cost: probe_state.probe_source_cost,
         };
     }
 
@@ -1157,12 +1209,16 @@ fn propagate_hash_join_estimate(
         }
     };
 
+    let mut used_heuristic_join = probe_state.is_heuristic_estimate
+        || build_state.is_heuristic_estimate
+        || residual_sel < 1.0;
+
     let (mut out_card, out_sel) = match (
         probe_est.num_rows.get_value().copied(),
         build_est.num_rows.get_value().copied(),
     ) {
         (Some(p_rows), Some(b_rows)) => {
-            let compute_inner_rows = || -> usize {
+            let mut compute_inner_rows = || -> usize {
                 if p_rows == 0 || b_rows == 0 {
                     return 0;
                 }
@@ -1181,18 +1237,22 @@ fn propagate_hash_join_estimate(
                     let denom = pd.max(bd).max(1) as u128;
                     let prod = (p_rows as u128) * (b_rows as u128);
                     usize::try_from((prod / denom).max(1)).unwrap_or(usize::MAX)
-                } else if build_state.source_is_stage {
-                    // When joining without key domain stats against a Stage
-                    // (e.g. a shared CTE / aggregate filtered by a partition
-                    // key), bound by `min(p_rows, b_rows)` rather than
-                    // compounding the stage's post-filter selectivity.
-                    p_rows.min(b_rows).max(1)
-                } else if build_state.selectivity < 1.0 {
-                    ((p_rows as f64) * build_state.selectivity).round().max(1.0) as usize
-                } else if b_rows == 1 {
-                    ((p_rows as f64) * 0.10).round().max(1.0) as usize
                 } else {
-                    p_rows
+                    used_heuristic_join = true;
+                    if probe_state.source_is_stage && build_state.source_is_stage {
+                        // When joining two materialized Stages without key
+                        // domain stats (e.g. CTE self-joins on a Utf8 key),
+                        // bound by `min(p_rows, b_rows)` rather than
+                        // compounding post-stage filter selectivity.
+                        p_rows.min(b_rows).max(1)
+                    } else if build_state.selectivity < 1.0 {
+                        ((p_rows as f64) * build_state.selectivity).round().max(1.0)
+                            as usize
+                    } else if b_rows == 1 {
+                        ((p_rows as f64) * 0.10).round().max(1.0) as usize
+                    } else {
+                        p_rows
+                    }
                 }
             };
 
@@ -1340,16 +1400,22 @@ fn propagate_hash_join_estimate(
             // At least one side has `num_rows == Precision::Absent` (e.g.
             // `collect_statistics = false`). Propagate `total_byte_size`
             // bounds and filter selectivity without inventing row counts.
+            used_heuristic_join = true;
             match probe.kind {
-                ProbeJoinKind::Cross => (
-                    EstimatedCardinality {
-                        num_rows: Precision::Absent,
-                        total_byte_size: probe_est
-                            .total_byte_size
-                            .add(&build_est.total_byte_size),
-                    },
-                    (probe_state.selectivity * build_state.selectivity).clamp(0.0, 1.0),
-                ),
+                ProbeJoinKind::Cross => {
+                    let card = if build_est.num_rows == Precision::Exact(1) {
+                        probe_est.project(&probe_state.schema, &out_schema)
+                    } else if probe_est.num_rows == Precision::Exact(1) {
+                        build_est.project(&build_state.schema, &out_schema)
+                    } else {
+                        EstimatedCardinality::absent()
+                    };
+                    (
+                        card,
+                        (probe_state.selectivity * build_state.selectivity)
+                            .clamp(0.0, 1.0),
+                    )
+                }
                 ProbeJoinKind::ProbeMark { .. } => (
                     probe_est.project(&probe_state.schema, &out_schema),
                     probe_state.selectivity,
@@ -1437,6 +1503,10 @@ fn propagate_hash_join_estimate(
         col_domains: out_domains,
         schema: out_schema,
         source_is_stage: probe_state.source_is_stage,
+        has_nested_join: true,
+        is_heuristic_estimate: used_heuristic_join,
+        has_scalar_subquery_filter: false,
+        probe_source_cost: probe_state.probe_source_cost,
     }
 }
 
@@ -1456,28 +1526,39 @@ fn estimate_pipeline_details(
             } else {
                 memory_source_projected_bytes(mem)
             };
+            let card = EstimatedCardinality::exact(rows, bytes);
             PipelineEstimate {
-                cardinality: EstimatedCardinality::exact(rows, bytes),
+                cardinality: card,
                 selectivity: 1.0,
                 col_domains: vec![None; mem.schema.fields().len()],
                 schema: Arc::clone(&mem.schema),
                 source_is_stage: false,
+                has_nested_join: false,
+                is_heuristic_estimate: false,
+                has_scalar_subquery_filter: false,
+                probe_source_cost: build_cost_bytes(card),
             }
         }
         Source::MetadataValues(mv) => {
             let rows = mv.batch.num_rows();
             let bytes = batch_logical_data_bytes(&mv.batch, None);
+            let card = EstimatedCardinality::exact(rows, bytes);
             PipelineEstimate {
-                cardinality: EstimatedCardinality::exact(rows, bytes),
+                cardinality: card,
                 selectivity: 1.0,
                 col_domains: vec![Some(rows.min(1)); mv.schema.fields().len()],
                 schema: Arc::clone(&mv.schema),
                 source_is_stage: false,
+                has_nested_join: false,
+                is_heuristic_estimate: false,
+                has_scalar_subquery_filter: false,
+                probe_source_cost: build_cost_bytes(card),
             }
         }
         #[cfg(feature = "parquet")]
         Source::Parquet(pq) => {
             let (mut card, mut col_domains) = pq.base_cardinality_and_domains();
+            let base_source_cost = build_cost_bytes(card);
             let mut cur_schema = Arc::clone(&pq.schema);
             let mut leading_preds = Vec::new();
             let mut leading_projs: Vec<Option<&[usize]>> = Vec::new();
@@ -1494,12 +1575,12 @@ fn estimate_pipeline_details(
                     _ => break,
                 }
             }
-            let (sel, tightened_cols) =
+            let analysis =
                 pq.analyze_filter_selectivity(&leading_preds, default_selectivity);
-            if sel < 1.0 {
-                card = card.scale(sel);
+            if analysis.selectivity < 1.0 {
+                card = card.scale(analysis.selectivity);
             }
-            for (col_idx, dom) in tightened_cols {
+            for (col_idx, dom) in analysis.tightened_domains {
                 if let Some(slot) = col_domains.get_mut(col_idx) {
                     *slot = Some(slot.map_or(dom, |prev| prev.min(dom)));
                 }
@@ -1517,10 +1598,14 @@ fn estimate_pipeline_details(
             }
             PipelineEstimate {
                 cardinality: card,
-                selectivity: sel,
+                selectivity: analysis.selectivity,
                 col_domains,
                 schema: cur_schema,
                 source_is_stage: false,
+                has_nested_join: false,
+                is_heuristic_estimate: analysis.used_heuristic,
+                has_scalar_subquery_filter: analysis.has_scalar_subquery,
+                probe_source_cost: base_source_cost,
             }
         }
         Source::Stage(stage_src) => {
@@ -1531,6 +1616,10 @@ fn estimate_pipeline_details(
                 col_domains: spec.col_domains.clone(),
                 schema: Arc::clone(&stage_src.schema),
                 source_is_stage: true,
+                has_nested_join: false,
+                is_heuristic_estimate: spec.is_heuristic_estimate,
+                has_scalar_subquery_filter: false,
+                probe_source_cost: build_cost_bytes(spec.estimate),
             }
         }
         Source::Union(union_src) => {
@@ -1539,12 +1628,35 @@ fn estimate_pipeline_details(
                 .iter()
                 .copied()
                 .fold(EstimatedCardinality::empty(), EstimatedCardinality::add);
+            let num_cols = union_src.schema.fields().len();
+            let col_domains = if union_src.branch_col_domains.is_empty() {
+                vec![None; num_cols]
+            } else {
+                (0..num_cols)
+                    .map(|col_idx| {
+                        let mut sum = 0usize;
+                        for branch_doms in &union_src.branch_col_domains {
+                            let d = branch_doms.get(col_idx).copied().flatten()?;
+                            sum = sum.saturating_add(d);
+                        }
+                        let capped = match card.num_rows.get_value() {
+                            Some(&r) => sum.min(r),
+                            None => sum,
+                        };
+                        Some(capped)
+                    })
+                    .collect()
+            };
             PipelineEstimate {
                 cardinality: card,
                 selectivity: 1.0,
-                col_domains: vec![None; union_src.schema.fields().len()],
+                col_domains,
                 schema: Arc::clone(&union_src.schema),
                 source_is_stage: false,
+                has_nested_join: false,
+                is_heuristic_estimate: card.num_rows.is_exact() != Some(true),
+                has_scalar_subquery_filter: false,
+                probe_source_cost: build_cost_bytes(card),
             }
         }
     };
@@ -1552,6 +1664,7 @@ fn estimate_pipeline_details(
     apply_operators_to_estimate(base, &operators[start_op..], stages, default_selectivity)
 }
 
+#[cfg(test)]
 pub(super) fn estimate_pipeline_cardinality(
     source: &Source,
     operators: &[Operator],
@@ -1581,6 +1694,10 @@ fn estimate_grouped_aggregate(
                 col_domains: vec![Some(1); num_out_cols],
                 schema: Arc::clone(agg_schema),
                 source_is_stage: false,
+                has_nested_join: false,
+                is_heuristic_estimate: false,
+                has_scalar_subquery_filter: false,
+                probe_source_cost: None,
             }
         } else {
             PipelineEstimate {
@@ -1589,6 +1706,10 @@ fn estimate_grouped_aggregate(
                 col_domains: vec![Some(0); num_out_cols],
                 schema: Arc::clone(agg_schema),
                 source_is_stage: false,
+                has_nested_join: false,
+                is_heuristic_estimate: false,
+                has_scalar_subquery_filter: false,
+                probe_source_cost: None,
             }
         };
     }
@@ -1674,6 +1795,10 @@ fn estimate_grouped_aggregate(
         col_domains: out_domains,
         schema: Arc::clone(agg_schema),
         source_is_stage: false,
+        has_nested_join: false,
+        is_heuristic_estimate: true,
+        has_scalar_subquery_filter: false,
+        probe_source_cost: None,
     }
 }
 
@@ -1692,19 +1817,21 @@ fn build_cost_bytes(est: EstimatedCardinality) -> Option<usize> {
 }
 
 /// Choose the build side of a swappable hash join from bottom-up
-/// [`EstimatedCardinality`] estimates.
+/// [`EstimatedCardinality`] estimates and [`SideBuildInfo`] hints.
 ///
 /// Compares estimated hash-table build byte cost (`total_byte_size` plus
 /// per-row hash-table overhead when `num_rows` is known) first, breaking ties
 /// by `num_rows` (and falling back to `num_rows` if byte sizes are absent).
-/// When estimates are absent on either side (`Precision::Absent`), falls back
-/// deterministically to the default orientation without regressing existing
-/// plans.
+/// Applies hysteresis before flipping away from the default orientation when
+/// the would-be build pipeline already contains nested `HashProbe` operators
+/// (avoiding bushy build-inside-build barriers unless the win is large) or
+/// when estimates rely on uncertain heuristics (such as unresolved
+/// `ScalarSubqueryExpr` bounds or no-NDV join fallbacks).
 pub(super) fn choose_build_side(
     left: EstimatedCardinality,
     right: EstimatedCardinality,
-    left_is_stage: bool,
-    right_is_stage: bool,
+    left_info: SideBuildInfo,
+    right_info: SideBuildInfo,
 ) -> BuildSide {
     if left.is_definitely_empty() && !right.is_definitely_empty() {
         return BuildSide::Left;
@@ -1712,44 +1839,108 @@ pub(super) fn choose_build_side(
     if right.is_definitely_empty() && !left.is_definitely_empty() {
         return BuildSide::Right;
     }
-    let tie_side = if !left_is_stage && right_is_stage {
+    let default_side = if !left_info.is_stage && right_info.is_stage {
         BuildSide::Left
     } else {
         BuildSide::Right
     };
-    if let (Some(l_bytes), Some(r_bytes)) =
+
+    let should_flip = |cand_card: EstimatedCardinality,
+                       cand_cost: usize,
+                       cand_info: SideBuildInfo,
+                       other_cost: usize,
+                       other_info: SideBuildInfo|
+     -> bool {
+        if cand_cost >= other_cost {
+            return false;
+        }
+        // Do not flip an inexact nested-join pipeline onto build over a flat
+        // side whose filter depends on an unresolved scalar subquery: the true
+        // runtime selectivity of the scalar subquery is unknown at plan time
+        // and keeping it on build lets dynamic filters prune the probe scan.
+        if cand_info.has_nested_join
+            && !other_info.has_nested_join
+            && other_info.has_scalar_subquery_filter
+            && cand_card.num_rows.is_exact() != Some(true)
+        {
+            return false;
+        }
+        let mut required_factor = 1usize;
+        if cand_info.has_nested_join && !other_info.has_nested_join {
+            // Placing a join pipeline onto build introduces a bushy build
+            // barrier. Require >=2x advantage when the nested pipeline's base
+            // probe source is already smaller than `other`; when it would trap
+            // a larger base scan `P` inside a nested build over a smaller flat
+            // side `O`, scale hysteresis with `P / O` (at least 6x exact NDV /
+            // 8x heuristic, capped at 64x) so large fact scans stay on probe
+            // for downstream dynamic filters unless the build reduction is
+            // overwhelming.
+            let traps_larger_source =
+                cand_info.probe_source_cost.filter(|&src| src > other_cost);
+            required_factor = match traps_larger_source {
+                Some(src) => {
+                    let base = if cand_info.is_heuristic_estimate {
+                        8
+                    } else {
+                        6
+                    };
+                    let ratio_penalty =
+                        (src / other_cost.max(1)).saturating_mul(2).min(64);
+                    base.max(ratio_penalty)
+                }
+                None => 2,
+            };
+        } else if cand_info.is_heuristic_estimate || other_info.is_heuristic_estimate {
+            required_factor = required_factor.max(2);
+        }
+        // When flipping an inexact Stage (e.g. grouped aggregate) onto build
+        // over a non-stage side, require at least 2x savings so cross-stage
+        // dynamic filters can prune or skip the stage scan when sizes are close.
+        if cand_info.is_stage
+            && !other_info.is_stage
+            && cand_card.num_rows.is_exact() != Some(true)
+        {
+            required_factor = required_factor.max(2);
+        }
+        if required_factor <= 1 {
+            true
+        } else {
+            other_cost >= cand_cost.saturating_mul(required_factor)
+        }
+    };
+
+    if let (Some(l_cost), Some(r_cost)) =
         (build_cost_bytes(left), build_cost_bytes(right))
     {
-        // When one side is a materialized `Stage` with an inexact row estimate
-        // (e.g. a grouped aggregate) and the non-stage side is within 2x of the
-        // stage's byte estimate, keep the stage on the probe side so cross-stage
-        // dynamic filters and empty-build short-circuits can prune or skip the
-        // stage scan completely.
-        if !left_is_stage
-            && right_is_stage
-            && right.num_rows.is_exact() != Some(true)
-            && l_bytes <= r_bytes.saturating_mul(2)
-        {
-            return BuildSide::Left;
-        }
-        if left_is_stage
-            && !right_is_stage
-            && left.num_rows.is_exact() != Some(true)
-            && r_bytes <= l_bytes.saturating_mul(2)
-        {
-            return BuildSide::Right;
-        }
-        return match l_bytes.cmp(&r_bytes) {
-            std::cmp::Ordering::Less => BuildSide::Left,
-            std::cmp::Ordering::Greater => BuildSide::Right,
-            std::cmp::Ordering::Equal => {
-                match (left.num_rows.get_value(), right.num_rows.get_value()) {
-                    (Some(&l_rows), Some(&r_rows)) => match l_rows.cmp(&r_rows) {
-                        std::cmp::Ordering::Less => BuildSide::Left,
-                        std::cmp::Ordering::Greater => BuildSide::Right,
-                        std::cmp::Ordering::Equal => tie_side,
-                    },
-                    _ => tie_side,
+        return match default_side {
+            BuildSide::Right => {
+                let tie_flip = l_cost == r_cost
+                    && !left_info.has_nested_join
+                    && !left_info.is_heuristic_estimate
+                    && !right_info.is_heuristic_estimate
+                    && matches!(
+                        (left.num_rows.get_value(), right.num_rows.get_value()),
+                        (Some(&lr), Some(&rr)) if lr < rr
+                    );
+                if should_flip(left, l_cost, left_info, r_cost, right_info) || tie_flip {
+                    BuildSide::Left
+                } else {
+                    BuildSide::Right
+                }
+            }
+            BuildSide::Left => {
+                let tie_flip = l_cost == r_cost
+                    && !right_info.has_nested_join
+                    && !left_info.is_heuristic_estimate
+                    && !right_info.is_heuristic_estimate
+                    && matches!(
+                        (left.num_rows.get_value(), right.num_rows.get_value()),
+                        (Some(&lr), Some(&rr)) if rr < lr
+                    );
+                if should_flip(right, r_cost, right_info, l_cost, left_info) || tie_flip {
+                    BuildSide::Right
+                } else {
+                    BuildSide::Left
                 }
             }
         };
@@ -1757,13 +1948,24 @@ pub(super) fn choose_build_side(
     if let (Some(&l_rows), Some(&r_rows)) =
         (left.num_rows.get_value(), right.num_rows.get_value())
     {
-        return match l_rows.cmp(&r_rows) {
-            std::cmp::Ordering::Less => BuildSide::Left,
-            std::cmp::Ordering::Greater => BuildSide::Right,
-            std::cmp::Ordering::Equal => tie_side,
+        return match default_side {
+            BuildSide::Right => {
+                if should_flip(left, l_rows, left_info, r_rows, right_info) {
+                    BuildSide::Left
+                } else {
+                    BuildSide::Right
+                }
+            }
+            BuildSide::Left => {
+                if should_flip(right, r_rows, right_info, l_rows, left_info) {
+                    BuildSide::Right
+                } else {
+                    BuildSide::Left
+                }
+            }
         };
     }
-    tie_side
+    default_side
 }
 
 fn map_key_indices_through_ops(
@@ -3255,6 +3457,7 @@ impl<'plan> DagBuilder<'_, 'plan> {
         let mut branches = Vec::with_capacity(lowered.len());
         let mut branch_schemas = Vec::with_capacity(lowered.len());
         let mut branch_estimates = Vec::with_capacity(lowered.len());
+        let mut branch_col_domains = Vec::with_capacity(lowered.len());
         for node in lowered {
             match node {
                 LoweredNode::Open(mut open) => {
@@ -3266,8 +3469,9 @@ impl<'plan> DagBuilder<'_, 'plan> {
                         branches.extend(inner.branches);
                         branch_schemas.extend(inner.branch_schemas);
                         branch_estimates.extend(inner.branch_estimates);
+                        branch_col_domains.extend(inner.branch_col_domains);
                     } else {
-                        let estimate = estimate_pipeline_cardinality(
+                        let details = estimate_pipeline_details(
                             &open.source,
                             &open.operators,
                             &self.stages,
@@ -3282,7 +3486,8 @@ impl<'plan> DagBuilder<'_, 'plan> {
                         });
                         branches.push(pipeline);
                         branch_schemas.push(open.schema);
-                        branch_estimates.push(estimate);
+                        branch_estimates.push(details.cardinality);
+                        branch_col_domains.push(details.col_domains);
                     }
                 }
                 LoweredNode::Blocking(mut blocking) => {
@@ -3302,6 +3507,7 @@ impl<'plan> DagBuilder<'_, 'plan> {
                     branches.push(pipeline);
                     branch_schemas.push(blocking.schema);
                     branch_estimates.push(blocking.estimate);
+                    branch_col_domains.push(blocking.col_domains);
                 }
             }
         }
@@ -3310,6 +3516,7 @@ impl<'plan> DagBuilder<'_, 'plan> {
             branches,
             branch_schemas,
             branch_estimates,
+            branch_col_domains,
             schema: Arc::clone(&target_schema),
         });
         let (operators, schema) = match self
@@ -3435,6 +3642,10 @@ impl<'plan> DagBuilder<'_, 'plan> {
                         col_domains: blocking.col_domains,
                         schema: Arc::clone(&blocking.schema),
                         source_is_stage: false,
+                        has_nested_join: false,
+                        is_heuristic_estimate: blocking.is_heuristic_estimate,
+                        has_scalar_subquery_filter: false,
+                        probe_source_cost: None,
                     },
                     &ops,
                     &self.stages,
@@ -3445,6 +3656,7 @@ impl<'plan> DagBuilder<'_, 'plan> {
                 blocking.ordering = ordering;
                 blocking.estimate = updated.cardinality;
                 blocking.col_domains = updated.col_domains;
+                blocking.is_heuristic_estimate = updated.is_heuristic_estimate;
                 Ok(Ok(LoweredNode::Blocking(blocking)))
             }
         }
@@ -3474,7 +3686,14 @@ impl<'plan> DagBuilder<'_, 'plan> {
         label_hint: Option<String>,
         spill_budget_bytes: Option<usize>,
     ) -> Result<StageBinding> {
-        let (pipeline, output_schema, ordering, estimate, col_domains) = match node {
+        let (
+            pipeline,
+            output_schema,
+            ordering,
+            estimate,
+            col_domains,
+            is_heuristic_estimate,
+        ) = match node {
             LoweredNode::Open(mut open) => {
                 self.optimize_open_pipeline(&mut open, OpenOptimizeHint::default())?;
                 self.finalize_pipeline_joins(&mut open.source, &mut open.operators)?;
@@ -3497,6 +3716,7 @@ impl<'plan> DagBuilder<'_, 'plan> {
                     open.ordering,
                     details.cardinality,
                     details.col_domains,
+                    details.is_heuristic_estimate,
                 )
             }
             LoweredNode::Blocking(mut blocking) => {
@@ -3518,6 +3738,7 @@ impl<'plan> DagBuilder<'_, 'plan> {
                     blocking.ordering,
                     blocking.estimate,
                     blocking.col_domains,
+                    blocking.is_heuristic_estimate,
                 )
             }
         };
@@ -3533,6 +3754,7 @@ impl<'plan> DagBuilder<'_, 'plan> {
             output_schema: Arc::clone(&output_schema),
             estimate,
             col_domains,
+            is_heuristic_estimate,
             dependencies,
             spill_budget_bytes,
         });
@@ -3777,6 +3999,10 @@ impl<'plan> DagBuilder<'_, 'plan> {
             col_domains: input_details.col_domains,
             schema: Arc::clone(sink.schema()),
             source_is_stage: false,
+            has_nested_join: false,
+            is_heuristic_estimate: true,
+            has_scalar_subquery_filter: false,
+            probe_source_cost: None,
         };
         let post_est = apply_operators_to_estimate(
             distinct_est,
@@ -3796,6 +4022,7 @@ impl<'plan> DagBuilder<'_, 'plan> {
             ordering: None,
             estimate: post_est.cardinality,
             col_domains: post_est.col_domains,
+            is_heuristic_estimate: post_est.is_heuristic_estimate,
         }))))
     }
 
@@ -3849,6 +4076,10 @@ impl<'plan> DagBuilder<'_, 'plan> {
                 col_domains: input_details.col_domains,
                 schema: Arc::clone(sink.schema()),
                 source_is_stage: false,
+                has_nested_join: false,
+                is_heuristic_estimate: limited_card.num_rows.is_exact() != Some(true),
+                has_scalar_subquery_filter: false,
+                probe_source_cost: None,
             },
             &result_operators,
             &self.stages,
@@ -3865,6 +4096,7 @@ impl<'plan> DagBuilder<'_, 'plan> {
             ordering: None,
             estimate: post_est.cardinality,
             col_domains: post_est.col_domains,
+            is_heuristic_estimate: post_est.is_heuristic_estimate,
         }))))
     }
 
@@ -3950,6 +4182,10 @@ impl<'plan> DagBuilder<'_, 'plan> {
                 col_domains: vec![None; sink.schema().fields().len()],
                 schema: Arc::clone(sink.schema()),
                 source_is_stage: false,
+                has_nested_join: false,
+                is_heuristic_estimate: limited_card.num_rows.is_exact() != Some(true),
+                has_scalar_subquery_filter: false,
+                probe_source_cost: None,
             },
             &result_operators,
             &self.stages,
@@ -3966,6 +4202,7 @@ impl<'plan> DagBuilder<'_, 'plan> {
             ordering: None,
             estimate: post_est.cardinality,
             col_domains: post_est.col_domains,
+            is_heuristic_estimate: post_est.is_heuristic_estimate,
         }))))
     }
 
@@ -4062,6 +4299,7 @@ impl<'plan> DagBuilder<'_, 'plan> {
                     ordering: None,
                     estimate: agg_est.cardinality,
                     col_domains: agg_est.col_domains,
+                    is_heuristic_estimate: agg_est.is_heuristic_estimate,
                 }));
                 let binding = self.seal_into_stage(blocking, None)?;
                 let stage_open = OpenPipeline {
@@ -4101,6 +4339,10 @@ impl<'plan> DagBuilder<'_, 'plan> {
                 col_domains: vec![None; sink.schema().fields().len()],
                 schema: Arc::clone(sink.schema()),
                 source_is_stage: false,
+                has_nested_join: false,
+                is_heuristic_estimate: limited_card.num_rows.is_exact() != Some(true),
+                has_scalar_subquery_filter: false,
+                probe_source_cost: None,
             },
             &result_operators,
             &self.stages,
@@ -4117,6 +4359,7 @@ impl<'plan> DagBuilder<'_, 'plan> {
             ordering: None,
             estimate: post_est.cardinality,
             col_domains: post_est.col_domains,
+            is_heuristic_estimate: post_est.is_heuristic_estimate,
         }))))
     }
 
@@ -4399,6 +4642,10 @@ impl<'plan> DagBuilder<'_, 'plan> {
                     col_domains: vec![Some(1); count_schema.fields().len()],
                     schema: count_schema,
                     source_is_stage: false,
+                    has_nested_join: false,
+                    is_heuristic_estimate: false,
+                    has_scalar_subquery_filter: false,
+                    probe_source_cost: None,
                 };
                 let est = apply_operators_to_estimate(
                     base_est,
@@ -4531,6 +4778,10 @@ impl<'plan> DagBuilder<'_, 'plan> {
                         col_domains: vec![Some(1); agg_schema.fields().len()],
                         schema: Arc::clone(&agg_schema),
                         source_is_stage: false,
+                        has_nested_join: false,
+                        is_heuristic_estimate: false,
+                        has_scalar_subquery_filter: false,
+                        probe_source_cost: None,
                     }
                 };
                 let (result_operators, result_schema) =
@@ -4564,6 +4815,7 @@ impl<'plan> DagBuilder<'_, 'plan> {
             ordering: None,
             estimate: post_est.cardinality,
             col_domains: post_est.col_domains,
+            is_heuristic_estimate: post_est.is_heuristic_estimate,
         }))))
     }
 
@@ -4618,6 +4870,10 @@ impl<'plan> DagBuilder<'_, 'plan> {
             col_domains: win_domains,
             schema: Arc::clone(sink.schema()),
             source_is_stage: false,
+            has_nested_join: false,
+            is_heuristic_estimate: input_details.is_heuristic_estimate,
+            has_scalar_subquery_filter: false,
+            probe_source_cost: None,
         };
         let post_est = apply_operators_to_estimate(
             win_est,
@@ -4638,6 +4894,7 @@ impl<'plan> DagBuilder<'_, 'plan> {
             ordering: None,
             estimate: post_est.cardinality,
             col_domains: post_est.col_domains,
+            is_heuristic_estimate: post_est.is_heuristic_estimate,
         }))))
     }
 
@@ -4749,6 +5006,11 @@ impl<'plan> DagBuilder<'_, 'plan> {
                         col_domains: blocking.col_domains,
                         schema: Arc::clone(&sort_input_schema),
                         source_is_stage: false,
+                        has_nested_join: false,
+                        is_heuristic_estimate: blocking.is_heuristic_estimate
+                            && limited.num_rows.is_exact() != Some(true),
+                        has_scalar_subquery_filter: false,
+                        probe_source_cost: None,
                     },
                     result_ops_ref,
                     &self.stages,
@@ -4759,6 +5021,7 @@ impl<'plan> DagBuilder<'_, 'plan> {
                 blocking.ordering = out_ordering;
                 blocking.estimate = post_est.cardinality;
                 blocking.col_domains = post_est.col_domains;
+                blocking.is_heuristic_estimate = post_est.is_heuristic_estimate;
                 Ok(Ok(LoweredNode::Blocking(blocking)))
             }
             other => {
@@ -4813,6 +5076,12 @@ impl<'plan> DagBuilder<'_, 'plan> {
                                 col_domains: input_details.col_domains,
                                 schema: Arc::clone(&sort_input_schema),
                                 source_is_stage: false,
+                                has_nested_join: false,
+                                is_heuristic_estimate: input_details
+                                    .is_heuristic_estimate
+                                    && limited.num_rows.is_exact() != Some(true),
+                                has_scalar_subquery_filter: false,
+                                probe_source_cost: None,
                             },
                             &result_operators,
                             &self.stages,
@@ -4837,6 +5106,12 @@ impl<'plan> DagBuilder<'_, 'plan> {
                                 col_domains: input_details.col_domains,
                                 schema: Arc::clone(&sort_input_schema),
                                 source_is_stage: false,
+                                has_nested_join: false,
+                                is_heuristic_estimate: input_details
+                                    .is_heuristic_estimate
+                                    && limited.num_rows.is_exact() != Some(true),
+                                has_scalar_subquery_filter: false,
+                                probe_source_cost: None,
                             },
                             &result_operators,
                             &self.stages,
@@ -4860,6 +5135,7 @@ impl<'plan> DagBuilder<'_, 'plan> {
                     ordering: open.ordering,
                     estimate: post_est.cardinality,
                     col_domains: post_est.col_domains,
+                    is_heuristic_estimate: post_est.is_heuristic_estimate,
                 }))))
             }
         }
@@ -4898,6 +5174,11 @@ impl<'plan> DagBuilder<'_, 'plan> {
                 col_domains: input_details.col_domains,
                 schema: Arc::clone(&open.schema),
                 source_is_stage: false,
+                has_nested_join: false,
+                is_heuristic_estimate: input_details.is_heuristic_estimate
+                    && limited.num_rows.is_exact() != Some(true),
+                has_scalar_subquery_filter: false,
+                probe_source_cost: None,
             },
             &result_operators,
             &self.stages,
@@ -4915,6 +5196,7 @@ impl<'plan> DagBuilder<'_, 'plan> {
             ordering: out_ordering,
             estimate: post_est.cardinality,
             col_domains: post_est.col_domains,
+            is_heuristic_estimate: post_est.is_heuristic_estimate,
         }))))
     }
 
@@ -5304,23 +5586,23 @@ impl<'plan> DagBuilder<'_, 'plan> {
                 _ => BuildSide::Right,
             }
         } else {
-            let left_est = estimate_pipeline_cardinality(
+            let left_details = estimate_pipeline_details(
                 &left_source,
                 &left_ops,
                 &self.stages,
                 default_sel,
             );
-            let right_est = estimate_pipeline_cardinality(
+            let right_details = estimate_pipeline_details(
                 &right_source,
                 &right_ops,
                 &self.stages,
                 default_sel,
             );
             choose_build_side(
-                left_est,
-                right_est,
-                matches!(left_source, Source::Stage(_)),
-                matches!(right_source, Source::Stage(_)),
+                left_details.cardinality,
+                right_details.cardinality,
+                left_details.build_info(),
+                right_details.build_info(),
             )
         };
         let kind = ProbeJoinKind::from_logical(

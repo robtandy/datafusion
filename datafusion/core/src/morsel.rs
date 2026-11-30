@@ -394,6 +394,7 @@ struct UnionSource {
     branches: Vec<Arc<Pipeline>>,
     branch_schemas: Vec<SchemaRef>,
     branch_estimates: Vec<EstimatedCardinality>,
+    branch_col_domains: Vec<Vec<Option<usize>>>,
     schema: SchemaRef,
 }
 

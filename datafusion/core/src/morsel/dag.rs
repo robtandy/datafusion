@@ -58,6 +58,9 @@ pub(super) struct StageSpec {
     pub(super) estimate: EstimatedCardinality,
     /// Per-column upper-bound distinct domain estimates aligned with `output_schema`.
     pub(super) col_domains: Vec<Option<usize>>,
+    /// True if `estimate` relies on uncertain heuristics (e.g. grouped
+    /// aggregate reduction, heuristic filters, or no-NDV join fallbacks).
+    pub(super) is_heuristic_estimate: bool,
     /// Deduplicated direct upstream stages referenced by `pipeline` (including
     /// its nested hash join build pipelines).
     pub(super) dependencies: Vec<StageId>,
