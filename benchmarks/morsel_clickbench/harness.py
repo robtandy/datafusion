@@ -1046,15 +1046,34 @@ def require_cold_cache(files: list[Path]) -> dict[str, int]:
     return pages
 
 
-# Fork-exec launcher executed under `python -S` (~5 MiB RSS) so Linux
+# Fork-exec launcher executed under `python -S` (~6 MiB RSS) so Linux
 # `exec_mmap()` copies the tiny launcher's hiwater_rss instead of the parent
 # harness's lifetime peak RSS (which CPython >=3.10's vfork/posix_spawn inherits).
+# On Linux, PR_SET_PDEATHSIG(SIGKILL) is installed on both the launcher and its
+# forked engine child so neither survives as an orphan if the harness is killed.
 _RUSAGE_LAUNCHER = (
-    "import os, sys\n"
+    "import os, signal, sys\n"
+    "def _arm_pdeathsig(expected_ppid):\n"
+    "    if sys.platform != 'linux':\n"
+    "        return\n"
+    "    import ctypes\n"
+    "    prctl = ctypes.CDLL(None).prctl\n"
+    "    prctl.argtypes = [\n"
+    "        ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong,\n"
+    "        ctypes.c_ulong, ctypes.c_ulong,\n"
+    "    ]\n"
+    "    prctl.restype = ctypes.c_int\n"
+    "    prctl(1, signal.SIGKILL, 0, 0, 0)\n"
+    "    if os.getppid() != expected_ppid:\n"
+    "        os._exit(128 + signal.SIGKILL)\n"
     "fd = int(sys.argv[1])\n"
-    "cmd = sys.argv[2:]\n"
+    "harness_pid = int(sys.argv[2])\n"
+    "cmd = sys.argv[3:]\n"
+    "_arm_pdeathsig(harness_pid)\n"
+    "launcher_pid = os.getpid()\n"
     "pid = os.fork()\n"
     "if pid == 0:\n"
+    "    _arm_pdeathsig(launcher_pid)\n"
     "    os.close(fd)\n"
     "    try:\n"
     "        os.execvp(cmd[0], cmd)\n"
@@ -1073,6 +1092,16 @@ _RUSAGE_LAUNCHER = (
 )
 
 
+def _kill_process_group(pid: int) -> None:
+    try:
+        if hasattr(os, "killpg"):
+            os.killpg(pid, signal.SIGKILL)
+        else:
+            os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
 def _run_subprocess_rusage(
     cmd: list[str], *, timeout: int | float
 ) -> tuple[subprocess.CompletedProcess, int | None, float | None]:
@@ -1089,22 +1118,32 @@ def _run_subprocess_rusage(
     r_fd, w_fd = os.pipe()
     try:
         proc = subprocess.Popen(
-            [sys.executable, "-S", "-c", _RUSAGE_LAUNCHER, str(w_fd), *cmd],
+            [
+                sys.executable,
+                "-S",
+                "-c",
+                _RUSAGE_LAUNCHER,
+                str(w_fd),
+                str(os.getpid()),
+                *cmd,
+            ],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             pass_fds=(w_fd,),
             start_new_session=True,
         )
-    except Exception:
+    except BaseException:
         os.close(r_fd)
         os.close(w_fd)
         raise
-    os.close(w_fd)
 
-    assert proc.stdout is not None and proc.stderr is not None
     out_chunks: list[bytes] = []
     err_chunks: list[bytes] = []
     ru_chunks: list[bytes] = []
+    started_threads: list[threading.Thread] = []
+    w_closed = False
+    ru_stream = None
+    timed_out = False
 
     def _drain(stream, dst: list[bytes]):
         try:
@@ -1112,48 +1151,60 @@ def _run_subprocess_rusage(
         finally:
             stream.close()
 
-    ru_stream = os.fdopen(r_fd, "rb")
-    t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks), daemon=True)
-    t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks), daemon=True)
-    t_ru = threading.Thread(target=_drain, args=(ru_stream, ru_chunks), daemon=True)
-    t_out.start()
-    t_err.start()
-    t_ru.start()
-
-    deadline = time.monotonic() + timeout
-    timed_out = False
-    while t_out.is_alive() or t_err.is_alive() or t_ru.is_alive():
-        rem = deadline - time.monotonic()
-        if rem <= 0:
-            timed_out = True
-            break
+    try:
+        os.close(w_fd)
+        w_closed = True
+        assert proc.stdout is not None and proc.stderr is not None
+        ru_stream = os.fdopen(r_fd, "rb")
+        t_out = threading.Thread(
+            target=_drain, args=(proc.stdout, out_chunks), daemon=True
+        )
+        t_err = threading.Thread(
+            target=_drain, args=(proc.stderr, err_chunks), daemon=True
+        )
+        t_ru = threading.Thread(target=_drain, args=(ru_stream, ru_chunks), daemon=True)
         for thread in (t_out, t_err, t_ru):
+            thread.start()
+            started_threads.append(thread)
+
+        deadline = time.monotonic() + timeout
+        while t_out.is_alive() or t_err.is_alive() or t_ru.is_alive():
             rem = deadline - time.monotonic()
             if rem <= 0:
                 timed_out = True
                 break
-            if thread.is_alive():
-                thread.join(min(0.02, rem))
+            for thread in (t_out, t_err, t_ru):
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    timed_out = True
+                    break
+                if thread.is_alive():
+                    thread.join(min(0.02, rem))
 
-    if not timed_out:
-        rem = deadline - time.monotonic()
-        try:
-            proc.wait(timeout=max(0.0, rem))
-        except subprocess.TimeoutExpired:
-            timed_out = True
+        if not timed_out:
+            rem = deadline - time.monotonic()
+            try:
+                proc.wait(timeout=max(0.0, rem))
+            except subprocess.TimeoutExpired:
+                timed_out = True
+
+        if timed_out:
+            _kill_process_group(proc.pid)
+            for thread in started_threads:
+                thread.join(timeout=5)
+            proc.wait()
+    except BaseException:
+        _kill_process_group(proc.pid)
+        if not w_closed:
+            os.close(w_fd)
+        if ru_stream is None:
+            os.close(r_fd)
+        for thread in started_threads:
+            thread.join(timeout=5)
+        proc.wait()
+        raise
 
     if timed_out:
-        try:
-            if hasattr(os, "killpg"):
-                os.killpg(proc.pid, signal.SIGKILL)
-            else:
-                os.kill(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        t_out.join(timeout=5)
-        t_err.join(timeout=5)
-        t_ru.join(timeout=5)
-        proc.wait()
         raise subprocess.TimeoutExpired(
             cmd,
             timeout,

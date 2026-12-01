@@ -10,9 +10,11 @@ import json
 import os
 from pathlib import Path
 import platform
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 import pyarrow as pa
@@ -570,6 +572,88 @@ class ClickBenchUnitTests(unittest.TestCase):
         # TimeoutExpired cleanly (never ChildProcessError from premature reaping).
         with self.assertRaises(subprocess.TimeoutExpired):
             _run_subprocess_rusage(["/bin/sh", "-c", "sleep 5 & echo hi"], timeout=0.5)
+
+    @unittest.skipUnless(platform.system() == "Linux", "requires Linux /proc & prctl")
+    def test_run_subprocess_rusage_cleans_up_child_on_sigterm_and_sigint(self):
+        proc_root = Path("/proc")
+        if not proc_root.is_dir():
+            self.skipTest("requires /proc")
+        harness_dir = str(Path(__file__).resolve().parent)
+
+        def _find_sleep_pids(dur: str) -> list[int]:
+            needle = f"sleep\x00{dur}\x00".encode()
+            found: list[int] = []
+            for entry in proc_root.iterdir():
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    cmdline = (entry / "cmdline").read_bytes()
+                except OSError:
+                    continue
+                if cmdline == needle or cmdline.endswith(b"/" + needle):
+                    found.append(int(entry.name))
+            return found
+
+        for idx, (sig, install_sigint) in enumerate(
+            [(signal.SIGTERM, False), (signal.SIGINT, True)]
+        ):
+            unique_dur = f"29{idx}.{os.getpid() % 10000:04d}"
+            sigint_setup = (
+                "signal.signal(signal.SIGINT, signal.default_int_handler)\n"
+                if install_sigint
+                else ""
+            )
+            probe_code = (
+                "import signal, sys\n"
+                f"sys.path.insert(0, {harness_dir!r})\n"
+                "import harness\n"
+                f"{sigint_setup}"
+                f"harness._run_subprocess_rusage(['sleep', {unique_dur!r}], timeout=300)\n"
+            )
+            probe = subprocess.Popen(
+                [sys.executable, "-B", "-c", probe_code],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            try:
+                spawn_deadline = time.monotonic() + 5.0
+                child_pids: list[int] = []
+                while time.monotonic() < spawn_deadline:
+                    child_pids = _find_sleep_pids(unique_dur)
+                    if child_pids:
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(
+                    child_pids,
+                    f"sleep {unique_dur} child did not appear for {sig.name} test",
+                )
+
+                probe.send_signal(sig)
+                probe.wait(timeout=5.0)
+
+                gone_deadline = time.monotonic() + 2.0
+                remaining = _find_sleep_pids(unique_dur)
+                while remaining and time.monotonic() < gone_deadline:
+                    time.sleep(0.05)
+                    remaining = _find_sleep_pids(unique_dur)
+                self.assertEqual(
+                    remaining,
+                    [],
+                    f"orphaned sleep {unique_dur} child(ren) survived {sig.name}: {remaining}",
+                )
+            finally:
+                if probe.poll() is None:
+                    probe.kill()
+                    probe.wait(timeout=5.0)
+                if probe.stdout is not None:
+                    probe.stdout.close()
+                if probe.stderr is not None:
+                    probe.stderr.close()
+                for leaked in _find_sleep_pids(unique_dur):
+                    try:
+                        os.kill(leaked, signal.SIGKILL)
+                    except OSError:
+                        pass
 
     def test_rejection_grouping(self):
         rejections = {

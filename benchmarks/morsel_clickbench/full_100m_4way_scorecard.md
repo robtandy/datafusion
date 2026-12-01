@@ -95,8 +95,10 @@ All prior 20-file scorecards (`README.md` `#230` baseline and
     peak RSS at 8c (`6.56 GiB` on `q34`)** of all 5 arms (vs. `stock_default`
     `8.95 GiB`, `stock_pushdown` `8.85 GiB`, `clickhouse_default` `7.09 GiB`,
     `duckdb_default` `7.00 GiB`). On `q17`, Morsel peaks at **`0.19 GiB` (8c) /
-    `0.28 GiB` (16c)** — **`18×` less RAM than Stock (`3.48 / 3.75 GiB`)** and
-    **`14×` less than DuckDB (`2.66 / 2.81 GiB`)**.
+    `0.28 GiB` (16c)** — **`17.8×–17.9×` less RAM than Stock (`3.46–3.48 GiB`)
+    and `13.7×` less than DuckDB (`2.66 GiB`) at 8c**, and **`13.3×–13.8×` less
+    RAM than Stock (`3.75–3.89 GiB`) and `10.0×` less than DuckDB (`2.81 GiB`)
+    at 16c**.
   - **Zero spills & zero backpressure:** `spill_count = 0`, `spilled_bytes = 0`,
     `spilled_rows = 0`, and `morsel_output_wait_ms <= 0.000048 ms` across all
     `258 / 258` measured Morsel trials (`129` at 8c + `129` at 16c).
@@ -215,7 +217,7 @@ py="$work/venv/bin/python"
 ch="$HOME/.cache/morsel-clickbench/bin/clickhouse"
 data_dir="$HOME/.cache/morsel-clickbench/hits_partitioned"
 
-# 2. Run all 14/14 morsel_clickbench unit + 50K-row 43-query 4-way smoke tests.
+# 2. Run all 15/15 morsel_clickbench unit + 50K-row 43-query 4-way smoke tests.
 MORSEL_CLICKBENCH_RUNNER="$runner" MORSEL_CLICKBENCH_CLICKHOUSE="$ch" \
   timeout 300s "$py" -B -m unittest discover -s benchmarks/morsel_clickbench -v
 
@@ -560,5 +562,5 @@ are **`q23`** (`−1,210.3 ms`, `0.22×` at 8c; `−694.7 ms`, `0.28×` at 16c),
 - **`mincore` warm-cache residency:** `3,598,114 / 3,598,114` (100.000%) 4 KiB
   pages resident before and after all `1,290 / 1,290` measured trials (`0`
   drops).
-- **Unit & smoke test suite:** `14 / 14` tests in
+- **Unit & smoke test suite:** `15 / 15` tests in
   `benchmarks/morsel_clickbench/test_harness.py` passed.
