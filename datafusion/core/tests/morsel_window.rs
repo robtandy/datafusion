@@ -1573,7 +1573,7 @@ async fn morsel_window_top_n_local_pruning_large_partitions_k_over_probe_parity(
         for i in 0..2_000usize {
             let idx = chunk * 2_000 + i;
             ks.push((idx % 11) as i32);
-            vs.push(((idx as i64 * 2654435761_i64) & 0x7FFF_FFFF) as i64);
+            vs.push((idx as i64 * 2654435761_i64) & 0x7FFF_FFFF);
             pads.push(format!("{idx:0120}"));
         }
         parts[chunk % 4].push(RecordBatch::try_new(
