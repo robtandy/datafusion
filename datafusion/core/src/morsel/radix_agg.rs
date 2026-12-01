@@ -866,6 +866,8 @@ pub(super) async fn finalize_and_emit_radix_shared<M: RadixGroupMerger>(
     let part_non_empty = Arc::new(part_non_empty);
     let mem_part_bytes = Arc::new(mem_part_bytes);
     let next_part = Arc::new(AtomicUsize::new(0));
+    let in_mem_overflow: Arc<Mutex<Vec<Vec<Arc<dyn SpillFile>>>>> =
+        Arc::new(Mutex::new(Vec::new()));
     let worker_count = cfg.workers.min(non_empty).max(1);
     let mut tasks: JoinSet<Result<()>> = JoinSet::new();
 
@@ -876,6 +878,7 @@ pub(super) async fn finalize_and_emit_radix_shared<M: RadixGroupMerger>(
         let mem_part_bytes = Arc::clone(&mem_part_bytes);
         let input_res = Arc::clone(&input_reservation);
         let next_part = Arc::clone(&next_part);
+        let in_mem_overflow = Arc::clone(&in_mem_overflow);
         let pool = Arc::clone(cfg.memory_pool);
         let spill = cfg.spill.clone();
         let consumer_name = cfg.consumer_name;
@@ -945,20 +948,9 @@ pub(super) async fn finalize_and_emit_radix_shared<M: RadixGroupMerger>(
                             let cur = guard.size();
                             guard.resize(cur.saturating_sub(est));
                         }
-                        finalize_spilled_partition(
-                            &merger,
-                            spilled,
-                            shift,
-                            0,
-                            &pool,
-                            spill_ctx,
-                            consumer_name,
-                            result_ops.ops(),
-                            batch_size,
-                            &tx,
-                            measurement.as_deref(),
-                        )
-                        .await?;
+                        if !spilled.is_empty() {
+                            in_mem_overflow.lock().push(spilled);
+                        }
                         continue;
                     }
                     return Err(err);
@@ -1003,6 +995,37 @@ pub(super) async fn finalize_and_emit_radix_shared<M: RadixGroupMerger>(
                     "Morsel radix GROUP BY finalize task failed: {err}"
                 ));
             }
+        }
+    }
+    drop(mem_chunks);
+    drop(part_non_empty);
+    drop(mem_part_bytes);
+
+    let deferred = std::mem::take(&mut *in_mem_overflow.lock());
+    if !deferred.is_empty()
+        && let Some(spill_ctx) = cfg.spill.as_ref()
+    {
+        if !defer_input_shrink {
+            input_reservation.lock().resize(0);
+        }
+        for files in deferred {
+            if tx.is_closed() {
+                break;
+            }
+            finalize_spilled_partition(
+                &merger,
+                files,
+                shift,
+                0,
+                cfg.memory_pool,
+                spill_ctx,
+                cfg.consumer_name,
+                cfg.result_operators.ops(),
+                cfg.batch_size,
+                &tx,
+                cfg.measurement.as_deref(),
+            )
+            .await?;
         }
     }
     Ok(())
