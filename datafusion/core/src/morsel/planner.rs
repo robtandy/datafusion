@@ -79,7 +79,7 @@ use super::window::{WindowSink, WindowTopNKind};
 use super::{
     BoxFuture, Lowering, MemorySource, MorselExec, MorselQueryPlanner, Operator,
     Pipeline, PostSort, Sink, Source, UnionSource, assign_join_build_ids,
-    prune_filter_input, result_capacity, sink_result_capacity, supported_expr,
+    prune_filter_input, sink_result_capacity, source_result_capacity, supported_expr,
     unsupported_provider_reason,
 };
 
@@ -372,12 +372,13 @@ impl MorselQueryPlanner {
             LoweredNode::Open(mut open) => {
                 builder.optimize_open_pipeline(&mut open, OpenOptimizeHint::default())?;
                 builder.finalize_pipeline_joins(&mut open.source, &mut open.operators)?;
+                let sink_capacity = source_result_capacity(&open.source, self.workers);
                 let pipeline = Pipeline {
                     source: open.source,
                     operators: open.operators,
                     workers: self.workers,
                     sink: Sink::Result,
-                    sink_capacity: result_capacity(self.workers),
+                    sink_capacity,
                 };
                 (pipeline, open.schema, open.ordering)
             }
@@ -3477,12 +3478,14 @@ impl<'plan> DagBuilder<'_, 'plan> {
                             &self.stages,
                             self.default_filter_selectivity(),
                         );
+                        let sink_capacity =
+                            source_result_capacity(&open.source, self.workers);
                         let pipeline = Arc::new(Pipeline {
                             source: open.source,
                             operators: open.operators,
                             workers: self.workers,
                             sink: Sink::Result,
-                            sink_capacity: result_capacity(self.workers),
+                            sink_capacity,
                         });
                         branches.push(pipeline);
                         branch_schemas.push(open.schema);
@@ -3703,12 +3706,13 @@ impl<'plan> DagBuilder<'_, 'plan> {
                     &self.stages,
                     self.default_filter_selectivity(),
                 );
+                let sink_capacity = source_result_capacity(&open.source, self.workers);
                 let pipeline = Arc::new(Pipeline {
                     source: open.source,
                     operators: open.operators,
                     workers: self.workers,
                     sink: Sink::Result,
-                    sink_capacity: result_capacity(self.workers),
+                    sink_capacity,
                 });
                 (
                     pipeline,

@@ -4,11 +4,11 @@
 
 //! Experimental, opt-in morsel execution for in-memory and Parquet queries.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use arrow::array::{BooleanArray, RecordBatch, UInt32Array};
 use arrow::compute::{filter_record_batch, take_record_batch};
@@ -23,7 +23,7 @@ use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::utils::memory::get_record_batch_memory_size;
 use datafusion_common::{Result, exec_datafusion_err, internal_err, plan_err};
 use datafusion_common_runtime::{JoinSet, SpawnedTask};
-use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use datafusion_execution::memory_pool::{MemoryConsumer, MemoryLimit, MemoryReservation};
 use datafusion_execution::spill_file::SpillFile;
 use datafusion_execution::{SendableRecordBatchStream, TaskContext};
 use datafusion_expr::{Expr, LogicalPlan};
@@ -48,7 +48,7 @@ use datafusion_physical_plan::{
 use datafusion_session::{QueryPlanner, Session};
 use futures::stream::{self, Stream, StreamExt};
 use parking_lot::Mutex;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, Semaphore, mpsc};
 
 #[cfg(test)]
 use crate::datasource::MemTable;
@@ -75,9 +75,9 @@ mod sort;
 mod spill;
 mod window;
 
-#[cfg(feature = "parquet")]
-use adaptive_filter::CompiledFilter;
 use adaptive_filter::WorkerFilterState;
+#[cfg(feature = "parquet")]
+use adaptive_filter::{AdaptiveFilter, CompiledFilter};
 use aggregate::{
     AggregateSink, AggregateState, FinalizedAggregate, LimitedAggregateCombiner,
     LimitedAggregateSink, LimitedAggregateWorkerState, LimitedDistinctSink,
@@ -106,7 +106,7 @@ use join_filter::DynamicJoinFilterData;
 pub use metrics::MorselMetrics;
 use metrics::{RunMetrics, WorkerMetrics};
 #[cfg(feature = "parquet")]
-use parquet::{ClaimedWork, ParquetScan, ReadyReaders};
+use parquet::{BulkFilterPlan, ClaimedWork, ParquetScan, ReadyReaders, ReadyTryClaim};
 use planner::EstimatedCardinality;
 use radix_agg::ResultOpsRef;
 use radix_join::{LocalProbeSpill, ProbeSpillEnv, unpack_build_spill_batch};
@@ -127,12 +127,39 @@ const TOPN_RESULT_CAPACITY: usize = 2;
 const SORT_RESULT_CAPACITY: usize = 2;
 const LIMIT_RESULT_CAPACITY: usize = 2;
 const MAX_RESULT_CAPACITY: usize = 32;
+const MAX_UNION_RESULT_CAPACITY: usize = 64;
+const MAX_UNION_CHANNEL_CAPACITY: usize = 128;
+const MAX_CONCURRENT_UNION_PREPARE: usize = 4;
 
 fn result_capacity(workers: NonZeroUsize) -> usize {
     workers.get().saturating_mul(2).min(MAX_RESULT_CAPACITY)
 }
 
-#[cfg(feature = "parquet")]
+fn source_result_capacity(source: &Source, workers: NonZeroUsize) -> usize {
+    match source {
+        Source::Union(u) => workers
+            .get()
+            .saturating_mul(u.branches.len().clamp(2, 4))
+            .min(MAX_UNION_RESULT_CAPACITY)
+            .max(result_capacity(workers)),
+        _ => result_capacity(workers),
+    }
+}
+
+fn union_channel_capacity(
+    workers: NonZeroUsize,
+    branches: usize,
+    sink_capacity: usize,
+) -> usize {
+    let min_cap = result_capacity(workers).max(sink_capacity).max(4);
+    workers
+        .get()
+        .saturating_mul(branches.max(1))
+        .saturating_mul(2)
+        .min(MAX_UNION_CHANNEL_CAPACITY)
+        .max(min_cap)
+}
+
 fn pipeline_uses_stage(pipeline: &Pipeline) -> bool {
     match &pipeline.source {
         Source::Stage(_) => return true,
@@ -146,6 +173,41 @@ fn pipeline_uses_stage(pipeline: &Pipeline) -> bool {
     pipeline.operators.iter().any(|op| {
         matches!(op, Operator::HashProbe(p) if pipeline_uses_stage(&p.build_pipeline))
     })
+}
+
+fn pipeline_has_build_work(pipeline: &Pipeline) -> bool {
+    if pipeline.has_join() {
+        return true;
+    }
+    match &pipeline.source {
+        Source::Union(u) => u.branches.iter().any(|b| pipeline_has_build_work(b)),
+        _ => false,
+    }
+}
+
+fn pipeline_builds_are_small(pipeline: &Pipeline) -> bool {
+    for op in &pipeline.operators {
+        if let Operator::HashProbe(probe) = op {
+            let bp = &probe.build_pipeline;
+            if bp.has_join() {
+                return false;
+            }
+            let small = match &bp.source {
+                Source::Memory(m) => m.batches.len() <= 8,
+                Source::MetadataValues(_) => true,
+                #[cfg(feature = "parquet")]
+                Source::Parquet(s) => s.is_small_single_file_build(),
+                _ => false,
+            };
+            if !small {
+                return false;
+            }
+        }
+    }
+    match &pipeline.source {
+        Source::Union(u) => u.branches.iter().all(|b| pipeline_builds_are_small(b)),
+        _ => true,
+    }
 }
 
 fn sink_result_capacity(sink: &Sink, workers: NonZeroUsize) -> usize {
@@ -412,6 +474,15 @@ fn adapt_union_batch(
         batch.columns().to_vec(),
         &options,
     )?)
+}
+
+fn adapt_union_view(view: BatchView, target_schema: &SchemaRef) -> Result<BatchView> {
+    if view.batch().schema().as_ref() == target_schema.as_ref() {
+        return Ok(view);
+    }
+    let (batch, selection) = view.into_parts();
+    let adapted = adapt_union_batch(batch, target_schema)?;
+    BatchView::try_new(adapted, selection)
 }
 
 #[derive(Debug)]
@@ -1449,28 +1520,125 @@ async fn abort_and_drain<T: 'static>(tasks: &mut JoinSet<T>) {
     while tasks.join_next().await.is_some() {}
 }
 
+#[derive(Debug)]
+struct UnionBatchQueueInner {
+    batches: VecDeque<RecordBatch>,
+    closed: bool,
+    cancelled: bool,
+}
+
+enum UnionChannelPop {
+    Batch(RecordBatch),
+    Pending,
+    Closed,
+}
+
+struct UnionBatchQueue {
+    inner: Mutex<UnionBatchQueueInner>,
+    slots: Semaphore,
+    wake: Arc<Notify>,
+    cancel_notify: Notify,
+    cancelled: AtomicBool,
+}
+
+impl UnionBatchQueue {
+    fn new(capacity: usize, wake: Arc<Notify>) -> Arc<Self> {
+        let cap = capacity.max(1);
+        Arc::new(Self {
+            inner: Mutex::new(UnionBatchQueueInner {
+                batches: VecDeque::with_capacity(cap),
+                closed: false,
+                cancelled: false,
+            }),
+            slots: Semaphore::new(cap),
+            wake,
+            cancel_notify: Notify::new(),
+            cancelled: AtomicBool::new(false),
+        })
+    }
+
+    async fn send(&self, batch: RecordBatch) -> bool {
+        if self.cancelled.load(Ordering::Acquire) {
+            return false;
+        }
+        let Ok(permit) = self.slots.acquire().await else {
+            return false;
+        };
+        let mut inner = self.inner.lock();
+        if inner.cancelled {
+            return false;
+        }
+        inner.batches.push_back(batch);
+        permit.forget();
+        self.wake.notify_one();
+        true
+    }
+
+    fn try_pop(&self) -> UnionChannelPop {
+        let mut inner = self.inner.lock();
+        if inner.cancelled {
+            return UnionChannelPop::Closed;
+        }
+        if let Some(batch) = inner.batches.pop_front() {
+            drop(inner);
+            self.slots.add_permits(1);
+            UnionChannelPop::Batch(batch)
+        } else if inner.closed {
+            UnionChannelPop::Closed
+        } else {
+            UnionChannelPop::Pending
+        }
+    }
+
+    fn finish_producers(&self) {
+        let mut inner = self.inner.lock();
+        inner.closed = true;
+        self.wake.notify_waiters();
+    }
+
+    fn cancel(&self) {
+        let mut inner = self.inner.lock();
+        if inner.cancelled {
+            return;
+        }
+        inner.cancelled = true;
+        inner.closed = true;
+        self.cancelled.store(true, Ordering::Release);
+        inner.batches.clear();
+        self.slots.close();
+        self.cancel_notify.notify_waiters();
+        self.wake.notify_waiters();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+}
+
 struct UnionRunner {
     branch_tasks: JoinSet<Result<()>>,
     branch_cancel_rx: Option<mpsc::Receiver<RecordBatch>>,
+    forwarder: Option<SpawnedTask<()>>,
+    queue: Option<Arc<UnionBatchQueue>>,
 }
 
 impl UnionRunner {
-    fn start(
-        union_src: &UnionSource,
-        prepared_branches: Vec<PreparedPipeline>,
+    fn start_into_queue(
+        branches: Vec<(usize, Arc<Pipeline>, PreparedPipeline)>,
         label_prefix: Option<&str>,
         context: &Arc<TaskContext>,
         metrics: &ExecutionPlanMetricsSet,
         measurement: Option<&Arc<RunMetrics>>,
         channel_cap: usize,
-    ) -> (Self, Arc<tokio::sync::Mutex<mpsc::Receiver<RecordBatch>>>) {
-        let (union_tx, union_rx) = mpsc::channel(channel_cap);
+        wake: Arc<Notify>,
+    ) -> (Self, Arc<UnionBatchQueue>) {
+        let mpsc_cap = (channel_cap / 2).max(4);
+        let queue_cap = (channel_cap - mpsc_cap).max(4);
+        let (union_tx, mut union_rx) = mpsc::channel(mpsc_cap);
         let (branch_cancel_tx, branch_cancel_rx) = mpsc::channel(1);
+        let queue = UnionBatchQueue::new(queue_cap, wake);
         let mut branch_tasks: JoinSet<Result<()>> = JoinSet::new();
-        for (idx, (branch, branch_prepared)) in
-            union_src.branches.iter().zip(prepared_branches).enumerate()
-        {
-            let branch = Arc::clone(branch);
+        for (idx, branch, branch_prepared) in branches {
             let branch_label = match label_prefix {
                 Some(prefix) => format!("{prefix}.union_{idx}"),
                 None => format!("union_{idx}"),
@@ -1495,19 +1663,495 @@ impl UnionRunner {
             });
         }
         drop(union_tx);
+        let q = Arc::clone(&queue);
+        let forwarder = SpawnedTask::spawn(async move {
+            loop {
+                let cancelled = q.cancel_notify.notified();
+                tokio::pin!(cancelled);
+                cancelled.as_mut().enable();
+                if q.is_cancelled() {
+                    break;
+                }
+                let maybe_batch = tokio::select! {
+                    biased;
+                    _ = cancelled => break,
+                    item = union_rx.recv() => item,
+                };
+                let Some(batch) = maybe_batch else {
+                    break;
+                };
+                if batch.num_rows() == 0 {
+                    continue;
+                }
+                if !q.send(batch).await {
+                    break;
+                }
+            }
+            drop(union_rx);
+            q.finish_producers();
+        });
         (
             Self {
                 branch_tasks,
                 branch_cancel_rx: Some(branch_cancel_rx),
+                forwarder: Some(forwarder),
+                queue: Some(Arc::clone(&queue)),
             },
-            Arc::new(tokio::sync::Mutex::new(union_rx)),
+            queue,
         )
     }
 
+    fn start_direct_to_tx(
+        branches: Vec<(usize, Arc<Pipeline>, PreparedPipeline)>,
+        label_prefix: Option<&str>,
+        context: &Arc<TaskContext>,
+        metrics: &ExecutionPlanMetricsSet,
+        measurement: Option<&Arc<RunMetrics>>,
+        out_tx: &mpsc::Sender<RecordBatch>,
+    ) -> Self {
+        let (branch_cancel_tx, branch_cancel_rx) = mpsc::channel(1);
+        let mut branch_tasks: JoinSet<Result<()>> = JoinSet::new();
+        for (idx, branch, branch_prepared) in branches {
+            let branch_label = match label_prefix {
+                Some(prefix) => format!("{prefix}.union_{idx}"),
+                None => format!("union_{idx}"),
+            };
+            let ctx = Arc::clone(context);
+            let metrics = metrics.clone();
+            let meas = measurement.cloned();
+            let branch_tx = out_tx.clone();
+            let local_cancel = branch_cancel_tx.clone();
+            branch_tasks.spawn(async move {
+                branch
+                    .run_prepared_to_tx(
+                        Some(&branch_label),
+                        branch_prepared,
+                        &ctx,
+                        &metrics,
+                        meas.as_ref(),
+                        branch_tx,
+                        local_cancel,
+                    )
+                    .await
+            });
+        }
+        Self {
+            branch_tasks,
+            branch_cancel_rx: Some(branch_cancel_rx),
+            forwarder: None,
+            queue: None,
+        }
+    }
+
+    async fn finish_forwarder(&mut self) {
+        if let Some(fwd) = self.forwarder.take() {
+            let _ = fwd.join().await;
+        }
+    }
+
     async fn cancel_and_drain(&mut self) {
+        if let Some(q) = &self.queue {
+            q.cancel();
+        }
         drop(self.branch_cancel_rx.take());
+        drop(self.forwarder.take());
         while self.branch_tasks.join_next().await.is_some() {}
     }
+}
+
+impl Drop for UnionRunner {
+    fn drop(&mut self) {
+        if let Some(q) = &self.queue {
+            q.cancel();
+        }
+        drop(self.forwarder.take());
+    }
+}
+
+fn is_direct_stealable_union_branch(
+    branch: &Pipeline,
+    prepared: &PreparedPipeline,
+) -> bool {
+    if !matches!(branch.sink, Sink::Result)
+        || matches!(branch.source, Source::Union(_))
+        || prepared.skip_all
+        || prepared.short_circuit_op.is_some()
+    {
+        return false;
+    }
+    if let Some(tables) = &prepared.finalized_tables {
+        for op in &branch.operators {
+            if let Operator::HashProbe(probe) = op {
+                #[cfg(test)]
+                if probe.build_emit_gate.is_some() {
+                    return false;
+                }
+                let table = &tables[probe.build_id];
+                if !table.is_empty()
+                    && (probe.needs_build_emission() || table.has_spilled_partitions())
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+enum DirectUnionSource {
+    Memory {
+        next: AtomicUsize,
+    },
+    MetadataValues {
+        claimed: AtomicBool,
+    },
+    StageInMemory {
+        stage: Arc<MaterializedStage>,
+        next: AtomicUsize,
+        sequential: bool,
+    },
+    StageSpilled {
+        stage: Arc<MaterializedStage>,
+        spill_manager: SpillManager,
+        next: AtomicUsize,
+        sequential: bool,
+    },
+    #[cfg(feature = "parquet")]
+    Parquet {
+        ready: ReadyReaders,
+        bulk_plan: Option<Arc<BulkFilterPlan>>,
+    },
+}
+
+enum DirectBranchClaim {
+    Memory {
+        start: usize,
+        end: usize,
+    },
+    MetadataValues,
+    StageInMemory {
+        start: usize,
+        end: usize,
+    },
+    StageSpilled {
+        start: usize,
+        end: usize,
+    },
+    #[cfg(feature = "parquet")]
+    Parquet(ClaimedWork),
+}
+
+enum DirectTryClaim {
+    Work(DirectBranchClaim),
+    #[cfg(feature = "parquet")]
+    Pending,
+    Exhausted,
+}
+
+struct DirectUnionBranch {
+    pipeline: Arc<Pipeline>,
+    label: String,
+    finalized_tables: Option<Arc<Vec<Arc<FinalizedHashTable>>>>,
+    source: DirectUnionSource,
+}
+
+impl DirectUnionBranch {
+    fn try_claim(&self) -> DirectTryClaim {
+        match &self.source {
+            DirectUnionSource::Memory { next } => {
+                let Source::Memory(source) = &self.pipeline.source else {
+                    unreachable!()
+                };
+                let start = next.fetch_add(BATCHES_PER_MORSEL, Ordering::Relaxed);
+                if start >= source.batches.len() {
+                    DirectTryClaim::Exhausted
+                } else {
+                    let end = (start + BATCHES_PER_MORSEL).min(source.batches.len());
+                    DirectTryClaim::Work(DirectBranchClaim::Memory { start, end })
+                }
+            }
+            DirectUnionSource::MetadataValues { claimed } => {
+                if claimed.swap(true, Ordering::Relaxed) {
+                    DirectTryClaim::Exhausted
+                } else {
+                    DirectTryClaim::Work(DirectBranchClaim::MetadataValues)
+                }
+            }
+            DirectUnionSource::StageInMemory {
+                stage,
+                next,
+                sequential,
+            } => {
+                if stage.batches.is_empty() {
+                    return DirectTryClaim::Exhausted;
+                }
+                let stride = if *sequential {
+                    stage.batches.len().max(1)
+                } else {
+                    BATCHES_PER_MORSEL
+                };
+                let start = next.fetch_add(stride, Ordering::Relaxed);
+                if start >= stage.batches.len() {
+                    DirectTryClaim::Exhausted
+                } else {
+                    let end = (start + stride).min(stage.batches.len());
+                    DirectTryClaim::Work(DirectBranchClaim::StageInMemory { start, end })
+                }
+            }
+            DirectUnionSource::StageSpilled {
+                stage,
+                next,
+                sequential,
+                ..
+            } => {
+                if stage.spill_files.is_empty() {
+                    return DirectTryClaim::Exhausted;
+                }
+                let stride = if *sequential {
+                    stage.spill_files.len().max(1)
+                } else {
+                    1
+                };
+                let start = next.fetch_add(stride, Ordering::Relaxed);
+                if start >= stage.spill_files.len() {
+                    DirectTryClaim::Exhausted
+                } else {
+                    let end = (start + stride).min(stage.spill_files.len());
+                    DirectTryClaim::Work(DirectBranchClaim::StageSpilled { start, end })
+                }
+            }
+            #[cfg(feature = "parquet")]
+            DirectUnionSource::Parquet { ready, .. } => match ready.try_claim() {
+                ReadyTryClaim::Work(w) => {
+                    DirectTryClaim::Work(DirectBranchClaim::Parquet(w))
+                }
+                ReadyTryClaim::Pending => DirectTryClaim::Pending,
+                ReadyTryClaim::Exhausted => DirectTryClaim::Exhausted,
+            },
+        }
+    }
+
+    fn cancel(&self) {
+        #[cfg(feature = "parquet")]
+        if let DirectUnionSource::Parquet { ready, .. } = &self.source {
+            ready.cancel();
+        }
+    }
+}
+
+struct SharedUnionWorkPool {
+    direct_branches: Vec<DirectUnionBranch>,
+    channel_queue: Option<Arc<UnionBatchQueue>>,
+    target_schema: SchemaRef,
+    rr_cursor: AtomicUsize,
+    wake: Arc<Notify>,
+    cancelled: AtomicBool,
+}
+
+impl SharedUnionWorkPool {
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    fn cancel_all(&self) {
+        if self.cancelled.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        for branch in &self.direct_branches {
+            branch.cancel();
+        }
+        if let Some(q) = &self.channel_queue {
+            q.cancel();
+        }
+        self.wake.notify_waiters();
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn start(
+        union_src: &UnionSource,
+        prepared_branches: Vec<PreparedPipeline>,
+        parent_workers: NonZeroUsize,
+        parent_sink_capacity: usize,
+        allow_direct_passthrough: bool,
+        label_prefix: Option<&str>,
+        context: &Arc<TaskContext>,
+        metrics: &ExecutionPlanMetricsSet,
+        measurement: Option<&Arc<RunMetrics>>,
+        out_tx: &mpsc::Sender<RecordBatch>,
+        tasks: &mut JoinSet<Result<WorkerState>>,
+    ) -> Result<(Arc<Self>, Option<UnionRunner>, bool)> {
+        #[cfg(not(feature = "parquet"))]
+        let _ = tasks;
+        let wake = Arc::new(Notify::new());
+        let mut direct_raw: Vec<(usize, Arc<Pipeline>, PreparedPipeline)> = Vec::new();
+        let mut channel_raw: Vec<(usize, Arc<Pipeline>, PreparedPipeline)> = Vec::new();
+
+        for (idx, (branch, prepared)) in
+            union_src.branches.iter().zip(prepared_branches).enumerate()
+        {
+            if prepared.skip_all
+                && (matches!(branch.sink, Sink::Result | Sink::Limit { .. })
+                    || branch.sink.is_zero_fetch())
+            {
+                continue;
+            }
+            if is_direct_stealable_union_branch(branch, &prepared) {
+                direct_raw.push((idx, Arc::clone(branch), prepared));
+            } else {
+                channel_raw.push((idx, Arc::clone(branch), prepared));
+            }
+        }
+
+        // Pure pass-through optimization: when all active branches are blocking/
+        // channel branches feeding an operator-free ResultSink and every active
+        // branch schema already matches the union output schema, let branches
+        // write directly into `out_tx` with zero intermediate union channel.
+        if allow_direct_passthrough
+            && direct_raw.is_empty()
+            && !channel_raw.is_empty()
+            && channel_raw.iter().all(|(idx, _, _)| {
+                union_src.branch_schemas[*idx].as_ref() == union_src.schema.as_ref()
+            })
+        {
+            let runner = UnionRunner::start_direct_to_tx(
+                channel_raw,
+                label_prefix,
+                context,
+                metrics,
+                measurement,
+                out_tx,
+            );
+            let pool = Arc::new(Self {
+                direct_branches: Vec::new(),
+                channel_queue: None,
+                target_schema: Arc::clone(&union_src.schema),
+                rr_cursor: AtomicUsize::new(0),
+                wake,
+                cancelled: AtomicBool::new(false),
+            });
+            return Ok((pool, Some(runner), true));
+        }
+
+        #[cfg(feature = "parquet")]
+        let num_parquet_branches = direct_raw
+            .iter()
+            .filter(|(_, b, _)| matches!(b.source, Source::Parquet(_)))
+            .count();
+        #[cfg(feature = "parquet")]
+        let per_branch_pq_workers = if num_parquet_branches <= 1 {
+            parent_workers
+        } else {
+            let scaled = (parent_workers.get().saturating_mul(2) / num_parquet_branches)
+                .max(2)
+                .min(parent_workers.get());
+            NonZeroUsize::new(scaled).unwrap_or(NonZeroUsize::MIN)
+        };
+
+        let mut direct_branches = Vec::with_capacity(direct_raw.len());
+        for (idx, branch, prepared) in direct_raw {
+            let base_label = match label_prefix {
+                Some(prefix) => format!("{prefix}.union_{idx}"),
+                None => format!("union_{idx}"),
+            };
+            let label = if branch.has_join() {
+                format!("{base_label}_probe")
+            } else {
+                base_label
+            };
+            let source = match &branch.source {
+                Source::Memory(_) => DirectUnionSource::Memory {
+                    next: AtomicUsize::new(0),
+                },
+                Source::MetadataValues(_) => DirectUnionSource::MetadataValues {
+                    claimed: AtomicBool::new(false),
+                },
+                Source::Stage(stage_src) => {
+                    let stage = prepared
+                        .probe_stage_input
+                        .expect("bound upstream stage artifact for union branch");
+                    let sequential = stage_src.ordered;
+                    if !stage.spill_files.is_empty()
+                        && let Some(spill_manager) = stage.spill_manager.clone()
+                    {
+                        DirectUnionSource::StageSpilled {
+                            stage,
+                            spill_manager,
+                            next: AtomicUsize::new(0),
+                            sequential,
+                        }
+                    } else {
+                        DirectUnionSource::StageInMemory {
+                            stage,
+                            next: AtomicUsize::new(0),
+                            sequential,
+                        }
+                    }
+                }
+                #[cfg(feature = "parquet")]
+                Source::Parquet(pq_src) => {
+                    let ready = pq_src.start(
+                        context,
+                        tasks,
+                        per_branch_pq_workers,
+                        measurement,
+                        &prepared.published_filters,
+                        !branch.has_join(),
+                        None,
+                        None,
+                        None,
+                    )?;
+                    let bulk_plan = ready.bulk_filter().cloned();
+                    ready.attach_wake(&wake);
+                    DirectUnionSource::Parquet { ready, bulk_plan }
+                }
+                Source::Union(_) => unreachable!("nested Union routed to channel path"),
+            };
+            direct_branches.push(DirectUnionBranch {
+                pipeline: branch,
+                label,
+                finalized_tables: prepared.finalized_tables,
+                source,
+            });
+        }
+
+        let (runner, channel_queue) = if channel_raw.is_empty() {
+            (None, None)
+        } else {
+            let cap = union_channel_capacity(
+                parent_workers,
+                channel_raw.len(),
+                parent_sink_capacity,
+            );
+            let (runner, queue) = UnionRunner::start_into_queue(
+                channel_raw,
+                label_prefix,
+                context,
+                metrics,
+                measurement,
+                cap,
+                Arc::clone(&wake),
+            );
+            (Some(runner), Some(queue))
+        };
+
+        let pool = Arc::new(Self {
+            direct_branches,
+            channel_queue,
+            target_schema: Arc::clone(&union_src.schema),
+            rr_cursor: AtomicUsize::new(0),
+            wake,
+            cancelled: AtomicBool::new(false),
+        });
+        Ok((pool, runner, false))
+    }
+}
+
+struct DirectBranchWorkerState {
+    filters: WorkerFilterState,
+    join_state: Option<JoinWorkerState>,
+    #[cfg(feature = "parquet")]
+    bulk_adaptive: Option<AdaptiveFilter>,
+    metrics: WorkerMetrics,
 }
 
 async fn next_union_branch_result(
@@ -1538,8 +2182,183 @@ async fn prepare_union_branches(
     measurement: Option<&Arc<RunMetrics>>,
     cancel_tx: &mpsc::Sender<RecordBatch>,
 ) -> Result<Option<Vec<PreparedPipeline>>> {
-    let mut prepared = Vec::with_capacity(union_src.branches.len());
+    let n = union_src.branches.len();
+    let mut slots: Vec<Option<PreparedPipeline>> = (0..n).map(|_| None).collect();
+    let mut stage_free_with_builds: Vec<usize> = Vec::new();
+    let mut stage_using: Vec<usize> = Vec::new();
+
     for (idx, branch) in union_src.branches.iter().enumerate() {
+        if pipeline_uses_stage(branch) {
+            stage_using.push(idx);
+        } else if branch.sink.is_zero_fetch() {
+            slots[idx] = Some(PreparedPipeline {
+                finalized_tables: None,
+                short_circuit_op: None,
+                skip_all: true,
+                probe_stage_input: None,
+                union_branch_inputs: None,
+                published_filters: HashMap::new(),
+            });
+        } else if pipeline_has_build_work(branch)
+            || matches!(branch.source, Source::Union(_))
+        {
+            stage_free_with_builds.push(idx);
+        } else {
+            slots[idx] = Some(PreparedPipeline {
+                finalized_tables: None,
+                short_circuit_op: None,
+                skip_all: false,
+                probe_stage_input: None,
+                union_branch_inputs: None,
+                published_filters: published_filters.clone(),
+            });
+        }
+    }
+
+    let release_stage_using = |dag: &mut DagRuntime, indices: &[usize]| {
+        for &idx in indices {
+            dag.release_pipeline_refs(&union_src.branches[idx]);
+        }
+    };
+
+    if cancel_tx.is_closed() {
+        release_stage_using(dag, &stage_using);
+        return Ok(None);
+    }
+
+    let allow_concurrent_prepare = stage_free_with_builds.len() >= 2
+        && (matches!(
+            context.memory_pool().memory_limit(),
+            MemoryLimit::Infinite | MemoryLimit::Unknown
+        ) || stage_free_with_builds
+            .iter()
+            .all(|&idx| pipeline_builds_are_small(&union_src.branches[idx])));
+
+    if allow_concurrent_prepare {
+        let mut pending_iter = stage_free_with_builds.into_iter();
+        let mut prep_tasks: JoinSet<Result<(usize, Option<PreparedPipeline>)>> =
+            JoinSet::new();
+        let spawn_one = |idx: usize,
+                         prep_tasks: &mut JoinSet<
+            Result<(usize, Option<PreparedPipeline>)>,
+        >| {
+            let branch = Arc::clone(&union_src.branches[idx]);
+            let branch_label = match label_prefix {
+                Some(prefix) => format!("{prefix}.union_{idx}"),
+                None => format!("union_{idx}"),
+            };
+            let mut branch_filters = published_filters.clone();
+            let ctx = Arc::clone(context);
+            let metrics = metrics.clone();
+            let meas = measurement.cloned();
+            let cancel = cancel_tx.clone();
+            prep_tasks.spawn(async move {
+                let mut empty_dag = DagRuntime::new(
+                    Arc::new(Vec::new()),
+                    Vec::new(),
+                    None,
+                    ctx.memory_pool(),
+                );
+                let res = branch
+                    .prepare_execution(
+                        Some(&branch_label),
+                        &mut empty_dag,
+                        &mut branch_filters,
+                        &ctx,
+                        &metrics,
+                        meas.as_ref(),
+                        &cancel,
+                    )
+                    .await?;
+                Ok((idx, res))
+            });
+        };
+
+        for _ in 0..MAX_CONCURRENT_UNION_PREPARE {
+            if let Some(idx) = pending_iter.next() {
+                spawn_one(idx, &mut prep_tasks);
+            }
+        }
+
+        while !prep_tasks.is_empty() {
+            let task_res = tokio::select! {
+                biased;
+                _ = cancel_tx.closed() => {
+                    abort_and_drain(&mut prep_tasks).await;
+                    release_stage_using(dag, &stage_using);
+                    return Ok(None);
+                }
+                res = prep_tasks.join_next() => res,
+            };
+            let Some(res) = task_res else {
+                break;
+            };
+            match res {
+                Ok(Ok((idx, Some(bp)))) => {
+                    slots[idx] = Some(bp);
+                    if let Some(next_idx) = pending_iter.next() {
+                        spawn_one(next_idx, &mut prep_tasks);
+                    }
+                }
+                Ok(Ok((_, None))) => {
+                    abort_and_drain(&mut prep_tasks).await;
+                    release_stage_using(dag, &stage_using);
+                    return Ok(None);
+                }
+                Ok(Err(err)) => {
+                    abort_and_drain(&mut prep_tasks).await;
+                    release_stage_using(dag, &stage_using);
+                    return Err(err);
+                }
+                Err(err) if err.is_panic() => {
+                    abort_and_drain(&mut prep_tasks).await;
+                    release_stage_using(dag, &stage_using);
+                    std::panic::resume_unwind(err.into_panic())
+                }
+                Err(err) => {
+                    abort_and_drain(&mut prep_tasks).await;
+                    release_stage_using(dag, &stage_using);
+                    return Err(exec_datafusion_err!(
+                        "Morsel union branch prepare task failed: {err}"
+                    ));
+                }
+            }
+        }
+    } else {
+        for idx in stage_free_with_builds {
+            let branch = &union_src.branches[idx];
+            let branch_label = match label_prefix {
+                Some(prefix) => format!("{prefix}.union_{idx}"),
+                None => format!("union_{idx}"),
+            };
+            let mut branch_filters = published_filters.clone();
+            match branch
+                .prepare_execution(
+                    Some(&branch_label),
+                    dag,
+                    &mut branch_filters,
+                    context,
+                    metrics,
+                    measurement,
+                    cancel_tx,
+                )
+                .await
+            {
+                Ok(Some(bp)) => slots[idx] = Some(bp),
+                Ok(None) => {
+                    release_stage_using(dag, &stage_using);
+                    return Ok(None);
+                }
+                Err(err) => {
+                    release_stage_using(dag, &stage_using);
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    for (pos, &idx) in stage_using.iter().enumerate() {
+        let branch = &union_src.branches[idx];
         let branch_label = match label_prefix {
             Some(prefix) => format!("{prefix}.union_{idx}"),
             None => format!("union_{idx}"),
@@ -1557,21 +2376,22 @@ async fn prepare_union_branches(
             )
             .await
         {
-            Ok(Some(bp)) => prepared.push(bp),
+            Ok(Some(bp)) => slots[idx] = Some(bp),
             Ok(None) => {
-                for remaining in &union_src.branches[idx + 1..] {
-                    dag.release_pipeline_refs(remaining);
-                }
+                release_stage_using(dag, &stage_using[pos + 1..]);
                 return Ok(None);
             }
             Err(err) => {
-                for remaining in &union_src.branches[idx + 1..] {
-                    dag.release_pipeline_refs(remaining);
-                }
+                release_stage_using(dag, &stage_using[pos + 1..]);
                 return Err(err);
             }
         }
     }
+
+    let prepared = slots
+        .into_iter()
+        .map(|s| s.expect("every union branch prepared"))
+        .collect();
     Ok(Some(prepared))
 }
 
@@ -2036,11 +2856,124 @@ impl Pipeline {
     }
 
     #[expect(clippy::too_many_arguments)]
-    async fn run_union_worker(
+    async fn deliver_union_branch_view(
         &self,
-        union_rx: Arc<tokio::sync::Mutex<mpsc::Receiver<RecordBatch>>>,
-        target_schema: SchemaRef,
-        stop_notify: Arc<Notify>,
+        branch: &Pipeline,
+        view: BatchView,
+        branch_state: &mut DirectBranchWorkerState,
+        target_schema: &SchemaRef,
+        output: &WorkerOutput,
+        sink: &mut WorkerSink,
+        parent_join_state: &mut Option<JoinWorkerState>,
+        parent_filters: &mut WorkerFilterState,
+        worker: &mut WorkerMetrics,
+    ) -> Result<bool> {
+        let tx = &output.tx;
+        if let Some(bjs) = branch_state.join_state.as_mut() {
+            let mut frames: Vec<(usize, ProbeCursor)> = Vec::new();
+            let mut produced = branch_state.metrics.process(|| {
+                branch.advance_join_chain(0, view, bjs, &mut frames, output.batch_size)
+            })?;
+            loop {
+                if let Some(out) = produced {
+                    let adapted = adapt_union_view(out, target_schema)?;
+                    let cont = if let Some(pjs) = parent_join_state.as_mut() {
+                        self.consume_view_with_joins_from(
+                            0,
+                            adapted,
+                            tx,
+                            output.batch_size,
+                            sink,
+                            pjs,
+                            worker,
+                        )
+                        .await?
+                    } else {
+                        self.consume_view(adapted, tx, sink, parent_filters, worker)
+                            .await?
+                    };
+                    if !cont || tx.is_closed() || sink.is_early_stopped() {
+                        return Ok(false);
+                    }
+                }
+                let Some((op_idx, mut cursor)) = frames.pop() else {
+                    return Ok(true);
+                };
+                if tx.is_closed() || sink.is_early_stopped() {
+                    return Ok(false);
+                }
+                tokio::task::yield_now().await;
+                produced = branch_state.metrics.process(|| {
+                    let Operator::HashProbe(probe) = &branch.operators[op_idx] else {
+                        unreachable!()
+                    };
+                    let table = &bjs.tables[probe.build_id];
+                    match probe.next_chunk(
+                        &mut cursor,
+                        table,
+                        output.batch_size,
+                        &mut bjs.scratch,
+                    )? {
+                        OperatorStep::NeedMoreInput(None) => Ok(None),
+                        OperatorStep::NeedMoreInput(Some(chunk)) => branch
+                            .advance_join_chain(
+                                op_idx + 1,
+                                BatchView::all(chunk),
+                                bjs,
+                                &mut frames,
+                                output.batch_size,
+                            ),
+                        OperatorStep::HaveMoreOutput(chunk) => {
+                            frames.push((op_idx, cursor));
+                            branch.advance_join_chain(
+                                op_idx + 1,
+                                BatchView::all(chunk),
+                                bjs,
+                                &mut frames,
+                                output.batch_size,
+                            )
+                        }
+                    }
+                })?;
+            }
+        } else {
+            let view = if branch.operators.is_empty() {
+                view
+            } else {
+                branch_state.metrics.process(|| {
+                    apply_operators_view_with_filters(
+                        &branch.operators,
+                        view,
+                        &mut branch_state.filters,
+                    )
+                })?
+            };
+            if view.is_empty() {
+                return Ok(true);
+            }
+            let adapted = adapt_union_view(view, target_schema)?;
+            if let Some(pjs) = parent_join_state.as_mut() {
+                self.consume_view_with_joins_from(
+                    0,
+                    adapted,
+                    tx,
+                    output.batch_size,
+                    sink,
+                    pjs,
+                    worker,
+                )
+                .await
+            } else {
+                self.consume_view(adapted, tx, sink, parent_filters, worker)
+                    .await
+            }
+        }
+    }
+
+    async fn run_union_pool_worker(
+        &self,
+        pool: Arc<SharedUnionWorkPool>,
+        context: Arc<TaskContext>,
         output: WorkerOutput,
         sink_memory: Option<WorkerSinkMemory>,
         join_context: Option<JoinContext>,
@@ -2051,74 +2984,519 @@ impl Pipeline {
             JoinWorkerState::new(jc.tables, jc.probe_reservation, jc.probe_spill_env)
         });
         let mut filters = WorkerFilterState::default();
+        let mut branch_states: Vec<Option<DirectBranchWorkerState>> =
+            (0..pool.direct_branches.len()).map(|_| None).collect();
+        let run_metrics = worker.run_metrics();
+        let worker_id = worker.worker_id();
         let tx = &output.tx;
-        while !tx.is_closed() && !sink.is_early_stopped() {
-            let maybe_batch = {
-                let mut rx = union_rx.lock().await;
-                if tx.is_closed() || sink.is_early_stopped() {
-                    rx.close();
-                    break;
-                }
-                tokio::select! {
-                    biased;
-                    _ = tx.closed() => {
-                        rx.close();
-                        return Ok(WorkerState::None);
+
+        loop {
+            if tx.is_closed() || sink.is_early_stopped() || pool.is_cancelled() {
+                pool.cancel_all();
+                drop(branch_states);
+                drop(join_state);
+                return Ok(WorkerState::None);
+            }
+
+            // Register wake before scanning so no publication or close between
+            // try_claim and awaiting can be missed.
+            let notified = pool.wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            #[cfg(feature = "parquet")]
+            let mut direct_pending = false;
+            #[cfg(not(feature = "parquet"))]
+            let direct_pending = false;
+            let mut claimed_direct: Option<(usize, DirectBranchClaim)> = None;
+            let n = pool.direct_branches.len();
+            if n > 0 {
+                let start = pool.rr_cursor.fetch_add(1, Ordering::Relaxed);
+                for offset in 0..n {
+                    let idx = (start + offset) % n;
+                    match pool.direct_branches[idx].try_claim() {
+                        DirectTryClaim::Work(work) => {
+                            claimed_direct = Some((idx, work));
+                            break;
+                        }
+                        #[cfg(feature = "parquet")]
+                        DirectTryClaim::Pending => {
+                            direct_pending = true;
+                        }
+                        DirectTryClaim::Exhausted => {}
                     }
-                    _ = stop_notify.notified() => {
-                        rx.close();
-                        return Ok(WorkerState::None);
-                    }
-                    item = rx.recv() => item,
                 }
-            };
-            let Some(batch) = maybe_batch else {
-                break;
-            };
-            if batch.num_rows() == 0 {
+            }
+
+            if let Some((branch_idx, claim)) = claimed_direct {
+                let branch = &pool.direct_branches[branch_idx];
+                let branch_state = branch_states[branch_idx].get_or_insert_with(|| {
+                    let b_join_state = branch.finalized_tables.as_ref().map(|tables| {
+                        let res = MemoryConsumer::new("MorselHashJoinProbe")
+                            .register(context.memory_pool());
+                        JoinWorkerState::new(Arc::clone(tables), res, None)
+                    });
+                    #[cfg(feature = "parquet")]
+                    let bulk_adaptive = match &branch.source {
+                        DirectUnionSource::Parquet { bulk_plan, .. } => {
+                            bulk_plan.as_ref().and_then(|plan| {
+                                plan.compiled_filter
+                                    .as_ref()
+                                    .map(CompiledFilter::new_worker_state)
+                            })
+                        }
+                        _ => None,
+                    };
+                    DirectBranchWorkerState {
+                        filters: WorkerFilterState::default(),
+                        join_state: b_join_state,
+                        #[cfg(feature = "parquet")]
+                        bulk_adaptive,
+                        metrics: WorkerMetrics::for_pipeline(
+                            run_metrics.clone(),
+                            worker_id,
+                            branch.label.clone(),
+                        ),
+                    }
+                });
+
+                match claim {
+                    DirectBranchClaim::Memory { start, end } => {
+                        let Source::Memory(source) = &branch.pipeline.source else {
+                            unreachable!()
+                        };
+                        branch_state.metrics.claim();
+                        for (index, input) in
+                            (start..end).zip(&source.batches[start..end])
+                        {
+                            if tx.is_closed()
+                                || sink.is_early_stopped()
+                                || pool.is_cancelled()
+                            {
+                                pool.cancel_all();
+                                drop(branch_states);
+                                drop(join_state);
+                                return Ok(WorkerState::None);
+                            }
+                            let batch =
+                                branch_state.metrics.process(|| source.read(input))?;
+                            if batch.num_rows() > 0 {
+                                let cont = self
+                                    .deliver_union_branch_view(
+                                        &branch.pipeline,
+                                        BatchView::all(batch),
+                                        branch_state,
+                                        &pool.target_schema,
+                                        &output,
+                                        &mut sink,
+                                        &mut join_state,
+                                        &mut filters,
+                                        &mut worker,
+                                    )
+                                    .await?;
+                                if !cont {
+                                    pool.cancel_all();
+                                    drop(branch_states);
+                                    drop(join_state);
+                                    return Ok(WorkerState::None);
+                                }
+                            }
+                            if index + 1 == end {
+                                branch_state.metrics.complete();
+                            }
+                            tokio::task::yield_now().await;
+                        }
+                    }
+                    DirectBranchClaim::MetadataValues => {
+                        let Source::MetadataValues(source) = &branch.pipeline.source
+                        else {
+                            unreachable!()
+                        };
+                        branch_state.metrics.claim();
+                        if source.batch.num_rows() > 0 {
+                            let cont = self
+                                .deliver_union_branch_view(
+                                    &branch.pipeline,
+                                    BatchView::all(source.batch.clone()),
+                                    branch_state,
+                                    &pool.target_schema,
+                                    &output,
+                                    &mut sink,
+                                    &mut join_state,
+                                    &mut filters,
+                                    &mut worker,
+                                )
+                                .await?;
+                            if !cont {
+                                pool.cancel_all();
+                                drop(branch_states);
+                                drop(join_state);
+                                return Ok(WorkerState::None);
+                            }
+                        }
+                        branch_state.metrics.complete();
+                    }
+                    DirectBranchClaim::StageInMemory { start, end } => {
+                        let DirectUnionSource::StageInMemory { stage, .. } =
+                            &branch.source
+                        else {
+                            unreachable!()
+                        };
+                        branch_state.metrics.claim();
+                        for (index, input) in (start..end).zip(&stage.batches[start..end])
+                        {
+                            if tx.is_closed()
+                                || sink.is_early_stopped()
+                                || pool.is_cancelled()
+                            {
+                                pool.cancel_all();
+                                drop(branch_states);
+                                drop(join_state);
+                                return Ok(WorkerState::None);
+                            }
+                            if input.num_rows() > 0 {
+                                let cont = self
+                                    .deliver_union_branch_view(
+                                        &branch.pipeline,
+                                        BatchView::all(input.clone()),
+                                        branch_state,
+                                        &pool.target_schema,
+                                        &output,
+                                        &mut sink,
+                                        &mut join_state,
+                                        &mut filters,
+                                        &mut worker,
+                                    )
+                                    .await?;
+                                if !cont {
+                                    pool.cancel_all();
+                                    drop(branch_states);
+                                    drop(join_state);
+                                    return Ok(WorkerState::None);
+                                }
+                            }
+                            if index + 1 == end {
+                                branch_state.metrics.complete();
+                            }
+                            tokio::task::yield_now().await;
+                        }
+                    }
+                    DirectBranchClaim::StageSpilled { start, end } => {
+                        let DirectUnionSource::StageSpilled {
+                            stage,
+                            spill_manager,
+                            ..
+                        } = &branch.source
+                        else {
+                            unreachable!()
+                        };
+                        for spill_file in &stage.spill_files[start..end] {
+                            if tx.is_closed()
+                                || sink.is_early_stopped()
+                                || pool.is_cancelled()
+                            {
+                                pool.cancel_all();
+                                drop(branch_states);
+                                drop(join_state);
+                                return Ok(WorkerState::None);
+                            }
+                            let mut stream = spill_manager
+                                .read_spill_as_stream_unbuffered(
+                                    Arc::clone(spill_file),
+                                    None,
+                                )?;
+                            while let Some(batch_res) = stream.next().await {
+                                if tx.is_closed()
+                                    || sink.is_early_stopped()
+                                    || pool.is_cancelled()
+                                {
+                                    pool.cancel_all();
+                                    drop(branch_states);
+                                    drop(join_state);
+                                    return Ok(WorkerState::None);
+                                }
+                                let batch = batch_res?;
+                                if batch.num_rows() == 0 {
+                                    continue;
+                                }
+                                branch_state.metrics.claim();
+                                let cont = self
+                                    .deliver_union_branch_view(
+                                        &branch.pipeline,
+                                        BatchView::all(batch),
+                                        branch_state,
+                                        &pool.target_schema,
+                                        &output,
+                                        &mut sink,
+                                        &mut join_state,
+                                        &mut filters,
+                                        &mut worker,
+                                    )
+                                    .await?;
+                                if !cont {
+                                    pool.cancel_all();
+                                    drop(branch_states);
+                                    drop(join_state);
+                                    return Ok(WorkerState::None);
+                                }
+                                branch_state.metrics.complete();
+                                tokio::task::yield_now().await;
+                            }
+                        }
+                    }
+                    #[cfg(feature = "parquet")]
+                    DirectBranchClaim::Parquet(claimed) => {
+                        let DirectUnionSource::Parquet { ready, bulk_plan } =
+                            &branch.source
+                        else {
+                            unreachable!()
+                        };
+                        let morsel = match claimed {
+                            ClaimedWork::Morsel {
+                                morsel,
+                                count_claim,
+                            } => {
+                                if count_claim {
+                                    branch_state.metrics.claim();
+                                }
+                                morsel
+                            }
+                            ClaimedWork::FilterStep {
+                                planner,
+                                permit,
+                                filter_guard,
+                                count_claim,
+                            } => {
+                                if count_claim {
+                                    branch_state.metrics.claim();
+                                }
+                                let step =
+                                    branch_state.metrics.decode(|| planner.plan())?;
+                                let Some(mut plan) = step else {
+                                    drop(permit);
+                                    drop(filter_guard);
+                                    branch_state.metrics.complete();
+                                    if let WorkerSink::TopN(local) = &sink {
+                                        local.on_parquet_rg_completed();
+                                    } else if let WorkerSink::LimitedDistinct(local) =
+                                        &sink
+                                    {
+                                        local.on_parquet_rg_completed();
+                                    }
+                                    tokio::task::yield_now().await;
+                                    continue;
+                                };
+                                if let Some(morsel) = plan.take_morsels().pop() {
+                                    drop(permit);
+                                    drop(filter_guard);
+                                    morsel
+                                } else if let Some(io) = plan.take_pending_planner() {
+                                    ready.submit_phase2(io, permit, filter_guard);
+                                    tokio::task::yield_now().await;
+                                    continue;
+                                } else {
+                                    return internal_err!(
+                                        "Expected decode morsel or Phase-2 I/O from Parquet RowFilter step"
+                                    );
+                                }
+                            }
+                        };
+                        let (mut reader, rg_handle) = branch_state
+                            .metrics
+                            .decode(|| capture_rg_handle(|| morsel.into_stream()));
+                        let is_bulk =
+                            rg_handle.as_ref().is_some_and(RgProbeHandle::is_bulk);
+                        if is_bulk && bulk_plan.is_none() {
+                            return internal_err!(
+                                "BulkDecode Parquet morsel received without a BulkFilterPlan"
+                            );
+                        }
+                        let track_cpu = rg_handle
+                            .as_ref()
+                            .is_some_and(RgProbeHandle::needs_worker_timing);
+                        let mut rg_cpu_ns: u64 = 0;
+                        while let Some(batch) = {
+                            let dec_start = track_cpu.then(Instant::now);
+                            let next =
+                                metrics::decode(&mut branch_state.metrics, reader.next())
+                                    .await;
+                            if let Some(t0) = dec_start {
+                                rg_cpu_ns = rg_cpu_ns
+                                    .saturating_add(t0.elapsed().as_nanos() as u64);
+                            }
+                            next
+                        } {
+                            if tx.is_closed()
+                                || sink.is_early_stopped()
+                                || pool.is_cancelled()
+                            {
+                                pool.cancel_all();
+                                drop(branch_states);
+                                drop(join_state);
+                                return Ok(WorkerState::None);
+                            }
+                            let batch = batch?;
+                            let proc_start = track_cpu.then(Instant::now);
+                            let view = if is_bulk {
+                                let Some(plan) = bulk_plan else {
+                                    return internal_err!(
+                                        "BulkDecode Parquet morsel received without a BulkFilterPlan"
+                                    );
+                                };
+                                branch_state.metrics.process(
+                                    || -> Result<BatchView> {
+                                        let mut view = BatchView::all(batch);
+                                        if let (Some(compiled), Some(adaptive)) = (
+                                            &plan.compiled_filter,
+                                            branch_state.bulk_adaptive.as_mut(),
+                                        ) {
+                                            view =
+                                                compiled.evaluate_view(view, adaptive)?;
+                                        }
+                                        if let Some(cols) = &plan.bulk_to_output {
+                                            view = view.project_columns_with_schema(
+                                                cols,
+                                                Arc::clone(&plan.output_schema),
+                                            )?;
+                                        }
+                                        Ok(view)
+                                    },
+                                )?
+                            } else {
+                                BatchView::all(batch)
+                            };
+                            if view.is_empty() {
+                                if let Some(t0) = proc_start {
+                                    rg_cpu_ns = rg_cpu_ns
+                                        .saturating_add(t0.elapsed().as_nanos() as u64);
+                                }
+                                tokio::task::yield_now().await;
+                                continue;
+                            }
+                            let cont = self
+                                .deliver_union_branch_view(
+                                    &branch.pipeline,
+                                    view,
+                                    branch_state,
+                                    &pool.target_schema,
+                                    &output,
+                                    &mut sink,
+                                    &mut join_state,
+                                    &mut filters,
+                                    &mut worker,
+                                )
+                                .await?;
+                            if let Some(t0) = proc_start {
+                                rg_cpu_ns = rg_cpu_ns
+                                    .saturating_add(t0.elapsed().as_nanos() as u64);
+                            }
+                            if !cont {
+                                pool.cancel_all();
+                                drop(branch_states);
+                                drop(join_state);
+                                return Ok(WorkerState::None);
+                            }
+                            tokio::task::yield_now().await;
+                        }
+                        if let Some(handle) = rg_handle {
+                            handle.finish(rg_cpu_ns);
+                        }
+                        branch_state.metrics.complete();
+                        if let WorkerSink::TopN(local) = &sink {
+                            local.on_parquet_rg_completed();
+                        } else if let WorkerSink::LimitedDistinct(local) = &sink {
+                            local.on_parquet_rg_completed();
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                }
                 continue;
             }
-            if tx.is_closed() || sink.is_early_stopped() {
-                stop_notify.notify_waiters();
-                union_rx.lock().await.close();
-                return Ok(WorkerState::None);
-            }
-            worker.claim();
-            let batch = adapt_union_batch(batch, &target_schema)?;
-            let cont = if let Some(js) = join_state.as_mut() {
-                self.consume_with_joins(
-                    batch,
-                    tx,
-                    output.batch_size,
-                    &mut sink,
-                    js,
-                    &mut worker,
-                )
-                .await?
-            } else {
-                self.consume_view(
-                    BatchView::all(batch),
-                    tx,
-                    &mut sink,
-                    &mut filters,
-                    &mut worker,
-                )
-                .await?
-            };
-            if !cont {
-                if sink.is_early_stopped() {
-                    stop_notify.notify_waiters();
-                    union_rx.lock().await.close();
+
+            let mut channel_pending = false;
+            if let Some(q) = &pool.channel_queue {
+                match q.try_pop() {
+                    UnionChannelPop::Batch(batch) => {
+                        if batch.num_rows() == 0 {
+                            continue;
+                        }
+                        if tx.is_closed()
+                            || sink.is_early_stopped()
+                            || pool.is_cancelled()
+                        {
+                            pool.cancel_all();
+                            drop(branch_states);
+                            drop(join_state);
+                            return Ok(WorkerState::None);
+                        }
+                        worker.claim();
+                        let batch = adapt_union_batch(batch, &pool.target_schema)?;
+                        let cont = if let Some(js) = join_state.as_mut() {
+                            self.consume_with_joins(
+                                batch,
+                                tx,
+                                output.batch_size,
+                                &mut sink,
+                                js,
+                                &mut worker,
+                            )
+                            .await?
+                        } else {
+                            self.consume_view(
+                                BatchView::all(batch),
+                                tx,
+                                &mut sink,
+                                &mut filters,
+                                &mut worker,
+                            )
+                            .await?
+                        };
+                        if !cont {
+                            if sink.is_early_stopped() {
+                                pool.cancel_all();
+                            }
+                            drop(branch_states);
+                            drop(join_state);
+                            return Ok(WorkerState::None);
+                        }
+                        worker.complete();
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
+                    UnionChannelPop::Pending => {
+                        channel_pending = true;
+                    }
+                    UnionChannelPop::Closed => {}
                 }
-                return Ok(WorkerState::None);
             }
-            worker.complete();
-            tokio::task::yield_now().await;
+
+            if !direct_pending && !channel_pending {
+                break;
+            }
+
+            if direct_pending {
+                worker
+                    .ready(async {
+                        tokio::select! {
+                            biased;
+                            _ = tx.closed() => {}
+                            _ = notified => {}
+                        }
+                    })
+                    .await;
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = tx.closed() => {}
+                    _ = notified => {}
+                }
+            }
         }
+
         if sink.is_early_stopped() {
-            stop_notify.notify_waiters();
-            union_rx.lock().await.close();
+            pool.cancel_all();
         }
+        drop(branch_states);
         if let Some(js) = join_state.as_mut() {
             js.finish_probe_spills()?;
         }
@@ -4531,7 +5909,7 @@ impl Pipeline {
         if nested_short_circuit_op.is_none() {
             let mut tasks = JoinSet::new();
             let mut union_runner: Option<UnionRunner> = None;
-            let mut union_stop_notify: Option<Arc<Notify>> = None;
+            let mut union_pool: Option<Arc<SharedUnionWorkPool>> = None;
             match &build_pipeline.source {
                 Source::Memory(source) => {
                     let next = Arc::new(AtomicUsize::new(0));
@@ -4714,47 +6092,49 @@ impl Pipeline {
                     let prepared_branches = build_union_inputs
                         .take()
                         .expect("prepared union branch inputs");
-                    let channel_cap = result_capacity(build_pipeline.workers).max(4);
-                    let (runner, union_rx) = UnionRunner::start(
+                    let (pool, runner, _) = SharedUnionWorkPool::start(
                         union_src,
                         prepared_branches,
+                        build_pipeline.workers,
+                        build_pipeline.sink_capacity,
+                        false,
                         Some(build_label),
                         context,
                         plan_metrics,
                         measurement,
-                        channel_cap,
-                    );
-                    union_runner = Some(runner);
-                    let stop_notify = Arc::new(Notify::new());
-                    union_stop_notify = Some(Arc::clone(&stop_notify));
-                    for id in 0..build_pipeline.workers.get() {
-                        let (pipeline, union_rx, target_schema, stop_notify, output) = (
-                            Arc::clone(build_pipeline),
-                            Arc::clone(&union_rx),
-                            Arc::clone(&union_src.schema),
-                            Arc::clone(&stop_notify),
-                            build_output.clone(),
-                        );
-                        let reservation = make_build_worker_mem();
-                        let join_ctx = make_nested_join_ctx();
-                        let worker = WorkerMetrics::for_pipeline(
-                            measurement.cloned(),
-                            id,
-                            build_label,
-                        );
-                        tasks.spawn(async move {
-                            pipeline
-                                .run_union_worker(
-                                    union_rx,
-                                    target_schema,
-                                    stop_notify,
-                                    output,
-                                    reservation,
-                                    join_ctx,
-                                    worker,
-                                )
-                                .await
-                        });
+                        tx,
+                        &mut tasks,
+                    )?;
+                    union_runner = runner;
+                    union_pool = Some(Arc::clone(&pool));
+                    if !pool.direct_branches.is_empty() || pool.channel_queue.is_some() {
+                        for id in 0..build_pipeline.workers.get() {
+                            let (pipeline, pool, ctx, output) = (
+                                Arc::clone(build_pipeline),
+                                Arc::clone(&pool),
+                                Arc::clone(context),
+                                build_output.clone(),
+                            );
+                            let reservation = make_build_worker_mem();
+                            let join_ctx = make_nested_join_ctx();
+                            let worker = WorkerMetrics::for_pipeline(
+                                measurement.cloned(),
+                                id,
+                                build_label,
+                            );
+                            tasks.spawn(async move {
+                                pipeline
+                                    .run_union_pool_worker(
+                                        pool,
+                                        ctx,
+                                        output,
+                                        reservation,
+                                        join_ctx,
+                                        worker,
+                                    )
+                                    .await
+                            });
+                        }
                     }
                 }
             }
@@ -4763,12 +6143,13 @@ impl Pipeline {
                 let result = tokio::select! {
                     biased;
                     _ = tx.closed() => {
-                        if let Some(n) = &union_stop_notify {
-                            n.notify_waiters();
+                        if let Some(pool) = &union_pool {
+                            pool.cancel_all();
                         }
                         drop(combined_build);
                         abort_and_drain(&mut tasks).await;
                         cancel_union_runner(&mut union_runner).await;
+                        drop(union_pool);
                         drop(nested_tables);
                         return Ok(None);
                     }
@@ -4776,32 +6157,35 @@ impl Pipeline {
                         match branch_res {
                             Ok(Ok(())) => continue,
                             Ok(Err(err)) => {
-                                if let Some(n) = &union_stop_notify {
-                                    n.notify_waiters();
+                                if let Some(pool) = &union_pool {
+                                    pool.cancel_all();
                                 }
                                 drop(combined_build);
                                 abort_and_drain(&mut tasks).await;
                                 cancel_union_runner(&mut union_runner).await;
+                                drop(union_pool);
                                 drop(nested_tables);
                                 return Err(err);
                             }
                             Err(err) if err.is_panic() => {
-                                if let Some(n) = &union_stop_notify {
-                                    n.notify_waiters();
+                                if let Some(pool) = &union_pool {
+                                    pool.cancel_all();
                                 }
                                 drop(combined_build);
                                 abort_and_drain(&mut tasks).await;
                                 cancel_union_runner(&mut union_runner).await;
+                                drop(union_pool);
                                 drop(nested_tables);
                                 std::panic::resume_unwind(err.into_panic())
                             }
                             Err(err) => {
-                                if let Some(n) = &union_stop_notify {
-                                    n.notify_waiters();
+                                if let Some(pool) = &union_pool {
+                                    pool.cancel_all();
                                 }
                                 drop(combined_build);
                                 abort_and_drain(&mut tasks).await;
                                 cancel_union_runner(&mut union_runner).await;
+                                drop(union_pool);
                                 drop(nested_tables);
                                 return Err(exec_datafusion_err!(
                                     "Morsel union branch task failed: {err}"
@@ -4817,32 +6201,35 @@ impl Pipeline {
                 let local = match result {
                     Ok(Ok(local)) => local,
                     Ok(Err(err)) => {
-                        if let Some(n) = &union_stop_notify {
-                            n.notify_waiters();
+                        if let Some(pool) = &union_pool {
+                            pool.cancel_all();
                         }
                         drop(combined_build);
                         abort_and_drain(&mut tasks).await;
                         cancel_union_runner(&mut union_runner).await;
+                        drop(union_pool);
                         drop(nested_tables);
                         return Err(err);
                     }
                     Err(err) if err.is_panic() => {
-                        if let Some(n) = &union_stop_notify {
-                            n.notify_waiters();
+                        if let Some(pool) = &union_pool {
+                            pool.cancel_all();
                         }
                         drop(combined_build);
                         abort_and_drain(&mut tasks).await;
                         cancel_union_runner(&mut union_runner).await;
+                        drop(union_pool);
                         drop(nested_tables);
                         std::panic::resume_unwind(err.into_panic())
                     }
                     Err(err) => {
-                        if let Some(n) = &union_stop_notify {
-                            n.notify_waiters();
+                        if let Some(pool) = &union_pool {
+                            pool.cancel_all();
                         }
                         drop(combined_build);
                         abort_and_drain(&mut tasks).await;
                         cancel_union_runner(&mut union_runner).await;
+                        drop(union_pool);
                         drop(nested_tables);
                         return Err(exec_datafusion_err!(
                             "Morsel build task failed: {err}"
@@ -4852,12 +6239,13 @@ impl Pipeline {
                 if let WorkerState::HashJoinBuild(local) = local {
                     let start = measurement.map(|_| Instant::now());
                     if let Err(err) = combined_build.combine_spillable(*local, tx) {
-                        if let Some(n) = &union_stop_notify {
-                            n.notify_waiters();
+                        if let Some(pool) = &union_pool {
+                            pool.cancel_all();
                         }
                         drop(combined_build);
                         abort_and_drain(&mut tasks).await;
                         cancel_union_runner(&mut union_runner).await;
+                        drop(union_pool);
                         drop(nested_tables);
                         return Err(err);
                     }
@@ -4866,12 +6254,13 @@ impl Pipeline {
                     }
                 }
                 if tx.is_closed() {
-                    if let Some(n) = &union_stop_notify {
-                        n.notify_waiters();
+                    if let Some(pool) = &union_pool {
+                        pool.cancel_all();
                     }
                     drop(combined_build);
                     abort_and_drain(&mut tasks).await;
                     cancel_union_runner(&mut union_runner).await;
+                    drop(union_pool);
                     drop(nested_tables);
                     return Ok(None);
                 }
@@ -4881,20 +6270,32 @@ impl Pipeline {
                     match res {
                         Ok(Ok(())) => {}
                         Ok(Err(err)) => {
+                            if let Some(pool) = &union_pool {
+                                pool.cancel_all();
+                            }
                             drop(combined_build);
                             runner.cancel_and_drain().await;
+                            drop(union_pool);
                             drop(nested_tables);
                             return Err(err);
                         }
                         Err(err) if err.is_panic() => {
+                            if let Some(pool) = &union_pool {
+                                pool.cancel_all();
+                            }
                             drop(combined_build);
                             runner.cancel_and_drain().await;
+                            drop(union_pool);
                             drop(nested_tables);
                             std::panic::resume_unwind(err.into_panic())
                         }
                         Err(err) => {
+                            if let Some(pool) = &union_pool {
+                                pool.cancel_all();
+                            }
                             drop(combined_build);
                             runner.cancel_and_drain().await;
+                            drop(union_pool);
                             drop(nested_tables);
                             return Err(exec_datafusion_err!(
                                 "Morsel union branch task failed: {err}"
@@ -4902,7 +6303,9 @@ impl Pipeline {
                         }
                     }
                 }
+                runner.finish_forwarder().await;
             }
+            drop(union_pool);
         }
         drop(build_stage_input);
 
@@ -5849,7 +7252,7 @@ impl Pipeline {
             };
             let mut tasks = JoinSet::new();
             let mut union_runner: Option<UnionRunner> = None;
-            let mut union_stop_notify: Option<Arc<Notify>> = None;
+            let mut union_pool: Option<Arc<SharedUnionWorkPool>> = None;
             let make_worker_metrics = |id: usize| match (label_prefix, has_join) {
                 (Some(prefix), true) => WorkerMetrics::for_pipeline(
                     measurement.cloned(),
@@ -6132,44 +7535,51 @@ impl Pipeline {
                     let prepared_branches = union_branch_inputs
                         .take()
                         .expect("prepared union branch inputs");
-                    let channel_cap =
-                        result_capacity(self.workers).max(self.sink_capacity).max(4);
-                    let (runner, union_rx) = UnionRunner::start(
+                    let allow_direct_passthrough = matches!(self.sink, Sink::Result)
+                        && self.operators.is_empty()
+                        && !self.has_join();
+                    let (pool, runner, pure_passthrough) = SharedUnionWorkPool::start(
                         union_src,
                         prepared_branches,
+                        self.workers,
+                        self.sink_capacity,
+                        allow_direct_passthrough,
                         label_prefix,
                         context,
                         metrics,
                         measurement,
-                        channel_cap,
-                    );
-                    union_runner = Some(runner);
-                    let stop_notify = Arc::new(Notify::new());
-                    union_stop_notify = Some(Arc::clone(&stop_notify));
-                    for id in 0..self.workers.get() {
-                        let (pipeline, union_rx, target_schema, stop_notify, output) = (
-                            Arc::clone(&self),
-                            Arc::clone(&union_rx),
-                            Arc::clone(&union_src.schema),
-                            Arc::clone(&stop_notify),
-                            output.clone(),
-                        );
-                        let sink_memory = make_sink_memory();
-                        let join_ctx = make_join_ctx();
-                        let worker = make_worker_metrics(id);
-                        tasks.spawn(async move {
-                            pipeline
-                                .run_union_worker(
-                                    union_rx,
-                                    target_schema,
-                                    stop_notify,
-                                    output,
-                                    sink_memory,
-                                    join_ctx,
-                                    worker,
-                                )
-                                .await
-                        });
+                        &output.tx,
+                        &mut tasks,
+                    )?;
+                    union_runner = runner;
+                    union_pool = Some(Arc::clone(&pool));
+                    if !pure_passthrough
+                        && (!pool.direct_branches.is_empty()
+                            || pool.channel_queue.is_some())
+                    {
+                        for id in 0..self.workers.get() {
+                            let (pipeline, pool, ctx, output) = (
+                                Arc::clone(&self),
+                                Arc::clone(&pool),
+                                Arc::clone(context),
+                                output.clone(),
+                            );
+                            let sink_memory = make_sink_memory();
+                            let join_ctx = make_join_ctx();
+                            let worker = make_worker_metrics(id);
+                            tasks.spawn(async move {
+                                pipeline
+                                    .run_union_pool_worker(
+                                        pool,
+                                        ctx,
+                                        output,
+                                        sink_memory,
+                                        join_ctx,
+                                        worker,
+                                    )
+                                    .await
+                            });
+                        }
                     }
                 }
             }
@@ -6177,8 +7587,8 @@ impl Pipeline {
                 let result = tokio::select! {
                     biased;
                     _ = cancel_tx.closed() => {
-                        if let Some(n) = &union_stop_notify {
-                            n.notify_waiters();
+                        if let Some(pool) = &union_pool {
+                            pool.cancel_all();
                         }
                         drop(combined_group);
                         drop(combined_agg);
@@ -6187,14 +7597,15 @@ impl Pipeline {
                         drop(sorted_runs);
                         abort_and_drain(&mut tasks).await;
                         cancel_union_runner(&mut union_runner).await;
+                        drop(union_pool);
                         drop(sink_reservation);
                         drop(shared_sort_memory);
                         drop(finalized_tables);
                         return Ok(());
                     }
                     _ = output.tx.closed() => {
-                        if let Some(n) = &union_stop_notify {
-                            n.notify_waiters();
+                        if let Some(pool) = &union_pool {
+                            pool.cancel_all();
                         }
                         drop(combined_group);
                         drop(combined_agg);
@@ -6203,6 +7614,7 @@ impl Pipeline {
                         drop(sorted_runs);
                         abort_and_drain(&mut tasks).await;
                         cancel_union_runner(&mut union_runner).await;
+                        drop(union_pool);
                         drop(sink_reservation);
                         drop(shared_sort_memory);
                         drop(finalized_tables);
@@ -6212,8 +7624,8 @@ impl Pipeline {
                         match branch_res {
                             Ok(Ok(())) => continue,
                             Ok(Err(err)) => {
-                                if let Some(n) = &union_stop_notify {
-                                    n.notify_waiters();
+                                if let Some(pool) = &union_pool {
+                                    pool.cancel_all();
                                 }
                                 drop(combined_group);
                                 drop(combined_agg);
@@ -6222,14 +7634,15 @@ impl Pipeline {
                                 drop(sorted_runs);
                                 abort_and_drain(&mut tasks).await;
                                 cancel_union_runner(&mut union_runner).await;
+                                drop(union_pool);
                                 drop(sink_reservation);
                                 drop(shared_sort_memory);
                                 drop(finalized_tables);
                                 return Err(err);
                             }
                             Err(err) if err.is_panic() => {
-                                if let Some(n) = &union_stop_notify {
-                                    n.notify_waiters();
+                                if let Some(pool) = &union_pool {
+                                    pool.cancel_all();
                                 }
                                 drop(combined_group);
                                 drop(combined_agg);
@@ -6238,14 +7651,15 @@ impl Pipeline {
                                 drop(sorted_runs);
                                 abort_and_drain(&mut tasks).await;
                                 cancel_union_runner(&mut union_runner).await;
+                                drop(union_pool);
                                 drop(sink_reservation);
                                 drop(shared_sort_memory);
                                 drop(finalized_tables);
                                 std::panic::resume_unwind(err.into_panic())
                             }
                             Err(err) => {
-                                if let Some(n) = &union_stop_notify {
-                                    n.notify_waiters();
+                                if let Some(pool) = &union_pool {
+                                    pool.cancel_all();
                                 }
                                 drop(combined_group);
                                 drop(combined_agg);
@@ -6254,6 +7668,7 @@ impl Pipeline {
                                 drop(sorted_runs);
                                 abort_and_drain(&mut tasks).await;
                                 cancel_union_runner(&mut union_runner).await;
+                                drop(union_pool);
                                 drop(sink_reservation);
                                 drop(shared_sort_memory);
                                 drop(finalized_tables);
@@ -6271,8 +7686,8 @@ impl Pipeline {
                 let local = match result {
                     Ok(Ok(local)) => local,
                     Ok(Err(err)) => {
-                        if let Some(n) = &union_stop_notify {
-                            n.notify_waiters();
+                        if let Some(pool) = &union_pool {
+                            pool.cancel_all();
                         }
                         drop(combined_group);
                         drop(combined_agg);
@@ -6281,14 +7696,15 @@ impl Pipeline {
                         drop(sorted_runs);
                         abort_and_drain(&mut tasks).await;
                         cancel_union_runner(&mut union_runner).await;
+                        drop(union_pool);
                         drop(sink_reservation);
                         drop(shared_sort_memory);
                         drop(finalized_tables);
                         return Err(err);
                     }
                     Err(err) if err.is_panic() => {
-                        if let Some(n) = &union_stop_notify {
-                            n.notify_waiters();
+                        if let Some(pool) = &union_pool {
+                            pool.cancel_all();
                         }
                         drop(combined_group);
                         drop(combined_agg);
@@ -6297,14 +7713,15 @@ impl Pipeline {
                         drop(sorted_runs);
                         abort_and_drain(&mut tasks).await;
                         cancel_union_runner(&mut union_runner).await;
+                        drop(union_pool);
                         drop(sink_reservation);
                         drop(shared_sort_memory);
                         drop(finalized_tables);
                         std::panic::resume_unwind(err.into_panic())
                     }
                     Err(err) => {
-                        if let Some(n) = &union_stop_notify {
-                            n.notify_waiters();
+                        if let Some(pool) = &union_pool {
+                            pool.cancel_all();
                         }
                         drop(combined_group);
                         drop(combined_agg);
@@ -6313,6 +7730,7 @@ impl Pipeline {
                         drop(sorted_runs);
                         abort_and_drain(&mut tasks).await;
                         cancel_union_runner(&mut union_runner).await;
+                        drop(union_pool);
                         drop(sink_reservation);
                         drop(shared_sort_memory);
                         drop(finalized_tables);
@@ -6323,8 +7741,8 @@ impl Pipeline {
                     WorkerState::None | WorkerState::HashJoinBuild(_) => {}
                     WorkerState::Count(local) => {
                         if let Err(err) = combined_count.combine(local) {
-                            if let Some(n) = &union_stop_notify {
-                                n.notify_waiters();
+                            if let Some(pool) = &union_pool {
+                                pool.cancel_all();
                             }
                             drop(combined_group);
                             drop(combined_agg);
@@ -6333,6 +7751,7 @@ impl Pipeline {
                             drop(sorted_runs);
                             abort_and_drain(&mut tasks).await;
                             cancel_union_runner(&mut union_runner).await;
+                            drop(union_pool);
                             drop(sink_reservation);
                             drop(shared_sort_memory);
                             drop(finalized_tables);
@@ -6344,8 +7763,8 @@ impl Pipeline {
                             match combined.merge_from(*local, &cancel_tx).await {
                                 Ok(true) => {}
                                 Ok(false) => {
-                                    if let Some(n) = &union_stop_notify {
-                                        n.notify_waiters();
+                                    if let Some(pool) = &union_pool {
+                                        pool.cancel_all();
                                     }
                                     drop(combined_group);
                                     drop(combined_agg);
@@ -6354,14 +7773,15 @@ impl Pipeline {
                                     drop(sorted_runs);
                                     abort_and_drain(&mut tasks).await;
                                     cancel_union_runner(&mut union_runner).await;
+                                    drop(union_pool);
                                     drop(sink_reservation);
                                     drop(shared_sort_memory);
                                     drop(finalized_tables);
                                     return Ok(());
                                 }
                                 Err(err) => {
-                                    if let Some(n) = &union_stop_notify {
-                                        n.notify_waiters();
+                                    if let Some(pool) = &union_pool {
+                                        pool.cancel_all();
                                     }
                                     drop(combined_group);
                                     drop(combined_agg);
@@ -6370,6 +7790,7 @@ impl Pipeline {
                                     drop(sorted_runs);
                                     abort_and_drain(&mut tasks).await;
                                     cancel_union_runner(&mut union_runner).await;
+                                    drop(union_pool);
                                     drop(sink_reservation);
                                     drop(shared_sort_memory);
                                     drop(finalized_tables);
@@ -6383,8 +7804,8 @@ impl Pipeline {
                             match combined.merge_from(*local, &cancel_tx).await {
                                 Ok(true) => {}
                                 Ok(false) => {
-                                    if let Some(n) = &union_stop_notify {
-                                        n.notify_waiters();
+                                    if let Some(pool) = &union_pool {
+                                        pool.cancel_all();
                                     }
                                     drop(combined_group);
                                     drop(combined_agg);
@@ -6393,14 +7814,15 @@ impl Pipeline {
                                     drop(sorted_runs);
                                     abort_and_drain(&mut tasks).await;
                                     cancel_union_runner(&mut union_runner).await;
+                                    drop(union_pool);
                                     drop(sink_reservation);
                                     drop(shared_sort_memory);
                                     drop(finalized_tables);
                                     return Ok(());
                                 }
                                 Err(err) => {
-                                    if let Some(n) = &union_stop_notify {
-                                        n.notify_waiters();
+                                    if let Some(pool) = &union_pool {
+                                        pool.cancel_all();
                                     }
                                     drop(combined_group);
                                     drop(combined_agg);
@@ -6409,6 +7831,7 @@ impl Pipeline {
                                     drop(sorted_runs);
                                     abort_and_drain(&mut tasks).await;
                                     cancel_union_runner(&mut union_runner).await;
+                                    drop(union_pool);
                                     drop(sink_reservation);
                                     drop(shared_sort_memory);
                                     drop(finalized_tables);
@@ -6422,8 +7845,8 @@ impl Pipeline {
                             match combined.merge(*local, &cancel_tx) {
                                 Ok(true) => {}
                                 Ok(false) => {
-                                    if let Some(n) = &union_stop_notify {
-                                        n.notify_waiters();
+                                    if let Some(pool) = &union_pool {
+                                        pool.cancel_all();
                                     }
                                     drop(combined_group);
                                     drop(combined_agg);
@@ -6432,14 +7855,15 @@ impl Pipeline {
                                     drop(sorted_runs);
                                     abort_and_drain(&mut tasks).await;
                                     cancel_union_runner(&mut union_runner).await;
+                                    drop(union_pool);
                                     drop(sink_reservation);
                                     drop(shared_sort_memory);
                                     drop(finalized_tables);
                                     return Ok(());
                                 }
                                 Err(err) => {
-                                    if let Some(n) = &union_stop_notify {
-                                        n.notify_waiters();
+                                    if let Some(pool) = &union_pool {
+                                        pool.cancel_all();
                                     }
                                     drop(combined_group);
                                     drop(combined_agg);
@@ -6448,6 +7872,7 @@ impl Pipeline {
                                     drop(sorted_runs);
                                     abort_and_drain(&mut tasks).await;
                                     cancel_union_runner(&mut union_runner).await;
+                                    drop(union_pool);
                                     drop(sink_reservation);
                                     drop(shared_sort_memory);
                                     drop(finalized_tables);
@@ -6461,8 +7886,8 @@ impl Pipeline {
                             match combined.merge_worker(*local, &cancel_tx).await {
                                 Ok(true) => {}
                                 Ok(false) => {
-                                    if let Some(n) = &union_stop_notify {
-                                        n.notify_waiters();
+                                    if let Some(pool) = &union_pool {
+                                        pool.cancel_all();
                                     }
                                     drop(combined_group);
                                     drop(combined_agg);
@@ -6471,14 +7896,15 @@ impl Pipeline {
                                     drop(sorted_runs);
                                     abort_and_drain(&mut tasks).await;
                                     cancel_union_runner(&mut union_runner).await;
+                                    drop(union_pool);
                                     drop(sink_reservation);
                                     drop(shared_sort_memory);
                                     drop(finalized_tables);
                                     return Ok(());
                                 }
                                 Err(err) => {
-                                    if let Some(n) = &union_stop_notify {
-                                        n.notify_waiters();
+                                    if let Some(pool) = &union_pool {
+                                        pool.cancel_all();
                                     }
                                     drop(combined_group);
                                     drop(combined_agg);
@@ -6487,6 +7913,7 @@ impl Pipeline {
                                     drop(sorted_runs);
                                     abort_and_drain(&mut tasks).await;
                                     cancel_union_runner(&mut union_runner).await;
+                                    drop(union_pool);
                                     drop(sink_reservation);
                                     drop(shared_sort_memory);
                                     drop(finalized_tables);
@@ -6498,12 +7925,13 @@ impl Pipeline {
                     WorkerState::SortedRuns(runs) => {
                         sorted_runs.extend(runs);
                         if cancel_tx.is_closed() || output.tx.is_closed() {
-                            if let Some(n) = &union_stop_notify {
-                                n.notify_waiters();
+                            if let Some(pool) = &union_pool {
+                                pool.cancel_all();
                             }
                             drop(sorted_runs);
                             abort_and_drain(&mut tasks).await;
                             cancel_union_runner(&mut union_runner).await;
+                            drop(union_pool);
                             drop(sink_reservation);
                             drop(shared_sort_memory);
                             drop(finalized_tables);
@@ -6519,42 +7947,96 @@ impl Pipeline {
                         .as_ref()
                         .is_some_and(|s| s.is_stopped());
                 if stopped_early {
+                    if let Some(pool) = &union_pool {
+                        pool.cancel_all();
+                    }
                     runner.cancel_and_drain().await;
                 } else {
-                    while let Some(res) = runner.branch_tasks.join_next().await {
-                        match res {
-                            Ok(Ok(())) => {}
-                            Ok(Err(err)) => {
+                    loop {
+                        let res = tokio::select! {
+                            biased;
+                            _ = cancel_tx.closed() => {
+                                if let Some(pool) = &union_pool {
+                                    pool.cancel_all();
+                                }
                                 drop(combined_group);
                                 drop(combined_agg);
                                 drop(combined_window);
                                 drop(combined_limited_agg);
                                 drop(sorted_runs);
                                 runner.cancel_and_drain().await;
+                                drop(union_pool);
+                                drop(sink_reservation);
+                                drop(shared_sort_memory);
+                                drop(finalized_tables);
+                                return Ok(());
+                            }
+                            _ = output.tx.closed() => {
+                                if let Some(pool) = &union_pool {
+                                    pool.cancel_all();
+                                }
+                                drop(combined_group);
+                                drop(combined_agg);
+                                drop(combined_window);
+                                drop(combined_limited_agg);
+                                drop(sorted_runs);
+                                runner.cancel_and_drain().await;
+                                drop(union_pool);
+                                drop(sink_reservation);
+                                drop(shared_sort_memory);
+                                drop(finalized_tables);
+                                return Ok(());
+                            }
+                            res = runner.branch_tasks.join_next() => match res {
+                                Some(res) => res,
+                                None => break,
+                            },
+                        };
+                        match res {
+                            Ok(Ok(())) => {}
+                            Ok(Err(err)) => {
+                                if let Some(pool) = &union_pool {
+                                    pool.cancel_all();
+                                }
+                                drop(combined_group);
+                                drop(combined_agg);
+                                drop(combined_window);
+                                drop(combined_limited_agg);
+                                drop(sorted_runs);
+                                runner.cancel_and_drain().await;
+                                drop(union_pool);
                                 drop(sink_reservation);
                                 drop(shared_sort_memory);
                                 drop(finalized_tables);
                                 return Err(err);
                             }
                             Err(err) if err.is_panic() => {
+                                if let Some(pool) = &union_pool {
+                                    pool.cancel_all();
+                                }
                                 drop(combined_group);
                                 drop(combined_agg);
                                 drop(combined_window);
                                 drop(combined_limited_agg);
                                 drop(sorted_runs);
                                 runner.cancel_and_drain().await;
+                                drop(union_pool);
                                 drop(sink_reservation);
                                 drop(shared_sort_memory);
                                 drop(finalized_tables);
                                 std::panic::resume_unwind(err.into_panic())
                             }
                             Err(err) => {
+                                if let Some(pool) = &union_pool {
+                                    pool.cancel_all();
+                                }
                                 drop(combined_group);
                                 drop(combined_agg);
                                 drop(combined_window);
                                 drop(combined_limited_agg);
                                 drop(sorted_runs);
                                 runner.cancel_and_drain().await;
+                                drop(union_pool);
                                 drop(sink_reservation);
                                 drop(shared_sort_memory);
                                 drop(finalized_tables);
@@ -6564,8 +8046,10 @@ impl Pipeline {
                             }
                         }
                     }
+                    runner.finish_forwarder().await;
                 }
             }
+            drop(union_pool);
         }
         drop(probe_stage_input);
 

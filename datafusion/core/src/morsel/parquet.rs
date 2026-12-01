@@ -82,7 +82,7 @@ mod ready;
 #[cfg(test)]
 mod tests;
 
-pub(super) use ready::{ClaimedWork, ReadyReaders};
+pub(super) use ready::{ClaimedWork, ReadyReaders, ReadyTryClaim};
 use ready::{Phase2Queue, Phase2Task, Publisher};
 
 const MAX_READ_AHEAD: usize = 16;

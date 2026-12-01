@@ -3,13 +3,13 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use datafusion_datasource::morsel::{Morsel, MorselPlanner, PendingMorselPlanner};
 use datafusion_physical_plan::metrics::Count;
 use parking_lot::Mutex;
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{Notify, Semaphore, watch};
 
 use super::BulkFilterPlan;
 use super::RunMetrics;
@@ -35,6 +35,7 @@ pub(super) fn channel(
         cancelled: AtomicBool::new(false),
         cancel_tx,
         cancel_rx,
+        wake: OnceLock::new(),
         measurement,
         claimed,
         bulk_filter,
@@ -64,6 +65,7 @@ struct Queue {
     cancelled: AtomicBool,
     cancel_tx: watch::Sender<bool>,
     cancel_rx: watch::Receiver<bool>,
+    wake: OnceLock<Arc<Notify>>,
     measurement: Option<Arc<RunMetrics>>,
     claimed: Count,
     bulk_filter: Option<Arc<BulkFilterPlan>>,
@@ -74,6 +76,9 @@ impl Queue {
         if inner.cancelled || (!inner.producers_open && inner.pending_filter_rgs == 0) {
             self.available.close();
             self.phase2_available.close();
+            if let Some(wake) = self.wake.get() {
+                wake.notify_waiters();
+            }
         }
     }
 
@@ -96,6 +101,9 @@ impl Queue {
         self.slots.close();
         self.available.close();
         self.phase2_available.close();
+        if let Some(wake) = self.wake.get() {
+            wake.notify_waiters();
+        }
     }
 
     fn is_cancelled(&self) -> bool {
@@ -112,6 +120,9 @@ impl Queue {
         }
         inner.readers.push_back(item);
         self.available.add_permits(1);
+        if let Some(wake) = self.wake.get() {
+            wake.notify_one();
+        }
     }
 }
 
@@ -344,6 +355,12 @@ impl Phase2Queue {
     }
 }
 
+pub(in crate::morsel) enum ReadyTryClaim {
+    Work(ClaimedWork),
+    Pending,
+    Exhausted,
+}
+
 #[derive(Clone)]
 pub(in crate::morsel) struct ReadyReaders(Arc<Queue>);
 
@@ -354,6 +371,73 @@ impl ReadyReaders {
 
     pub(in crate::morsel) fn bulk_filter(&self) -> Option<&Arc<BulkFilterPlan>> {
         self.0.bulk_filter.as_ref()
+    }
+
+    pub(in crate::morsel) fn attach_wake(&self, wake: &Arc<Notify>) {
+        let _ = self.0.wake.set(Arc::clone(wake));
+        let inner = self.0.inner.lock();
+        if inner.cancelled
+            || !inner.readers.is_empty()
+            || (!inner.producers_open && inner.pending_filter_rgs == 0)
+        {
+            wake.notify_waiters();
+        }
+    }
+
+    pub(in crate::morsel) fn try_claim(&self) -> ReadyTryClaim {
+        let work = {
+            let mut inner = self.0.inner.lock();
+            if inner.cancelled {
+                return ReadyTryClaim::Exhausted;
+            }
+            match inner.readers.pop_front() {
+                Some(work) => {
+                    if let Some(run) = &self.0.measurement {
+                        run.ready.pop_estimate();
+                    }
+                    work
+                }
+                None => {
+                    return if !inner.producers_open && inner.pending_filter_rgs == 0 {
+                        ReadyTryClaim::Exhausted
+                    } else {
+                        ReadyTryClaim::Pending
+                    };
+                }
+            }
+        };
+        if let Ok(item) = self.0.available.try_acquire() {
+            item.forget();
+        }
+        match work {
+            QueuedWork::Morsel {
+                morsel,
+                count_claim,
+            } => {
+                self.0.slots.add_permits(1);
+                if count_claim {
+                    self.0.claimed.add(1);
+                }
+                ReadyTryClaim::Work(ClaimedWork::Morsel {
+                    morsel,
+                    count_claim,
+                })
+            }
+            QueuedWork::FilterStep {
+                planner,
+                count_claim,
+            } => {
+                if count_claim {
+                    self.0.claimed.add(1);
+                }
+                ReadyTryClaim::Work(ClaimedWork::FilterStep {
+                    planner,
+                    permit: SlotPermit::new(Arc::clone(&self.0)),
+                    filter_guard: FilterRgGuard::new(Arc::clone(&self.0)),
+                    count_claim,
+                })
+            }
+        }
     }
 
     pub(in crate::morsel) async fn claim(&self) -> Option<ClaimedWork> {
