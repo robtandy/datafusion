@@ -575,6 +575,8 @@ pub(super) struct RadixFinalizeConfig<'a> {
     pub(super) measurement: Option<Arc<RunMetrics>>,
 }
 
+type SpillPartitionQueue = Arc<Mutex<Vec<Vec<Arc<dyn SpillFile>>>>>;
+
 /// Parallelize partition finalization when in-memory, or stream-replay spilled
 /// partitions one at a time in bounded memory (with recursive radix splitting
 /// and sorted-run skew fallback).
@@ -752,8 +754,7 @@ pub(super) async fn finalize_and_emit_radix_shared<M: RadixGroupMerger>(
         }
 
         let work_queue = Arc::new(Mutex::new(non_empty_files));
-        let overflow_seq: Arc<Mutex<Vec<Vec<Arc<dyn SpillFile>>>>> =
-            Arc::new(Mutex::new(Vec::new()));
+        let overflow_seq: SpillPartitionQueue = Arc::new(Mutex::new(Vec::new()));
         let mut tasks: JoinSet<Result<()>> = JoinSet::new();
         for _ in 0..parallel_replay_workers {
             let merger = Arc::clone(&merger);
@@ -877,8 +878,7 @@ pub(super) async fn finalize_and_emit_radix_shared<M: RadixGroupMerger>(
     let part_non_empty = Arc::new(part_non_empty);
     let mem_part_bytes = Arc::new(mem_part_bytes);
     let next_part = Arc::new(AtomicUsize::new(0));
-    let in_mem_overflow: Arc<Mutex<Vec<Vec<Arc<dyn SpillFile>>>>> =
-        Arc::new(Mutex::new(Vec::new()));
+    let in_mem_overflow: SpillPartitionQueue = Arc::new(Mutex::new(Vec::new()));
     let worker_count = cfg.workers.min(non_empty).max(1);
     let mut tasks: JoinSet<Result<()>> = JoinSet::new();
 
