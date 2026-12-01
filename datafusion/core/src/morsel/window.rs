@@ -12,7 +12,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arrow::array::{
-    Array, ArrayRef, BinaryViewArray, RecordBatch, StringViewArray, UInt32Array,
+    Array, ArrayRef, BinaryViewArray, RecordBatch, RecordBatchOptions, StringViewArray,
+    UInt32Array,
 };
 use arrow::compute::{
     SortColumn, SortOptions, concat, interleave_record_batch, lexsort_to_indices,
@@ -1342,6 +1343,21 @@ impl PartitionTopKGroups {
     }
 }
 
+fn empty_col_batch(schema: &SchemaRef, num_rows: usize) -> Result<RecordBatch> {
+    Ok(RecordBatch::try_new_with_options(
+        Arc::clone(schema),
+        Vec::new(),
+        &RecordBatchOptions::new().with_row_count(Some(num_rows)),
+    )?)
+}
+
+fn take_batch_rows(batch: &RecordBatch, indices: &UInt32Array) -> Result<RecordBatch> {
+    if batch.num_columns() == 0 {
+        return empty_col_batch(&batch.schema(), indices.len());
+    }
+    Ok(take_record_batch(batch, indices)?)
+}
+
 fn gather_coords(
     schema: &SchemaRef,
     batches: &[RecordBatch],
@@ -1349,6 +1365,9 @@ fn gather_coords(
 ) -> Result<RecordBatch> {
     if coords.is_empty() {
         return Ok(RecordBatch::new_empty(Arc::clone(schema)));
+    }
+    if schema.fields().is_empty() {
+        return empty_col_batch(schema, coords.len());
     }
     if batches.len() == 1 {
         let idx = UInt32Array::from_iter_values(coords.iter().map(|c| c.row_idx));
@@ -1490,7 +1509,7 @@ impl LocalWindowTopN {
                 batch
             } else {
                 let idx = UInt32Array::from(accepted_rows);
-                take_record_batch(&batch, &idx)?
+                take_batch_rows(&batch, &idx)?
             };
             let b_bytes = batch_slice_memory_size(&compact);
             self.stored_rows = self.stored_rows.saturating_add(compact.num_rows());
@@ -1602,7 +1621,7 @@ impl WindowState {
                 self.inner.shift,
                 self.inner.radix_bits,
             );
-            let permuted = take_record_batch(&batch, &perm)?;
+            let permuted = take_batch_rows(&batch, &perm)?;
             drop(batch);
             self.store.push_permuted_batch(
                 permuted,
@@ -1791,7 +1810,7 @@ impl FinalizedWindow {
                 inner.hash_partition_keys(&batch, &mut hashes)?;
                 let (perm, ranges) =
                     radix_permute_indices(&hashes, inner.shift, inner.radix_bits);
-                let permuted = take_record_batch(&batch, &perm)?;
+                let permuted = take_batch_rows(&batch, &perm)?;
                 drop(batch);
                 store.push_permuted_batch(
                     permuted,
@@ -2189,7 +2208,7 @@ async fn evaluate_partition_batches(
             .map(|e| e.evaluate_to_sort_column(&batch))
             .collect::<Result<Vec<_>>>()?;
         let indices = lexsort_to_indices(&sort_cols, None)?;
-        let taken = take_record_batch(&batch, &indices)?;
+        let taken = take_batch_rows(&batch, &indices)?;
         drop(sort_cols);
         drop(indices);
         drop(batch);
@@ -2928,7 +2947,7 @@ fn finalize_spilled_partition<'a>(
                     inner.hash_partition_keys(&batch, &mut hashes)?;
                     let (perm, ranges) =
                         radix_permute_indices(&hashes, next_shift, RECURSIVE_RADIX_BITS);
-                    let permuted = take_record_batch(&batch, &perm)?;
+                    let permuted = take_batch_rows(&batch, &perm)?;
                     drop(batch);
                     for (sp, &(offset, len)) in ranges.iter().enumerate() {
                         if len == 0 {
@@ -3075,8 +3094,15 @@ async fn finalize_sorted_spill_fallback(
             .iter()
             .map(|e| e.evaluate_to_sort_column(&combined))
             .collect::<Result<Vec<_>>>()?;
-        let indices = lexsort_to_indices(&sort_cols, None)?;
-        let sorted = take_record_batch(&combined, &indices)?;
+        let mut indices = lexsort_to_indices(&sort_cols, None)?;
+        if inner.partition_by.is_empty()
+            && let Some(top_n) = inner.top_n
+            && top_n.kind == WindowTopNKind::RowNumber
+            && indices.len() > top_n.limit
+        {
+            indices = indices.slice(0, top_n.limit);
+        }
+        let sorted = take_batch_rows(&combined, &indices)?;
         drop(sort_cols);
         drop(indices);
         drop(combined);
@@ -3084,10 +3110,20 @@ async fn finalize_sorted_spill_fallback(
         let mut writer =
             SyncSpillWriter::try_new(&spill.manager, "MorselWindowSortedRun")?;
         let mut offset = 0;
-        let chunk = batch_size.max(1);
+        let chunk = batch_size.clamp(1, 1_024);
         while offset < sorted.num_rows() {
             let take = (sorted.num_rows() - offset).min(chunk);
-            writer.append_batch(&sorted.slice(offset, take))?;
+            if offset == 0 && take == sorted.num_rows() {
+                writer.append_batch(&sorted)?;
+            } else {
+                // Copy into an exact-sized chunk so `max_record_batch_memory`
+                // reflects the chunk rather than the full parent run buffer.
+                let idx = UInt32Array::from_iter_values(
+                    (offset as u32)..((offset + take) as u32),
+                );
+                let compact = take_batch_rows(&sorted, &idx)?;
+                writer.append_batch(&compact)?;
+            }
             offset += take;
         }
         if let Some((sf, max_mem)) = writer.finish()? {
@@ -3143,9 +3179,15 @@ async fn finalize_sorted_spill_fallback(
     }
 
     // Phase 2: K-way merge sorted runs and evaluate one exact PARTITION BY group at a time.
+    // Register a sibling spillable reservation while sizing the merge fan-in so
+    // `FairSpillPool` caps `merge_res` at <= 50% of the pool, leaving headroom
+    // for `MorselWindowGroupEval` below.
     let merge_metrics_set = ExecutionPlanMetricsSet::new();
     let merge_metrics = BaselineMetrics::new(&merge_metrics_set, 0);
     let merge_res = MemoryConsumer::new("MorselWindowSortedMerge")
+        .with_can_spill(true)
+        .register(memory_pool);
+    let merge_headroom_guard = MemoryConsumer::new("MorselWindowMergeHeadroom")
         .with_can_spill(true)
         .register(memory_pool);
     let mut merged = StreamingMergeBuilder::new()
@@ -3153,7 +3195,7 @@ async fn finalize_sorted_spill_fallback(
         .with_schema(Arc::clone(&inner.input_schema))
         .with_expressions(&ordering)
         .with_metrics(merge_metrics)
-        .with_batch_size(batch_size.max(1))
+        .with_batch_size(batch_size.clamp(1, 1_024))
         .with_reservation(merge_res)
         .with_spill_manager(spill.manager.clone())
         .build()?;
@@ -3381,6 +3423,8 @@ async fn finalize_sorted_spill_fallback(
             }
         }
     }
+    drop(merged);
+    drop(merge_headroom_guard);
 
     if !cur_group.is_empty() && !tx.is_closed() {
         let group_batch = if cur_group.len() == 1 {

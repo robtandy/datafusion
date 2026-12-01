@@ -41,12 +41,7 @@ use datafusion_expr::{
     Accumulator, EmitTo, Expr, GroupingSet, GroupsAccumulator, Operator as ExprOperator,
 };
 use datafusion_functions_aggregate::average::Avg;
-use datafusion_functions_aggregate::bool_and_or::{BoolAnd, BoolOr};
-use datafusion_functions_aggregate::correlation::Correlation;
 use datafusion_functions_aggregate::count::Count;
-use datafusion_functions_aggregate::covariance::{
-    CovariancePopulation, CovarianceSample,
-};
 use datafusion_functions_aggregate::min_max::{Max, Min};
 use datafusion_functions_aggregate::stddev::{Stddev, StddevPop};
 use datafusion_functions_aggregate::sum::Sum;
@@ -1801,17 +1796,10 @@ fn is_plan_decomposable_for_rollup(plan: &AggregatePlan) -> bool {
                 || inner.is::<Avg>()
                 || inner.is::<Min>()
                 || inner.is::<Max>()
-                || inner.is::<BoolAnd>()
-                || inner.is::<BoolOr>()
                 || inner.is::<Stddev>()
                 || inner.is::<StddevPop>()
                 || inner.is::<VarianceSample>()
                 || inner.is::<VariancePopulation>()
-                || inner.is::<CovarianceSample>()
-                || inner.is::<CovariancePopulation>()
-                || inner.is::<Correlation>()
-                || (aggr.groups_accumulator_supported()
-                    && matches!(aggr.fun().name(), "bit_and" | "bit_or" | "bit_xor"))
         }
     })
 }
