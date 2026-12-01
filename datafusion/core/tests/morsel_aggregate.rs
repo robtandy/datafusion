@@ -4040,7 +4040,7 @@ async fn hierarchical_rollup_1_to_5_cols_nulls_empty_and_fallbacks_parity() -> R
 
     // Include actual NULLs in every key column, all-NULL key rows, and NULL values.
     let mut parts: Vec<Vec<RecordBatch>> = vec![Vec::new(); 4];
-    for p in 0..4usize {
+    for (p, part) in parts.iter_mut().enumerate() {
         let mut g1s = Vec::new();
         let mut g2s = Vec::new();
         let mut g3s = Vec::new();
@@ -4069,7 +4069,7 @@ async fn hierarchical_rollup_1_to_5_cols_nulls_empty_and_fallbacks_parity() -> R
             fs.push((row % 11 != 0).then_some(((row % 37) as f64) * 0.25));
             ds.push((row % 13 != 0).then_some(((row as i128 % 900) - 200) * 100));
         }
-        parts[p].push(RecordBatch::try_new(
+        part.push(RecordBatch::try_new(
             Arc::clone(&schema),
             vec![
                 Arc::new(Int32Array::from(g1s)),
