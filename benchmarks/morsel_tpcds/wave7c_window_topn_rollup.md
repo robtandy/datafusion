@@ -72,6 +72,8 @@ interleaved repeats (medians in ms).
 
 ### 1. General Analytical Queries on SF=1 Parquet (`store_sales` 2.88M rows, `inventory` 11.75M rows)
 
+#### Well-Predicted Cases (High Pruning / Multi-Level Rollup)
+
 | Query | Optimization | Base ms | After ms | Total Speedup | Exec Speedup |
 | --- | --- | ---: | ---: | ---: | ---: |
 | `syn_win_topn_rn_part` (`ROW_NUMBER <= 5`, partitioned) | `top_n` | 733.9 | 67.1 | **10.94x** | **12.41x** |
@@ -80,7 +82,23 @@ interleaved repeats (medians in ms).
 | `syn_win_topn_unpart_rn` (`ROW_NUMBER <= 20`, unpartitioned) | `top_n` | 2031.3 | 54.0 | **37.61x** | **44.30x** |
 | `syn_rollup_4col_store_sales` (4-col `ROLLUP`, 2.88M rows) | `rollup` | 385.4 | 208.1 | **1.85x** | **1.89x** |
 | `syn_rollup_3col_inventory` (3-col `ROLLUP`, 11.75M rows) | `rollup` | 316.1 | 122.0 | **2.59x** | **2.70x** |
-| `syn_ctrl_groupby` (plain `GROUP BY` control) | control | 36.1 | 33.4 | 1.08x | 1.10x |
+
+#### Poorly-Predicted Cases (Low/Zero Pruning Guard) & Untouched Controls
+
+Paired interleaved `base` (`16f1a1f1e`) vs. `after` (with finalize-time cost
+guard + vectorized `lexsort_to_indices(..., Some(K))` fallback) on `store_sales`
+(2.88M rows, 8 workers, 1 warmup + 5 repeats):
+
+| Query | Category | Base ms | After ms | Total Speedup | Exec Speedup |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `poor_part_1M_keys_rn_le_5` (~1.1M partitions × ~2.5 rows, `rn <= 5`) | poorly predicted | 323.7 | 327.4 | 0.99x | 0.99x |
+| `poor_part_1M_keys_rank_le_5` (~1.1M partitions × ~2.5 rows, `RANK <= 5`) | poorly predicted | 418.7 | 422.8 | 0.99x | 0.99x |
+| `poor_part_1M_keys_dedup_rn_eq_1` (~1.1M partitions × ~2.5 rows, `rn = 1`) | poorly predicted | 294.1 | 271.6 | **1.08x** | **1.09x** |
+| `poor_part_18K_keys_rn_le_1000` (18K partitions × ~160 rows, `rn <= 1000`) | poorly predicted | 171.7 | 196.1 | 0.88x | 0.87x |
+| `poor_unpart_rn_le_1M` (unpartitioned `rn <= 1,000,000` / 2.88M) | poorly predicted | 1984.0 | 800.1 | **2.48x** | **2.50x** |
+| `poor_unpart_rn_le_2_5M` (unpartitioned `rn <= 2,500,000` / 2.88M) | poorly predicted | 1967.5 | 1917.4 | **1.03x** | **1.03x** |
+| `ctrl_window_no_fusion` (window with `OR` filter, no Top-N fusion) | untouched control | 167.5 | 156.1 | 1.07x | 1.08x |
+| `ctrl_plain_groupby` (plain `GROUP BY`, no `ROLLUP`) | untouched control | 34.7 | 33.5 | 1.04x | 1.06x |
 
 ### 2. All 12 Plan-Changed TPC-DS SF=1 Queries (`top_n=` and/or `rollup_levels=(hierarchical)`)
 
