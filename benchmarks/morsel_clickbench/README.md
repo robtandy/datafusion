@@ -15,9 +15,11 @@ Parquet files (`#230`). It lives entirely under `benchmarks/morsel_clickbench/`
 and reuses the detached-example build pattern from `benchmarks/morsel_tpch/`
 without modifying any workspace `Cargo.toml` or production crate.
 
-See [post_easy_wins_scorecard.md](post_easy_wins_scorecard.md) for the
-post-`#236`/`#237`/`#238` 43-query 4-way re-scorecard (`#239`); the original
-`#230` baseline report is preserved intact below.
+See [full_100m_4way_scorecard.md](full_100m_4way_scorecard.md) for the full
+official 100M-row (100-file, 14 GB) 43-query 4-way scorecard on 8 and 16 cores
+(`#261`), and [post_easy_wins_scorecard.md](post_easy_wins_scorecard.md) for
+the 20M-row post-`#236`/`#237`/`#238` 43-query 4-way re-scorecard (`#239`); the
+original `#230` baseline report is preserved intact below.
 
 ## Engine Setup and Dataset Modes
 
