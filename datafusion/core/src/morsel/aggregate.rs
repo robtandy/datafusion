@@ -75,11 +75,12 @@ use super::group_count::{GroupCountState, IntKeyHash, IntKeyType, hash_int_key_a
 use super::metrics::{self, RunMetrics};
 #[cfg(feature = "parquet")]
 use super::parquet::{FrozenGroupFilterBinding, ReadyReaders};
+use super::radix::radix_permute_indices;
 use super::radix_agg::{
     NULL_GROUP_HASH, PREAGG_FLUSH_BYTES, PREAGG_FLUSH_GROUPS, RADIX_TRANSITION_GROUPS,
     RadixFinalizeConfig, RadixGroupMerger, RadixPartitionStore, ResultOpsRef,
-    emit_finalized_batch, finalize_and_emit_radix, has_float_group_type,
-    hash_group_columns,
+    emit_finalized_batch, finalize_and_emit_radix, finalize_and_emit_radix_shared,
+    has_float_group_type, hash_group_columns,
 };
 use super::sort::gc_view_batch;
 use super::spill::SpillContext;
@@ -95,12 +96,15 @@ struct GroupingSetSpec {
     grouping_id_type: DataType,
     empty_group_indices: Vec<usize>,
     col_has_null_mask: Vec<bool>,
+    is_rollup: bool,
+    hierarchical_rollup: bool,
 }
 
 impl GroupingSetSpec {
     fn try_from_grouping_set<'a>(
         gs: &'a GroupingSet,
     ) -> std::result::Result<(Vec<&'a Expr>, Self), String> {
+        let is_rollup = matches!(gs, GroupingSet::Rollup(exprs) if !exprs.is_empty());
         let (distinct_exprs, groups): (Vec<&'a Expr>, Vec<Vec<bool>>) = match gs {
             GroupingSet::GroupingSets(sets) => {
                 let mut all_exprs: Vec<&'a Expr> = Vec::new();
@@ -208,6 +212,8 @@ impl GroupingSetSpec {
                 grouping_id_type,
                 empty_group_indices,
                 col_has_null_mask,
+                is_rollup,
+                hierarchical_rollup: false,
             },
         ))
     }
@@ -401,6 +407,52 @@ fn create_groups_accumulator(
             expr.create_accumulator()
         })))
     }
+}
+
+fn arrays_slice_memory_size(arrays: &[ArrayRef]) -> usize {
+    arrays
+        .iter()
+        .map(|col| match col.data_type() {
+            DataType::Utf8View => {
+                let arr = col
+                    .as_any()
+                    .downcast_ref::<StringViewArray>()
+                    .expect("Utf8View column");
+                let views_bytes = arr.len() * size_of::<u128>();
+                let null_bytes = arr.nulls().map_or(0, |n| n.len().div_ceil(8));
+                let data_bytes: usize = arr
+                    .views()
+                    .iter()
+                    .map(|&v| {
+                        let len = (v as u32) as usize;
+                        if len > 12 { len } else { 0 }
+                    })
+                    .sum();
+                views_bytes + null_bytes + data_bytes
+            }
+            DataType::BinaryView => {
+                let arr = col
+                    .as_any()
+                    .downcast_ref::<BinaryViewArray>()
+                    .expect("BinaryView column");
+                let views_bytes = arr.len() * size_of::<u128>();
+                let null_bytes = arr.nulls().map_or(0, |n| n.len().div_ceil(8));
+                let data_bytes: usize = arr
+                    .views()
+                    .iter()
+                    .map(|&v| {
+                        let len = (v as u32) as usize;
+                        if len > 12 { len } else { 0 }
+                    })
+                    .sum();
+                views_bytes + null_bytes + data_bytes
+            }
+            _ => col
+                .to_data()
+                .get_slice_memory_size()
+                .unwrap_or_else(|_| col.get_array_memory_size()),
+        })
+        .fold(0usize, usize::saturating_add)
 }
 
 fn arrays_memory_size(arrays: &[ArrayRef]) -> usize {
@@ -1773,6 +1825,36 @@ fn direct_grouped_partial_schema(spec: &DirectGroupedSpec) -> SchemaRef {
     Arc::new(Schema::new(fields))
 }
 
+fn is_plan_decomposable_for_rollup(plan: &AggregatePlan) -> bool {
+    plan.phys_aggrs.iter().all(|phys| match &phys.kind {
+        PhysAggKind::CountStar
+        | PhysAggKind::CountCol { .. }
+        | PhysAggKind::SumDecimal128 { .. }
+        | PhysAggKind::SumInt64 { .. }
+        | PhysAggKind::SumFloat64 { .. } => true,
+        PhysAggKind::Generic { aggr, .. } => {
+            if aggr.is_distinct() || aggr.ignore_nulls() || !aggr.order_bys().is_empty() {
+                return false;
+            }
+            let inner = aggr.fun().inner();
+            inner.is::<Count>()
+                || inner.is::<Sum>()
+                || inner.is::<Avg>()
+                || inner.is::<Min>()
+                || inner.is::<Max>()
+                || inner.is::<Stddev>()
+                || inner.is::<StddevPop>()
+                || inner.is::<VarianceSample>()
+                || inner.is::<VariancePopulation>()
+        }
+    })
+}
+
+fn finest_rollup_group_schema(full_group_schema: &SchemaRef) -> SchemaRef {
+    let d = full_group_schema.fields().len().saturating_sub(1);
+    Arc::new(Schema::new(full_group_schema.fields()[..d].to_vec()))
+}
+
 #[derive(Debug)]
 pub(super) struct AggregateSink {
     schema: SchemaRef,
@@ -1816,66 +1898,71 @@ impl AggregateSink {
         let logical_input_schema = aggregate.input.schema();
         let props = session.execution_props();
 
-        let (group_schema, grouping_sets, group_exprs, group_names, mut output_fields) =
-            if aggregate.group_expr.is_empty() {
-                (None, None, Vec::new(), Vec::new(), Vec::new())
-            } else if let [Expr::GroupingSet(gs)] = aggregate.group_expr.as_slice() {
-                let (distinct_exprs, spec) =
-                    match GroupingSetSpec::try_from_grouping_set(gs) {
-                        Ok(v) => v,
-                        Err(reason) => return Ok(Err(reason)),
-                    };
-                let mut pairs = Vec::with_capacity(distinct_exprs.len());
-                let mut exprs = Vec::with_capacity(distinct_exprs.len());
-                let mut names = Vec::with_capacity(distinct_exprs.len());
-                for expr in distinct_exprs {
-                    let phys = create_physical_expr(
-                        expr,
-                        logical_input_schema,
-                        props,
-                        planning_ctx,
-                    )?;
-                    let name = physical_name(expr)?;
-                    exprs.push(Arc::clone(&phys));
-                    names.push(name.clone());
-                    pairs.push((phys, name));
-                }
-                let group_by =
-                    PhysicalGroupBy::new(pairs, Vec::new(), spec.groups.clone(), true);
-                let g_schema = group_by.group_schema(input_schema)?;
-                if let Err(err) =
-                    new_group_values(Arc::clone(&g_schema), &GroupClustering::None)
-                {
-                    return Ok(Err(format!("unsupported GROUP BY key type: {err}")));
-                }
-                let fields = g_schema.fields().iter().cloned().collect::<Vec<_>>();
-                (Some(g_schema), Some(Arc::new(spec)), exprs, names, fields)
-            } else {
-                let mut pairs = Vec::with_capacity(aggregate.group_expr.len());
-                let mut exprs = Vec::with_capacity(aggregate.group_expr.len());
-                let mut names = Vec::with_capacity(aggregate.group_expr.len());
-                for expr in &aggregate.group_expr {
-                    let phys = create_physical_expr(
-                        expr,
-                        logical_input_schema,
-                        props,
-                        planning_ctx,
-                    )?;
-                    let name = physical_name(expr)?;
-                    exprs.push(Arc::clone(&phys));
-                    names.push(name.clone());
-                    pairs.push((phys, name));
-                }
-                let group_by = PhysicalGroupBy::new_single(pairs);
-                let g_schema = group_by.group_schema(input_schema)?;
-                if let Err(err) =
-                    new_group_values(Arc::clone(&g_schema), &GroupClustering::None)
-                {
-                    return Ok(Err(format!("unsupported GROUP BY key type: {err}")));
-                }
-                let fields = g_schema.fields().iter().cloned().collect::<Vec<_>>();
-                (Some(g_schema), None, exprs, names, fields)
+        let (
+            group_schema,
+            mut grouping_sets,
+            group_exprs,
+            group_names,
+            mut output_fields,
+        ) = if aggregate.group_expr.is_empty() {
+            (None, None, Vec::new(), Vec::new(), Vec::new())
+        } else if let [Expr::GroupingSet(gs)] = aggregate.group_expr.as_slice() {
+            let (distinct_exprs, spec) = match GroupingSetSpec::try_from_grouping_set(gs)
+            {
+                Ok(v) => v,
+                Err(reason) => return Ok(Err(reason)),
             };
+            let mut pairs = Vec::with_capacity(distinct_exprs.len());
+            let mut exprs = Vec::with_capacity(distinct_exprs.len());
+            let mut names = Vec::with_capacity(distinct_exprs.len());
+            for expr in distinct_exprs {
+                let phys = create_physical_expr(
+                    expr,
+                    logical_input_schema,
+                    props,
+                    planning_ctx,
+                )?;
+                let name = physical_name(expr)?;
+                exprs.push(Arc::clone(&phys));
+                names.push(name.clone());
+                pairs.push((phys, name));
+            }
+            let group_by =
+                PhysicalGroupBy::new(pairs, Vec::new(), spec.groups.clone(), true);
+            let g_schema = group_by.group_schema(input_schema)?;
+            if let Err(err) =
+                new_group_values(Arc::clone(&g_schema), &GroupClustering::None)
+            {
+                return Ok(Err(format!("unsupported GROUP BY key type: {err}")));
+            }
+            let fields = g_schema.fields().iter().cloned().collect::<Vec<_>>();
+            (Some(g_schema), Some(Arc::new(spec)), exprs, names, fields)
+        } else {
+            let mut pairs = Vec::with_capacity(aggregate.group_expr.len());
+            let mut exprs = Vec::with_capacity(aggregate.group_expr.len());
+            let mut names = Vec::with_capacity(aggregate.group_expr.len());
+            for expr in &aggregate.group_expr {
+                let phys = create_physical_expr(
+                    expr,
+                    logical_input_schema,
+                    props,
+                    planning_ctx,
+                )?;
+                let name = physical_name(expr)?;
+                exprs.push(Arc::clone(&phys));
+                names.push(name.clone());
+                pairs.push((phys, name));
+            }
+            let group_by = PhysicalGroupBy::new_single(pairs);
+            let g_schema = group_by.group_schema(input_schema)?;
+            if let Err(err) =
+                new_group_values(Arc::clone(&g_schema), &GroupClustering::None)
+            {
+                return Ok(Err(format!("unsupported GROUP BY key type: {err}")));
+            }
+            let fields = g_schema.fields().iter().cloned().collect::<Vec<_>>();
+            (Some(g_schema), None, exprs, names, fields)
+        };
 
         let mut aggr_exprs = Vec::with_capacity(aggregate.aggr_expr.len());
         for expr in &aggregate.aggr_expr {
@@ -1973,6 +2060,21 @@ impl AggregateSink {
                 PhysAggKind::CountStar | PhysAggKind::Generic { .. } => {}
             }
         }
+        if let Some(spec_arc) = grouping_sets.as_mut()
+            && spec_arc.is_rollup
+            && is_plan_decomposable_for_rollup(&plan)
+            && let Some(gs) = &group_schema
+            && gs.fields().len() >= 2
+        {
+            let finest_schema = finest_rollup_group_schema(gs);
+            if new_group_values(finest_schema, &GroupClustering::None).is_ok() {
+                Arc::make_mut(spec_arc).hierarchical_rollup = true;
+            }
+        }
+
+        let is_hierarchical_rollup = grouping_sets
+            .as_ref()
+            .is_some_and(|s| s.hierarchical_rollup);
         let direct_grouped = if grouping_sets.is_some() {
             None
         } else {
@@ -1982,7 +2084,12 @@ impl AggregateSink {
         let (partial_schema, state_col_counts) = if let Some(spec) = &direct_grouped {
             (Some(direct_grouped_partial_schema(spec)), Vec::new())
         } else if let Some(gs) = &group_schema {
-            let mut fields: Vec<Arc<Field>> = gs
+            let ingest_gs = if is_hierarchical_rollup {
+                finest_rollup_group_schema(gs)
+            } else {
+                Arc::clone(gs)
+            };
+            let mut fields: Vec<Arc<Field>> = ingest_gs
                 .fields()
                 .iter()
                 .map(|f| Arc::new((**f).clone().with_nullable(true)))
@@ -2187,7 +2294,17 @@ impl AggregateSink {
                 }))
             }
             Some(group_schema) => {
-                let group_values = FastGroupValues::new(Arc::clone(group_schema))?;
+                let hierarchical = self
+                    .grouping_sets
+                    .as_ref()
+                    .is_some_and(|s| s.hierarchical_rollup);
+                let ingest_group_schema = if hierarchical {
+                    finest_rollup_group_schema(group_schema)
+                } else {
+                    Arc::clone(group_schema)
+                };
+                let group_values =
+                    FastGroupValues::new(Arc::clone(&ingest_group_schema))?;
                 let group_exprs = self
                     .group_exprs
                     .iter()
@@ -2213,8 +2330,12 @@ impl AggregateSink {
                 );
                 Ok(AggregateState::Grouped(GroupedState {
                     group_values,
-                    group_schema: Arc::clone(group_schema),
-                    grouping_sets: self.grouping_sets.clone(),
+                    group_schema: ingest_group_schema,
+                    grouping_sets: if hierarchical {
+                        None
+                    } else {
+                        self.grouping_sets.clone()
+                    },
                     group_exprs,
                     rebound_group_exprs,
                     accumulators,
@@ -2243,7 +2364,16 @@ impl AggregateSink {
         let group_schema = self.group_schema.as_ref().ok_or_else(|| {
             datafusion_common::internal_datafusion_err!("expected grouped schema")
         })?;
-        let group_values = FastGroupValues::new(Arc::clone(group_schema))?;
+        let hierarchical = self
+            .grouping_sets
+            .as_ref()
+            .is_some_and(|s| s.hierarchical_rollup);
+        let ingest_group_schema = if hierarchical {
+            finest_rollup_group_schema(group_schema)
+        } else {
+            Arc::clone(group_schema)
+        };
+        let group_values = FastGroupValues::new(Arc::clone(&ingest_group_schema))?;
         let aggr_args = self
             .plan
             .phys_aggrs
@@ -2280,7 +2410,7 @@ impl AggregateSink {
             .iter()
             .map(FastGroupsAccumulator::from_spec)
             .collect::<Result<Vec<_>>>()?;
-        let mut fields: Vec<Arc<Field>> = group_schema
+        let mut fields: Vec<Arc<Field>> = ingest_group_schema
             .fields()
             .iter()
             .map(|f| Arc::new((**f).clone().with_nullable(true)))
@@ -2293,8 +2423,12 @@ impl AggregateSink {
         let partial_schema = Arc::new(Schema::new(fields));
         Ok(GroupedState {
             group_values,
-            group_schema: Arc::clone(group_schema),
-            grouping_sets: self.grouping_sets.clone(),
+            group_schema: ingest_group_schema,
+            grouping_sets: if hierarchical {
+                None
+            } else {
+                self.grouping_sets.clone()
+            },
             group_exprs,
             rebound_group_exprs,
             accumulators,
@@ -2349,7 +2483,11 @@ impl AggregateSink {
             if need_comma {
                 write!(f, ", ")?;
             }
-            write!(f, "grouping_sets={}", spec.groups.len())?;
+            if spec.hierarchical_rollup {
+                write!(f, "rollup_levels={}(hierarchical)", spec.groups.len())?;
+            } else {
+                write!(f, "grouping_sets={}", spec.groups.len())?;
+            }
             need_comma = true;
         }
         if !self.aggr_exprs.is_empty() {
@@ -4939,7 +5077,7 @@ impl GroupedState {
     }
 
     fn estimate_batch_delta(&self, num_rows: usize, key_arrays: &[ArrayRef]) -> usize {
-        let key_bytes = arrays_memory_size(key_arrays);
+        let key_bytes = arrays_slice_memory_size(key_arrays);
         let per_row = 24usize.saturating_add(self.accumulators.len().saturating_mul(24));
         key_bytes.saturating_add(num_rows.saturating_mul(per_row))
     }
@@ -5299,15 +5437,52 @@ impl GroupedState {
             if matches!(err, DataFusionError::ResourcesExhausted(_))
                 && self.spill.is_some()
             {
-                // Both `group_values` and `accumulators` already include `batch`
-                // and are 100% consistent: spill them cleanly now and verify
-                // minimum headroom.
-                self.spill_on_oom(tx)?;
+                // Compact the pre-agg table into radix chunks first so we
+                // reclaim hash-table overhead before spilling; if the compacted
+                // batch still exceeds the pool, `push_partial_batch` spills cleanly.
+                self.flush_to_radix(tx)?;
                 return Ok(());
             }
             return Err(err);
         }
         self.maybe_flush_preagg(tx)
+    }
+
+    fn push_partial_arrays_to_radix(
+        &mut self,
+        group_arrays: &[ArrayRef],
+        state_arrays: &[Vec<ArrayRef>],
+        offset: usize,
+        len: usize,
+        tx: &mpsc::Sender<RecordBatch>,
+    ) -> Result<()> {
+        if len == 0 || tx.is_closed() {
+            return Ok(());
+        }
+        let key_slices: Vec<ArrayRef> = group_arrays
+            .iter()
+            .map(|array| array.slice(offset, len))
+            .collect();
+        hash_group_columns(&key_slices, self.has_float_keys, &mut self.hash_buf)?;
+        let mut cols = Vec::with_capacity(self.partial_schema.fields().len());
+        cols.extend(key_slices);
+        for states in state_arrays {
+            for array in states {
+                cols.push(array.slice(offset, len));
+            }
+        }
+        let batch = RecordBatch::try_new(Arc::clone(&self.partial_schema), cols)?;
+        let radix = self
+            .radix
+            .get_or_insert_with(RadixPartitionStore::new_default);
+        radix.push_partial_batch(
+            batch,
+            &self.hash_buf,
+            self.table_tracked_bytes,
+            &self.reservation,
+            self.spill.as_ref(),
+            tx,
+        )
     }
 
     async fn merge_from(
@@ -5317,6 +5492,8 @@ impl GroupedState {
     ) -> Result<bool> {
         if self.radix.is_some()
             || other.radix.is_some()
+            || self.spill.as_ref().is_some_and(SpillContext::is_spilled)
+            || other.spill.as_ref().is_some_and(SpillContext::is_spilled)
             || self
                 .group_values
                 .len()
@@ -5365,7 +5542,23 @@ impl GroupedState {
         );
         let emitted_reservation = other.reservation.new_empty();
         drop(other);
-        emitted_reservation.try_grow(emitted_bytes)?;
+        if let Err(err) = emitted_reservation.try_grow(emitted_bytes) {
+            if matches!(err, DataFusionError::ResourcesExhausted(_))
+                && self.spill.is_some()
+            {
+                drop(emitted_reservation);
+                self.spill_on_oom(tx)?;
+                self.push_partial_arrays_to_radix(
+                    &group_arrays,
+                    &state_arrays,
+                    0,
+                    total_other,
+                    tx,
+                )?;
+                return Ok(!tx.is_closed());
+            }
+            return Err(err);
+        }
 
         let cs_full_arr = self
             .count_star_idx
@@ -5410,7 +5603,26 @@ impl GroupedState {
                     same_as_cs,
                 )?;
             }
-            self.update_reservation()?;
+            if let Err(err) = self.update_reservation() {
+                if matches!(err, DataFusionError::ResourcesExhausted(_))
+                    && self.spill.is_some()
+                {
+                    drop(emitted_reservation);
+                    self.spill_on_oom(tx)?;
+                    let next_off = offset + len;
+                    if next_off < total_other {
+                        self.push_partial_arrays_to_radix(
+                            &group_arrays,
+                            &state_arrays,
+                            next_off,
+                            total_other - next_off,
+                            tx,
+                        )?;
+                    }
+                    return Ok(!tx.is_closed());
+                }
+                return Err(err);
+            }
 
             offset += len;
             if offset < total_other {
@@ -8093,6 +8305,897 @@ impl RadixGroupMerger for DirectGroupedRadixMerger {
     }
 }
 
+fn evaluate_from_state_arrays(
+    state_arrays: &[Vec<ArrayRef>],
+    plan: &AggregatePlan,
+    num_rows: usize,
+) -> Result<Vec<ArrayRef>> {
+    let mut phys_arrays = Vec::with_capacity(plan.phys_aggrs.len());
+    let mut identity_indices: Option<Vec<usize>> = None;
+    for (spec, states) in plan.phys_aggrs.iter().zip(state_arrays.iter()) {
+        match &spec.kind {
+            PhysAggKind::CountStar
+            | PhysAggKind::CountCol { .. }
+            | PhysAggKind::SumDecimal128 { .. }
+            | PhysAggKind::SumInt64 { .. }
+            | PhysAggKind::SumFloat64 { .. } => {
+                phys_arrays.push(Arc::clone(&states[0]));
+            }
+            PhysAggKind::Generic { aggr, .. } => {
+                let indices = identity_indices
+                    .get_or_insert_with(|| (0..num_rows).collect::<Vec<_>>());
+                let mut acc = create_groups_accumulator(aggr, false)?;
+                acc.merge_batch(states, indices, num_rows)?;
+                phys_arrays.push(acc.evaluate(EmitTo::All)?);
+            }
+        }
+    }
+    evaluate_output_plan(&plan.output_plan, &phys_arrays)
+}
+
+fn build_rollup_level_output_batch(
+    level: usize,
+    key_cols: &[ArrayRef],
+    state_arrays: &[Vec<ArrayRef>],
+    full_group_schema: &SchemaRef,
+    schema: &SchemaRef,
+    spec: &GroupingSetSpec,
+    plan: &AggregatePlan,
+) -> Result<RecordBatch> {
+    let d = full_group_schema.fields().len() - 1;
+    let num_rows = key_cols[0].len();
+    let mut cols = Vec::with_capacity(schema.fields().len());
+    for col in key_cols.iter().take(level) {
+        cols.push(Arc::clone(col));
+    }
+    for j in level..d {
+        cols.push(new_null_array(
+            full_group_schema.field(j).data_type(),
+            num_rows,
+        ));
+    }
+    cols.push(spec.grouping_id_array(level, num_rows));
+    cols.extend(evaluate_from_state_arrays(state_arrays, plan, num_rows)?);
+    Ok(RecordBatch::try_new(Arc::clone(schema), cols)?)
+}
+
+fn build_rollup_partial_batch(
+    next_level: usize,
+    num_rollup_cols: usize,
+    key_cols: &[ArrayRef],
+    state_arrays: &[Vec<ArrayRef>],
+    partial_schema: &SchemaRef,
+) -> Result<RecordBatch> {
+    let num_rows = key_cols[0].len();
+    let mut cols = Vec::with_capacity(partial_schema.fields().len());
+    for col in key_cols.iter().take(next_level) {
+        cols.push(Arc::clone(col));
+    }
+    for j in next_level..num_rollup_cols {
+        cols.push(new_null_array(
+            partial_schema.field(j).data_type(),
+            num_rows,
+        ));
+    }
+    for states in state_arrays {
+        for s in states {
+            cols.push(Arc::clone(s));
+        }
+    }
+    Ok(RecordBatch::try_new(Arc::clone(partial_schema), cols)?)
+}
+
+fn merge_state_arrays_into_accumulators(
+    accumulators: &mut [FastGroupsAccumulator],
+    state_arrays: &[Vec<ArrayRef>],
+    group_indices: &[usize],
+    prev_groups: usize,
+    total_groups: usize,
+    count_star_idx: Option<usize>,
+) -> Result<()> {
+    let cs_col_ref = count_star_idx.map(|cs_idx| &state_arrays[cs_idx][0]);
+    let cs_vals = cs_col_ref.map(|col| {
+        col.as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("CountStar partial column must be Int64")
+            .values()
+            .as_ref()
+    });
+    for (acc, states) in accumulators.iter_mut().zip(state_arrays.iter()) {
+        let same_as_cs =
+            cs_col_ref.is_some_and(|cs| states.len() == 1 && Arc::ptr_eq(&states[0], cs));
+        acc.merge_state(
+            states,
+            group_indices,
+            prev_groups,
+            total_groups,
+            cs_vals,
+            same_as_cs,
+        )?;
+    }
+    Ok(())
+}
+
+struct LevelZeroCollector {
+    accumulators: Vec<FastGroupsAccumulator>,
+    has_rows: bool,
+    group_indices: Vec<usize>,
+}
+
+impl LevelZeroCollector {
+    fn try_new(plan: &AggregatePlan) -> Result<Self> {
+        let accumulators = plan
+            .phys_aggrs
+            .iter()
+            .map(FastGroupsAccumulator::from_spec)
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            accumulators,
+            has_rows: false,
+            group_indices: Vec::new(),
+        })
+    }
+
+    fn merge_states(
+        &mut self,
+        state_arrays: &[Vec<ArrayRef>],
+        num_rows: usize,
+        plan: &AggregatePlan,
+    ) -> Result<()> {
+        if num_rows == 0 {
+            return Ok(());
+        }
+        let prev_groups = usize::from(self.has_rows);
+        self.group_indices.clear();
+        self.group_indices.resize(num_rows, 0);
+        merge_state_arrays_into_accumulators(
+            &mut self.accumulators,
+            state_arrays,
+            &self.group_indices,
+            prev_groups,
+            1,
+            plan.count_star_idx,
+        )?;
+        self.has_rows = true;
+        Ok(())
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    async fn emit(
+        mut self,
+        schema: &SchemaRef,
+        full_group_schema: &SchemaRef,
+        spec: &GroupingSetSpec,
+        plan: &AggregatePlan,
+        result_operators: &[Operator],
+        batch_size: usize,
+        tx: &mpsc::Sender<RecordBatch>,
+        measurement: Option<&RunMetrics>,
+    ) -> Result<()> {
+        if tx.is_closed() {
+            return Ok(());
+        }
+        if !self.has_rows {
+            for (acc, phys_spec) in self.accumulators.iter_mut().zip(&plan.phys_aggrs) {
+                acc.init_empty_groups(1, phys_spec)?;
+            }
+        }
+        let d = full_group_schema.fields().len() - 1;
+        let mut cols = Vec::with_capacity(schema.fields().len());
+        for j in 0..d {
+            cols.push(new_null_array(full_group_schema.field(j).data_type(), 1));
+        }
+        cols.push(spec.grouping_id_array(0, 1));
+        cols.extend(evaluate_fast_groups(
+            &mut self.accumulators,
+            plan.count_star_idx,
+            &plan.output_plan,
+        )?);
+        let batch = RecordBatch::try_new(Arc::clone(schema), cols)?;
+        emit_finalized_batch(batch, result_operators, batch_size, tx, measurement).await
+    }
+}
+
+enum RollupNextLevel {
+    LevelZero(LevelZeroCollector),
+    Radix {
+        store: RadixPartitionStore,
+        reservation: Arc<Mutex<MemoryReservation>>,
+        spill: Option<SpillContext>,
+    },
+}
+
+struct RollupLevelMerger {
+    level: usize,
+    num_rollup_cols: usize,
+    schema: SchemaRef,
+    full_group_schema: SchemaRef,
+    level_group_schema: SchemaRef,
+    next_group_schema: Option<SchemaRef>,
+    partial_schema: SchemaRef,
+    spec: Arc<GroupingSetSpec>,
+    plan: AggregatePlan,
+    state_col_counts: Vec<usize>,
+    has_float_keys: bool,
+    next_has_float_keys: bool,
+    next_sink: Arc<Mutex<RollupNextLevel>>,
+    any_emitted: Arc<AtomicBool>,
+}
+
+type PreAggRollupLevel = (Vec<ArrayRef>, Vec<Vec<ArrayRef>>);
+
+impl RollupLevelMerger {
+    /// Pre-aggregate finalized level-`k` rows by the coarser `(k - 1)` key
+    /// prefix inside this worker partition before buffering for level `k - 1`.
+    /// Falls back cleanly to un-pre-aggregated rows if there are no duplicates
+    /// or if the partition reservation cannot accommodate the pre-agg table.
+    fn try_preagg_next_level(
+        &self,
+        key_cols: &[ArrayRef],
+        state_arrays: &[Vec<ArrayRef>],
+        num_rows: usize,
+        part_res: &MemoryReservation,
+    ) -> Result<Option<PreAggRollupLevel>> {
+        let Some(next_schema) = &self.next_group_schema else {
+            return Ok(None);
+        };
+        if num_rows <= 1 {
+            return Ok(None);
+        }
+        let next_level = self.level - 1;
+        let mut pre_gv = FastGroupValues::new(Arc::clone(next_schema))?;
+        let mut pre_indices = Vec::new();
+        pre_gv.intern(&key_cols[..next_level], &mut pre_indices)?;
+        let collapsed_groups = pre_gv.len();
+        if collapsed_groups >= num_rows {
+            return Ok(None);
+        }
+        let gv_bytes = pre_gv
+            .size()
+            .saturating_add(pre_indices.capacity().saturating_mul(size_of::<usize>()));
+        if part_res.try_resize(gv_bytes).is_err() {
+            return Ok(None);
+        }
+        let mut pre_accs = self
+            .plan
+            .phys_aggrs
+            .iter()
+            .map(FastGroupsAccumulator::from_spec)
+            .collect::<Result<Vec<_>>>()?;
+        merge_state_arrays_into_accumulators(
+            &mut pre_accs,
+            state_arrays,
+            &pre_indices,
+            0,
+            collapsed_groups,
+            self.plan.count_star_idx,
+        )?;
+        let total_bytes = gv_bytes.saturating_add(
+            pre_accs
+                .iter()
+                .map(FastGroupsAccumulator::size)
+                .fold(0usize, usize::saturating_add),
+        );
+        if part_res.try_resize(total_bytes).is_err() {
+            part_res.resize(0);
+            return Ok(None);
+        }
+        let pre_keys = pre_gv.emit(EmitTo::All)?;
+        let pre_states =
+            drain_fast_groups_state(&mut pre_accs, self.plan.count_star_idx)?;
+        part_res.resize(0);
+        Ok(Some((pre_keys, pre_states)))
+    }
+}
+
+impl RadixGroupMerger for RollupLevelMerger {
+    type Table = GroupedPartitionTable;
+
+    fn partial_schema(&self) -> &SchemaRef {
+        &self.partial_schema
+    }
+
+    fn num_group_cols(&self) -> usize {
+        self.level
+    }
+
+    fn new_table(&self, reservation: MemoryReservation) -> Result<Self::Table> {
+        let group_values = new_group_values(
+            Arc::clone(&self.level_group_schema),
+            &GroupClustering::None,
+        )?;
+        let accumulators = self
+            .plan
+            .phys_aggrs
+            .iter()
+            .map(FastGroupsAccumulator::from_spec)
+            .collect::<Result<Vec<_>>>()?;
+        Ok(GroupedPartitionTable {
+            group_values,
+            accumulators,
+            group_indices: Vec::new(),
+            reservation,
+        })
+    }
+
+    fn merge_partial_batch(
+        &self,
+        table: &mut Self::Table,
+        batch: &RecordBatch,
+    ) -> Result<()> {
+        if batch.num_rows() == 0 {
+            return Ok(());
+        }
+        let key_cols = &batch.columns()[..self.level];
+        let prev_groups = table.group_values.len();
+        table
+            .group_values
+            .intern(key_cols, &mut table.group_indices)?;
+        let total_groups = table.group_values.len();
+        let state_start = self.num_rollup_cols;
+        let cs_col_idx = self.plan.count_star_idx.map(|cs_idx| {
+            state_start
+                + self.state_col_counts[..cs_idx]
+                    .iter()
+                    .copied()
+                    .sum::<usize>()
+        });
+        let cs_col_ref = cs_col_idx.map(|idx| batch.column(idx));
+        let cs_vals = cs_col_ref.map(|col| {
+            col.as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("CountStar partial column must be Int64")
+                .values()
+                .as_ref()
+        });
+        let mut offset = state_start;
+        for (acc, &n_state) in table.accumulators.iter_mut().zip(&self.state_col_counts) {
+            let state_cols = &batch.columns()[offset..offset + n_state];
+            let same_as_cs = cs_col_ref
+                .is_some_and(|cs| n_state == 1 && Arc::ptr_eq(&state_cols[0], cs));
+            acc.merge_state(
+                state_cols,
+                &table.group_indices,
+                prev_groups,
+                total_groups,
+                cs_vals,
+                same_as_cs,
+            )?;
+            offset += n_state;
+        }
+        let bytes = table.tracked_bytes();
+        table.reservation.try_resize(bytes)?;
+        Ok(())
+    }
+
+    fn hash_partial_batch(
+        &self,
+        batch: &RecordBatch,
+        hashes: &mut Vec<u64>,
+    ) -> Result<()> {
+        hash_group_columns(&batch.columns()[..self.level], self.has_float_keys, hashes)
+    }
+
+    fn table_is_empty(&self, table: &Self::Table) -> bool {
+        table.group_values.is_empty()
+    }
+
+    fn release_deferred_replay_headroom(
+        &self,
+        tx: &mpsc::Sender<RecordBatch>,
+    ) -> Result<()> {
+        let mut guard = self.next_sink.lock();
+        if let RollupNextLevel::Radix {
+            store,
+            reservation,
+            spill,
+        } = &mut *guard
+        {
+            let res_guard = reservation.lock();
+            res_guard.resize(store.total_mem_bytes);
+            if let Some(spill_ctx) = spill.as_ref()
+                && store.total_mem_bytes > 0
+            {
+                store.spill_all_mem(0, &res_guard, spill_ctx, tx)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_table<'a>(
+        &'a self,
+        table: Self::Table,
+        result_operators: &'a [Operator],
+        batch_size: usize,
+        tx: &'a mpsc::Sender<RecordBatch>,
+        measurement: Option<&'a RunMetrics>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            let GroupedPartitionTable {
+                mut group_values,
+                mut accumulators,
+                group_indices,
+                reservation: part_res,
+            } = table;
+            let num_rows = group_values.len();
+            if num_rows == 0 || tx.is_closed() {
+                drop(group_values);
+                drop(accumulators);
+                drop(group_indices);
+                drop(part_res);
+                return Ok(());
+            }
+            self.any_emitted.store(true, Ordering::Relaxed);
+            let key_cols = group_values.emit(EmitTo::All)?;
+            let state_arrays =
+                drain_fast_groups_state(&mut accumulators, self.plan.count_star_idx)?;
+            drop(group_values);
+            drop(accumulators);
+            drop(group_indices);
+            part_res.resize(0);
+
+            if self.level == 1 {
+                drop(part_res);
+                let mut guard = self.next_sink.lock();
+                if let RollupNextLevel::LevelZero(lz) = &mut *guard {
+                    lz.merge_states(&state_arrays, num_rows, &self.plan)?;
+                }
+            } else {
+                let next_level = self.level - 1;
+                let preagg = self.try_preagg_next_level(
+                    &key_cols,
+                    &state_arrays,
+                    num_rows,
+                    &part_res,
+                )?;
+                drop(part_res);
+                let (next_keys, next_states): (&[ArrayRef], &[Vec<ArrayRef>]) =
+                    match &preagg {
+                        Some((pk, ps)) => (pk.as_slice(), ps.as_slice()),
+                        None => (&key_cols[..next_level], state_arrays.as_slice()),
+                    };
+                let next_batch = build_rollup_partial_batch(
+                    next_level,
+                    self.num_rollup_cols,
+                    next_keys,
+                    next_states,
+                    &self.partial_schema,
+                )?;
+                let mut hashes = Vec::new();
+                hash_group_columns(next_keys, self.next_has_float_keys, &mut hashes)?;
+                drop(preagg);
+                let (shift, radix_bits) = {
+                    let guard = self.next_sink.lock();
+                    match &*guard {
+                        RollupNextLevel::Radix { store, .. } => {
+                            (store.shift, store.radix_bits)
+                        }
+                        RollupNextLevel::LevelZero(_) => unreachable!(),
+                    }
+                };
+                let (perm, ranges) = radix_permute_indices(&hashes, shift, radix_bits);
+                let permuted = take_record_batch(&next_batch, &perm)?;
+                drop(next_batch);
+                let pending_spill = {
+                    let mut guard = self.next_sink.lock();
+                    if let RollupNextLevel::Radix {
+                        store,
+                        reservation,
+                        spill,
+                    } = &mut *guard
+                    {
+                        let res_guard = reservation.lock();
+                        let reserved_floor = if res_guard.size() > store.total_mem_bytes {
+                            res_guard.size()
+                        } else {
+                            0
+                        };
+                        store.push_permuted_rollup_batch_deferred_spill(
+                            permuted,
+                            &ranges,
+                            reserved_floor,
+                            &res_guard,
+                            spill.as_ref(),
+                        )?
+                    } else {
+                        None
+                    }
+                };
+                if let Some(spill_work) = pending_spill {
+                    spill_work.write_all(&ranges, tx)?;
+                }
+            }
+
+            if tx.is_closed() {
+                return Ok(());
+            }
+            let out_batch = build_rollup_level_output_batch(
+                self.level,
+                &key_cols,
+                &state_arrays,
+                &self.full_group_schema,
+                &self.schema,
+                &self.spec,
+                &self.plan,
+            )?;
+            drop(key_cols);
+            drop(state_arrays);
+            emit_finalized_batch(out_batch, result_operators, batch_size, tx, measurement)
+                .await
+        })
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
+async fn emit_hierarchical_rollup_radix(
+    start_level: usize,
+    mut cur_store: RadixPartitionStore,
+    cur_res: MemoryReservation,
+    spill: Option<SpillContext>,
+    partial_schema: SchemaRef,
+    schema: SchemaRef,
+    full_group_schema: SchemaRef,
+    spec: Arc<GroupingSetSpec>,
+    plan: AggregatePlan,
+    state_col_counts: Vec<usize>,
+    result_operators: ResultOpsRef,
+    workers: usize,
+    batch_size: usize,
+    memory_pool: &Arc<dyn MemoryPool>,
+    tx: mpsc::Sender<RecordBatch>,
+    measurement: Option<Arc<RunMetrics>>,
+) -> Result<()> {
+    let d = full_group_schema.fields().len() - 1;
+    if cur_store.is_empty() {
+        drop(cur_store);
+        drop(cur_res);
+        if start_level == d {
+            let lz = LevelZeroCollector::try_new(&plan)?;
+            lz.emit(
+                &schema,
+                &full_group_schema,
+                &spec,
+                &plan,
+                result_operators.ops(),
+                batch_size,
+                &tx,
+                measurement.as_deref(),
+            )
+            .await?;
+        }
+        return Ok(());
+    }
+
+    let shared_res = Arc::new(Mutex::new(cur_res));
+    for level in (1..=start_level).rev() {
+        if tx.is_closed() {
+            drop(cur_store);
+            shared_res.lock().resize(0);
+            return Ok(());
+        }
+        let level_group_schema =
+            Arc::new(Schema::new(full_group_schema.fields()[..level].to_vec()));
+        let level_has_floats = has_float_group_type(&level_group_schema);
+        let next_group_schema = (level > 1).then(|| {
+            Arc::new(Schema::new(
+                full_group_schema.fields()[..(level - 1)].to_vec(),
+            ))
+        });
+        let next_has_floats =
+            next_group_schema.as_ref().is_some_and(has_float_group_type);
+        let next_sink = Arc::new(Mutex::new(if level == 1 {
+            RollupNextLevel::LevelZero(LevelZeroCollector::try_new(&plan)?)
+        } else {
+            RollupNextLevel::Radix {
+                store: RadixPartitionStore::new_default(),
+                reservation: Arc::clone(&shared_res),
+                spill: spill.clone(),
+            }
+        }));
+        let any_emitted = Arc::new(AtomicBool::new(false));
+        let merger = Arc::new(RollupLevelMerger {
+            level,
+            num_rollup_cols: d,
+            schema: Arc::clone(&schema),
+            full_group_schema: Arc::clone(&full_group_schema),
+            level_group_schema,
+            next_group_schema,
+            partial_schema: Arc::clone(&partial_schema),
+            spec: Arc::clone(&spec),
+            plan: plan.clone(),
+            state_col_counts: state_col_counts.clone(),
+            has_float_keys: level_has_floats,
+            next_has_float_keys: next_has_floats,
+            next_sink: Arc::clone(&next_sink),
+            any_emitted: Arc::clone(&any_emitted),
+        });
+
+        finalize_and_emit_radix_shared(
+            merger,
+            cur_store,
+            Arc::clone(&shared_res),
+            level > 1,
+            RadixFinalizeConfig {
+                workers,
+                batch_size,
+                memory_pool,
+                spill: spill.clone(),
+                consumer_name: "MorselAggregateFinalize",
+                result_operators: result_operators.clone(),
+                measurement: measurement.clone(),
+            },
+            tx.clone(),
+        )
+        .await?;
+
+        if tx.is_closed() {
+            shared_res.lock().resize(0);
+            return Ok(());
+        }
+
+        let next_level = Arc::try_unwrap(next_sink)
+            .map_err(|_| {
+                datafusion_common::internal_datafusion_err!(
+                    "Rollup next-level sink still referenced after level finalize"
+                )
+            })?
+            .into_inner();
+        match next_level {
+            RollupNextLevel::LevelZero(lz) => {
+                shared_res.lock().resize(0);
+                lz.emit(
+                    &schema,
+                    &full_group_schema,
+                    &spec,
+                    &plan,
+                    result_operators.ops(),
+                    batch_size,
+                    &tx,
+                    measurement.as_deref(),
+                )
+                .await?;
+                return Ok(());
+            }
+            RollupNextLevel::Radix { store, .. } => {
+                if !any_emitted.load(Ordering::Relaxed) {
+                    drop(store);
+                    shared_res.lock().resize(0);
+                    let lz = LevelZeroCollector::try_new(&plan)?;
+                    lz.emit(
+                        &schema,
+                        &full_group_schema,
+                        &spec,
+                        &plan,
+                        result_operators.ops(),
+                        batch_size,
+                        &tx,
+                        measurement.as_deref(),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                // Release current-level bytes now that its chunks are dropped,
+                // keeping only the exact in-memory bytes of the next level.
+                shared_res.lock().resize(store.total_mem_bytes);
+                cur_store = store;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[expect(clippy::too_many_arguments)]
+async fn emit_hierarchical_rollup(
+    mut state: GroupedState,
+    schema: SchemaRef,
+    full_group_schema: SchemaRef,
+    spec: Arc<GroupingSetSpec>,
+    plan: AggregatePlan,
+    state_col_counts: Vec<usize>,
+    result_operators: ResultOpsRef,
+    workers: usize,
+    batch_size: usize,
+    memory_pool: &Arc<dyn MemoryPool>,
+    tx: mpsc::Sender<RecordBatch>,
+    measurement: Option<Arc<RunMetrics>>,
+) -> Result<()> {
+    let d = full_group_schema.fields().len() - 1;
+    if state.radix.is_some() {
+        state.flush_to_radix(&tx)?;
+        let store = state.radix.take().expect("radix store");
+        let spill = state.spill.take();
+        let partial_schema = state.partial_schema;
+        let input_res = state.reservation;
+        return emit_hierarchical_rollup_radix(
+            d,
+            store,
+            input_res,
+            spill,
+            partial_schema,
+            schema,
+            full_group_schema,
+            spec,
+            plan,
+            state_col_counts,
+            result_operators,
+            workers,
+            batch_size,
+            memory_pool,
+            tx,
+            measurement,
+        )
+        .await;
+    }
+
+    if state.group_values.is_empty() {
+        drop(state);
+        let lz = LevelZeroCollector::try_new(&plan)?;
+        return lz
+            .emit(
+                &schema,
+                &full_group_schema,
+                &spec,
+                &plan,
+                result_operators.ops(),
+                batch_size,
+                &tx,
+                measurement.as_deref(),
+            )
+            .await;
+    }
+
+    let spill = state.spill.take();
+    let partial_schema = Arc::clone(&state.partial_schema);
+    let reservation = state.reservation;
+    let mut cur_keys = state.group_values.emit(EmitTo::All)?;
+    let mut cur_states =
+        drain_fast_groups_state(&mut state.accumulators, plan.count_star_idx)?;
+    drop(state.group_values);
+    drop(state.accumulators);
+    let cur_bytes = arrays_memory_size(&cur_keys).saturating_add(
+        cur_states
+            .iter()
+            .map(|states| arrays_memory_size(states))
+            .fold(0usize, usize::saturating_add),
+    );
+    reservation.resize(cur_bytes.min(reservation.size()));
+
+    for level in (1..=d).rev() {
+        if tx.is_closed() {
+            return Ok(());
+        }
+        let num_rows = cur_keys[0].len();
+        let out_batch = build_rollup_level_output_batch(
+            level,
+            &cur_keys,
+            &cur_states,
+            &full_group_schema,
+            &schema,
+            &spec,
+            &plan,
+        )?;
+        emit_finalized_batch(
+            out_batch,
+            result_operators.ops(),
+            batch_size,
+            &tx,
+            measurement.as_deref(),
+        )
+        .await?;
+        if tx.is_closed() {
+            return Ok(());
+        }
+
+        if level == 1 {
+            let mut lz = LevelZeroCollector::try_new(&plan)?;
+            lz.merge_states(&cur_states, num_rows, &plan)?;
+            drop(cur_keys);
+            drop(cur_states);
+            drop(reservation);
+            return lz
+                .emit(
+                    &schema,
+                    &full_group_schema,
+                    &spec,
+                    &plan,
+                    result_operators.ops(),
+                    batch_size,
+                    &tx,
+                    measurement.as_deref(),
+                )
+                .await;
+        }
+
+        let next_level = level - 1;
+        let next_group_schema = Arc::new(Schema::new(
+            full_group_schema.fields()[..next_level].to_vec(),
+        ));
+        let mut next_gv = FastGroupValues::new(Arc::clone(&next_group_schema))?;
+        let mut next_accs = plan
+            .phys_aggrs
+            .iter()
+            .map(FastGroupsAccumulator::from_spec)
+            .collect::<Result<Vec<_>>>()?;
+        let mut next_indices = Vec::new();
+        next_gv.intern(&cur_keys[..next_level], &mut next_indices)?;
+        let total_groups = next_gv.len();
+        merge_state_arrays_into_accumulators(
+            &mut next_accs,
+            &cur_states,
+            &next_indices,
+            0,
+            total_groups,
+            plan.count_star_idx,
+        )?;
+        let next_bytes = next_gv
+            .size()
+            .saturating_add(
+                next_accs
+                    .iter()
+                    .map(FastGroupsAccumulator::size)
+                    .fold(0usize, usize::saturating_add),
+            )
+            .saturating_add(next_indices.capacity().saturating_mul(size_of::<usize>()));
+        if let Err(err) = reservation.try_resize(next_bytes) {
+            if matches!(err, DataFusionError::ResourcesExhausted(_)) && spill.is_some() {
+                drop(next_gv);
+                drop(next_accs);
+                drop(next_indices);
+                reservation.resize(0);
+                let next_batch = build_rollup_partial_batch(
+                    next_level,
+                    d,
+                    &cur_keys,
+                    &cur_states,
+                    &partial_schema,
+                )?;
+                let next_has_floats = has_float_group_type(&next_group_schema);
+                let mut hashes = Vec::new();
+                hash_group_columns(
+                    &cur_keys[..next_level],
+                    next_has_floats,
+                    &mut hashes,
+                )?;
+                drop(cur_keys);
+                drop(cur_states);
+                let mut store = RadixPartitionStore::new_default();
+                store.push_partial_batch(
+                    next_batch,
+                    &hashes,
+                    0,
+                    &reservation,
+                    spill.as_ref(),
+                    &tx,
+                )?;
+                return emit_hierarchical_rollup_radix(
+                    next_level,
+                    store,
+                    reservation,
+                    spill,
+                    partial_schema,
+                    schema,
+                    full_group_schema,
+                    spec,
+                    plan,
+                    state_col_counts,
+                    result_operators,
+                    workers,
+                    batch_size,
+                    memory_pool,
+                    tx,
+                    measurement,
+                )
+                .await;
+            }
+            return Err(err);
+        }
+        cur_keys = next_gv.emit(EmitTo::All)?;
+        cur_states = drain_fast_groups_state(&mut next_accs, plan.count_star_idx)?;
+    }
+
+    Ok(())
+}
+
 pub(super) struct FinalizedAggregate {
     schema: SchemaRef,
     group_schema: Option<SchemaRef>,
@@ -8137,6 +9240,27 @@ impl FinalizedAggregate {
                     .await
             }
             AggregateState::Grouped(mut state) => {
+                if let Some(spec) = self.grouping_sets.as_ref()
+                    && spec.hierarchical_rollup
+                {
+                    let full_group_schema =
+                        self.group_schema.expect("hierarchical rollup group_schema");
+                    return emit_hierarchical_rollup(
+                        state,
+                        self.schema,
+                        full_group_schema,
+                        Arc::clone(spec),
+                        self.plan,
+                        self.state_col_counts,
+                        result_operators,
+                        workers,
+                        batch_size,
+                        memory_pool,
+                        tx,
+                        measurement,
+                    )
+                    .await;
+                }
                 if state.radix.is_some() {
                     state.flush_to_radix(&tx)?;
                     let store = state.radix.take().expect("radix store");
