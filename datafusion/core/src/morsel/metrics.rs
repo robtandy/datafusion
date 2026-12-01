@@ -200,6 +200,14 @@ impl WorkerMetrics {
         }
     }
 
+    pub(super) fn run_metrics(&self) -> Option<Arc<RunMetrics>> {
+        self.run.clone()
+    }
+
+    pub(super) fn worker_id(&self) -> usize {
+        self.id
+    }
+
     pub(super) fn claim(&mut self) {
         if self.run.is_some() {
             self.claimed += 1;
@@ -233,7 +241,6 @@ impl WorkerMetrics {
         time(self.run.as_ref().map(|_| &mut self.decode), f)
     }
 
-    #[cfg(feature = "parquet")]
     pub(super) async fn ready<T>(&mut self, future: impl Future<Output = T>) -> T {
         wait(self.run.as_ref().map(|_| &mut self.ready_wait), future).await
     }

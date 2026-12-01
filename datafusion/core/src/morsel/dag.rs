@@ -888,9 +888,20 @@ pub(super) fn ensure_stage<'a>(
             return Ok(None);
         };
 
-        let channel_cap = super::result_capacity(stage_pipeline.workers)
+        let base_cap = super::result_capacity(stage_pipeline.workers)
             .max(stage_pipeline.sink_capacity)
             .max(4);
+        let channel_cap = if matches!(stage_pipeline.source, Source::Union(_))
+            || matches!(stage_pipeline.sink, super::Sink::Result)
+        {
+            stage_pipeline
+                .workers
+                .get()
+                .saturating_mul(4)
+                .clamp(base_cap, 64)
+        } else {
+            base_cap
+        };
         let (stage_tx, mut stage_rx) = mpsc::channel(channel_cap);
 
         let mut stage_tasks: JoinSet<Result<()>> = JoinSet::new();
@@ -988,21 +999,23 @@ pub(super) fn ensure_stage<'a>(
                     .expect("SpillContext present when spill_writer is active");
                 return write_spilled_batch(&batch, stage, spill_writer, sc);
             }
-            let batch_delta = stage.preview_batch_delta(&batch);
-            let proactive = pool_spill_limit.is_some_and(|lim| {
-                stage.memory_reserved().saturating_add(batch_delta) > lim
-            }) || budget_spill_limit.is_some_and(|lim| {
-                stage_buffered_bytes.saturating_add(batch_delta) > lim
-            });
-            if proactive && let Some(sc) = spill_ctx.as_ref() {
-                let drained = stage.drain_for_spill();
-                *stage_buffered_bytes = 0;
-                for b in &drained {
-                    write_spilled_batch(b, stage, spill_writer, sc)?;
+            if pool_spill_limit.is_some() || budget_spill_limit.is_some() {
+                let batch_delta = stage.preview_batch_delta(&batch);
+                let proactive = pool_spill_limit.is_some_and(|lim| {
+                    stage.memory_reserved().saturating_add(batch_delta) > lim
+                }) || budget_spill_limit.is_some_and(|lim| {
+                    stage_buffered_bytes.saturating_add(batch_delta) > lim
+                });
+                if proactive && let Some(sc) = spill_ctx.as_ref() {
+                    let drained = stage.drain_for_spill();
+                    *stage_buffered_bytes = 0;
+                    for b in &drained {
+                        write_spilled_batch(b, stage, spill_writer, sc)?;
+                    }
+                    write_spilled_batch(&batch, stage, spill_writer, sc)?;
+                    sc.mark_spilled();
+                    return Ok(());
                 }
-                write_spilled_batch(&batch, stage, spill_writer, sc)?;
-                sc.mark_spilled();
-                return Ok(());
             }
             match stage.try_reserve_batch(&batch) {
                 Ok(delta) => {
@@ -1025,7 +1038,9 @@ pub(super) fn ensure_stage<'a>(
             }
         };
 
+        let mut recv_buf: Vec<RecordBatch> = Vec::with_capacity(16);
         loop {
+            recv_buf.clear();
             if !task_done {
                 tokio::select! {
                     biased;
@@ -1062,52 +1077,55 @@ pub(super) fn ensure_stage<'a>(
                             }
                         }
                     }
-                    maybe_batch = stage_rx.recv() => {
-                        let Some(batch) = maybe_batch else {
+                    count = stage_rx.recv_many(&mut recv_buf, 16) => {
+                        if count == 0 {
                             break;
-                        };
-                        if batch.num_rows() == 0 {
-                            continue;
                         }
-                        if let Err(err) = ingest_batch(
-                            batch,
-                            &mut stage,
-                            &mut stage_buffered_bytes,
-                            &mut spill_writer,
-                        ) {
-                            drop(stage_rx);
-                            while stage_tasks.join_next().await.is_some() {}
-                            drop(spill_writer);
-                            drop(stage);
-                            return Err(err);
+                        for batch in recv_buf.drain(..) {
+                            if batch.num_rows() == 0 {
+                                continue;
+                            }
+                            if let Err(err) = ingest_batch(
+                                batch,
+                                &mut stage,
+                                &mut stage_buffered_bytes,
+                                &mut spill_writer,
+                            ) {
+                                drop(stage_rx);
+                                while stage_tasks.join_next().await.is_some() {}
+                                drop(spill_writer);
+                                drop(stage);
+                                return Err(err);
+                            }
                         }
                     }
                 }
             } else {
-                match stage_rx.recv().await {
-                    Some(batch) => {
-                        if batch.num_rows() == 0 {
-                            continue;
-                        }
-                        if cancel_tx.is_closed() {
-                            drop(stage_rx);
-                            drop(spill_writer);
-                            drop(stage);
-                            return Ok(None);
-                        }
-                        if let Err(err) = ingest_batch(
-                            batch,
-                            &mut stage,
-                            &mut stage_buffered_bytes,
-                            &mut spill_writer,
-                        ) {
-                            drop(stage_rx);
-                            drop(spill_writer);
-                            drop(stage);
-                            return Err(err);
-                        }
+                let count = stage_rx.recv_many(&mut recv_buf, 16).await;
+                if count == 0 {
+                    break;
+                }
+                for batch in recv_buf.drain(..) {
+                    if batch.num_rows() == 0 {
+                        continue;
                     }
-                    None => break,
+                    if cancel_tx.is_closed() {
+                        drop(stage_rx);
+                        drop(spill_writer);
+                        drop(stage);
+                        return Ok(None);
+                    }
+                    if let Err(err) = ingest_batch(
+                        batch,
+                        &mut stage,
+                        &mut stage_buffered_bytes,
+                        &mut spill_writer,
+                    ) {
+                        drop(stage_rx);
+                        drop(spill_writer);
+                        drop(stage);
+                        return Err(err);
+                    }
                 }
             }
         }
