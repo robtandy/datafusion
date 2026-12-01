@@ -1558,10 +1558,10 @@ async fn morsel_window_top_n_zero_column_input_parity() -> Result<()> {
     // projection pruning produces zero-column input batches into WindowSink and
     // exercises multi-batch local compaction/drain and finalize gather_coords.
     let mut parts: Vec<Vec<RecordBatch>> = vec![Vec::new(); 4];
-    for p in 0..4usize {
+    for (p, part) in parts.iter_mut().enumerate() {
         for b in 0..16usize {
             let base = (p * 16 + b) as i32 * 2;
-            parts[p].push(RecordBatch::try_new(
+            part.push(RecordBatch::try_new(
                 Arc::clone(&schema),
                 vec![Arc::new(Int32Array::from(vec![base, base + 1]))],
             )?);
