@@ -523,6 +523,17 @@ pub(super) trait RadixGroupMerger: Send + Sync + 'static {
         tx: &'a mpsc::Sender<RecordBatch>,
         measurement: Option<&'a RunMetrics>,
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
+
+    /// Called after parallel in-memory finalize drops `mem_chunks` and before
+    /// replaying any deferred overflow partitions, so a shared-reservation
+    /// merger (e.g. hierarchical `ROLLUP`) can release current-level input
+    /// bytes and spill its next-level buffer if memory is exhausted.
+    fn release_deferred_replay_headroom(
+        &self,
+        _tx: &mpsc::Sender<RecordBatch>,
+    ) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -1007,6 +1018,8 @@ pub(super) async fn finalize_and_emit_radix_shared<M: RadixGroupMerger>(
     {
         if !defer_input_shrink {
             input_reservation.lock().resize(0);
+        } else {
+            merger.release_deferred_replay_headroom(&tx)?;
         }
         for files in deferred {
             if tx.is_closed() {

@@ -8680,6 +8680,28 @@ impl RadixGroupMerger for RollupLevelMerger {
         table.group_values.is_empty()
     }
 
+    fn release_deferred_replay_headroom(
+        &self,
+        tx: &mpsc::Sender<RecordBatch>,
+    ) -> Result<()> {
+        let mut guard = self.next_sink.lock();
+        if let RollupNextLevel::Radix {
+            store,
+            reservation,
+            spill,
+        } = &mut *guard
+        {
+            let res_guard = reservation.lock();
+            res_guard.resize(store.total_mem_bytes);
+            if let Some(spill_ctx) = spill.as_ref()
+                && store.total_mem_bytes > 0
+            {
+                store.spill_all_mem(0, &res_guard, spill_ctx, tx)?;
+            }
+        }
+        Ok(())
+    }
+
     fn emit_table<'a>(
         &'a self,
         table: Self::Table,
