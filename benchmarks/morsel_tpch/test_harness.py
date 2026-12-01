@@ -26,6 +26,9 @@ from harness import (
     TPCH_TABLES,
     WORKLOADS,
     ClickHouseRunner,
+    DataFusionRunner,
+    DuckDbRunner,
+    _default_generate_chunks,
     _parse_clickhouse_stderr,
     clickhouse_cmd_prefix,
     compare_tables,
@@ -34,15 +37,18 @@ from harness import (
     find_clickhouse_bin,
     generate,
     infer_scale_factor,
+    parse_memory_limit,
     render_clickhouse_sql,
     render_workload_sql,
     require_cold_cache,
     require_warm_cache,
     resolve_arms,
     resolve_queries,
+    run_bench,
     summarize_jsonl,
     table_files,
     validate_plan,
+    verify_suite,
     warm_files,
 )
 
@@ -1918,3 +1924,371 @@ class TpchHarnessTest(unittest.TestCase):
             self.assertIn("`clickhouse_default` ms", summary)
             self.assertIn("Best Morsel / ClickHouse", summary)
             self.assertIn(f"ClickHouse: {header['clickhouse_version']}", summary)
+
+    def test_default_generate_chunks_and_chunked_sf001_exact_parity(self):
+        self.assertEqual(_default_generate_chunks(0.01), 1)
+        self.assertEqual(_default_generate_chunks(1.0), 1)
+        self.assertEqual(_default_generate_chunks(5.0), 1)
+        self.assertEqual(_default_generate_chunks(10.0), 2)
+        self.assertEqual(_default_generate_chunks(20.0), 4)
+        self.assertEqual(_default_generate_chunks(30.0), 8)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for bad_chunks in (0, 3, 5, 6):
+                with self.assertRaises(ValueError, msg=f"chunks={bad_chunks}"):
+                    generate(
+                        Path(tmp) / f"bad_c{bad_chunks}",
+                        sf=0.01,
+                        row_group_size=1000,
+                        chunks=bad_chunks,
+                    )
+            single = Path(tmp) / "sf001_c1"
+            chunked_a = Path(tmp) / "sf001_c4_a"
+            chunked_b = Path(tmp) / "sf001_c4_b"
+            generate(single, sf=0.01, row_group_size=1000, chunks=1)
+            generate(chunked_a, sf=0.01, row_group_size=1000, chunks=4)
+            generate(chunked_b, sf=0.01, row_group_size=1000, chunks=4)
+
+            sum_single = dataset_summary(single)
+            sum_chunked = dataset_summary(chunked_a)
+            self.assertEqual(sum_single["total_rows"], sum_chunked["total_rows"])
+            self.assertEqual(sum_single["total_files"], sum_chunked["total_files"])
+
+            for table, (pk_cols, expected_nfiles) in TPCH_TABLES.items():
+                files_a = table_files(chunked_a, table)
+                files_b = table_files(chunked_b, table)
+                self.assertEqual(len(files_a), expected_nfiles, msg=table)
+                self.assertEqual([f.name for f in files_a], [f.name for f in files_b])
+                for fa, fb in zip(files_a, files_b):
+                    self.assertEqual(fa.read_bytes(), fb.read_bytes(), msg=table)
+
+                tbl_single = pa.concat_tables(
+                    [pq.read_table(f) for f in table_files(single, table)]
+                )
+                tbl_chunked = pa.concat_tables([pq.read_table(f) for f in files_a])
+                self.assertTrue(tbl_single.equals(tbl_chunked), msg=table)
+
+                # Verify strict primary-key monotonicity across all chunked shards.
+                pk_names = [c.strip() for c in pk_cols.split(",")]
+                prev_key = None
+                for part in files_a:
+                    pk_tbl = pq.read_table(part, columns=pk_names)
+                    keys = list(zip(*(pk_tbl.column(c).to_pylist() for c in pk_names)))
+                    self.assertTrue(keys, msg=table)
+                    if prev_key is not None:
+                        self.assertLess(prev_key, keys[0], msg=table)
+                    self.assertEqual(keys, sorted(keys), msg=table)
+                    prev_key = keys[-1]
+
+    def test_parse_memory_limit_and_runner_propagation(self):
+        self.assertEqual(parse_memory_limit("4G"), 4 * 1024**3)
+        self.assertEqual(parse_memory_limit("4GiB"), 4 * 1024**3)
+        self.assertEqual(parse_memory_limit("512m"), 512 * 1024**2)
+        self.assertEqual(parse_memory_limit("64K"), 64 * 1024)
+        self.assertEqual(parse_memory_limit("1048576"), 1048576)
+        for bad in ("0", "-1G", "4X", "", "abc"):
+            with self.assertRaises(ValueError, msg=bad):
+                parse_memory_limit(bad)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "sf001_mem"
+            spill_dir = Path(tmp) / "spill"
+            generate(data_dir, sf=0.01, row_group_size=131_072)
+
+            duck = DuckDbRunner(
+                data_dir,
+                threads=2,
+                timeout=60,
+                memory_limit_bytes=parse_memory_limit("512M"),
+                spill_dir=spill_dir,
+            )
+            sample = duck.measure(WORKLOADS["q6"])
+            self.assertEqual(sample["output_rows"], 1)
+            self.assertEqual(sample["memory_limit_bytes"], 512 * 1024**2)
+            self.assertTrue(spill_dir.is_dir())
+
+            fake_bin = Path(tmp) / "fake_df"
+            fake_bin.write_text("#!/bin/sh\n")
+            fake_bin.chmod(0o755)
+            df = DataFusionRunner(
+                fake_bin,
+                data_dir,
+                threads=2,
+                timeout=60,
+                mode="required",
+                profile="pushdown",
+                memory_limit_bytes=parse_memory_limit("4G"),
+                spill_dir=spill_dir,
+            )
+            captured: dict = {}
+
+            def fake_run(cmd, **kwargs):
+                captured["cmd"] = cmd
+                captured["env"] = kwargs.get("env")
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=b'{"ok": true}', stderr=b""
+                )
+
+            with patch("harness.subprocess.run", side_effect=fake_run):
+                self.assertEqual(df.measure(WORKLOADS["q6"]), {"ok": True})
+            self.assertEqual(
+                captured["env"]["MORSEL_MEMORY_LIMIT_BYTES"], str(4 * 1024**3)
+            )
+            self.assertEqual(captured["env"]["TMPDIR"], str(spill_dir.resolve()))
+            self.assertNotIn("MORSEL_MEMORY_LIMIT_MB", captured["env"])
+
+    def test_compare_tables_allows_order_by_tie_permutations_only(self):
+        oracle = pa.table(
+            {
+                "ps_partkey": [10, 1044049, 1418353, 20],
+                "value": [
+                    Decimal("900.00"),
+                    Decimal("800.00"),
+                    Decimal("800.00"),
+                    Decimal("700.00"),
+                ],
+            }
+        )
+        swapped_tie = pa.table(
+            {
+                "ps_partkey": [10, 1418353, 1044049, 20],
+                "value": [
+                    Decimal("900.00"),
+                    Decimal("800.00"),
+                    Decimal("800.00"),
+                    Decimal("700.00"),
+                ],
+            }
+        )
+        wrong_order = pa.table(
+            {
+                "ps_partkey": [20, 1044049, 1418353, 10],
+                "value": [
+                    Decimal("700.00"),
+                    Decimal("800.00"),
+                    Decimal("800.00"),
+                    Decimal("900.00"),
+                ],
+            }
+        )
+        compare_tables(
+            oracle,
+            swapped_tie,
+            True,
+            "q11",
+            "morsel_pushdown",
+            order_by_cols=("value",),
+        )
+        with self.assertRaises(ValueError):
+            compare_tables(oracle, swapped_tie, True, "q11", "morsel_pushdown")
+        with self.assertRaises(ValueError):
+            compare_tables(
+                oracle,
+                wrong_order,
+                True,
+                "q11",
+                "morsel_pushdown",
+                order_by_cols=("value",),
+            )
+
+    def test_verify_suite_oracle_is_unconstrained_and_continue_on_error_records_oom(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "sf001_oracle"
+            spill_dir = Path(tmp) / "spill"
+            generate(data_dir, sf=0.01, row_group_size=131_072)
+
+            fake_bin = Path(tmp) / "fake_df"
+            fake_bin.write_text("#!/bin/sh\n")
+            fake_bin.chmod(0o755)
+
+            mem_cap = parse_memory_limit("32M")
+            oracle_table = pa.table({"revenue": [Decimal("123.45")]})
+            duck_inits: list[tuple[int | None, Path | None]] = []
+            df_inits: list[tuple[str, int | None, Path | None]] = []
+
+            class FakeDuck:
+                def __init__(
+                    self,
+                    d_dir,
+                    threads,
+                    timeout,
+                    memory_limit_bytes=None,
+                    spill_dir=None,
+                ):
+                    self.memory_limit_bytes = memory_limit_bytes
+                    self.spill_dir = spill_dir
+                    duck_inits.append((memory_limit_bytes, spill_dir))
+
+                def query(self, workload):
+                    # Fail if a tight memory limit is set on the DuckDB arm to prove
+                    # the unconstrained oracle still succeeds and DataFusion arms run.
+                    if self.memory_limit_bytes is not None:
+                        raise RuntimeError("duckdb Out of Memory Error")
+                    return oracle_table
+
+                def measure(self, workload):
+                    raise AssertionError("capped duckdb arm should fail during query")
+
+            class FakeDF:
+                def __init__(
+                    self,
+                    binary,
+                    d_dir,
+                    threads,
+                    timeout,
+                    mode,
+                    profile,
+                    memory_limit_bytes=None,
+                    spill_dir=None,
+                ):
+                    self.mode = mode
+                    self.profile = profile
+                    self.memory_limit_bytes = memory_limit_bytes
+                    self.spill_dir = spill_dir
+                    df_inits.append(
+                        (f"{mode}/{profile}", memory_limit_bytes, spill_dir)
+                    )
+
+                def plan(self, workload):
+                    return {"build_revision": "rev-test"}
+
+                def query(self, workload):
+                    if self.mode == "off":
+                        raise RuntimeError(
+                            'tpch_runner query failed: ResourcesExhausted("OOM")'
+                        )
+                    return oracle_table
+
+                def measure(self, workload):
+                    if self.mode == "off":
+                        raise RuntimeError(
+                            'tpch_runner measure failed: ResourcesExhausted("OOM")'
+                        )
+                    return {
+                        "build_revision": "rev-test",
+                        "output_rows": 1,
+                        "output_batches": 1,
+                        "register_seconds": 0.001,
+                        "plan_seconds": 0.001,
+                        "exec_seconds": 0.01,
+                        "exec_cpu_seconds": 0.02,
+                        "first_output_seconds": 0.012,
+                        "first_8192_seconds": None,
+                        "seconds": 0.012,
+                        "plan": "MorselExec: workers=2, NativeParquet[lineitem] -> AggregateSink; FinalizedAggregateSource",
+                        "parquet_morsels_claimed": 16,
+                        "count_finalizations": 0,
+                        "group_count_finalizations": 0,
+                        "aggregate_finalizations": 1,
+                        "join_build_finalizations": 0,
+                        "sort_finalizations": 0,
+                        "topn_finalizations": 0,
+                        "bytes_scanned": 1024,
+                        "memory_limit_bytes": self.memory_limit_bytes,
+                        "spill_count": 4,
+                        "spilled_bytes": 4096,
+                        "spilled_rows": 100,
+                    }
+
+            with patch("harness.DuckDbRunner", FakeDuck), patch(
+                "harness.DataFusionRunner", FakeDF
+            ):
+                # Default continue_on_error=False still fails fast on arm failure.
+                with self.assertRaises(RuntimeError):
+                    verify_suite(
+                        data_dir,
+                        fake_bin,
+                        threads=2,
+                        timeout=60,
+                        query_names=["q6"],
+                        morsel_arms=(
+                            "morsel_pushdown",
+                            "stock_default",
+                            "duckdb_default",
+                        ),
+                        memory_limit_bytes=mem_cap,
+                        spill_dir=spill_dir,
+                    )
+
+                duck_inits.clear()
+                df_inits.clear()
+
+                # continue_on_error=True keeps oracle unconstrained, records OOM arms,
+                # and completes remaining passing arms with exact parity.
+                report = verify_suite(
+                    data_dir,
+                    fake_bin,
+                    threads=2,
+                    timeout=60,
+                    query_names=["q6"],
+                    morsel_arms=("morsel_pushdown", "stock_default", "duckdb_default"),
+                    memory_limit_bytes=mem_cap,
+                    spill_dir=spill_dir,
+                    continue_on_error=True,
+                )
+                self.assertEqual(duck_inits[0], (None, None))
+                self.assertEqual(duck_inits[1], (mem_cap, spill_dir))
+                self.assertEqual(
+                    df_inits,
+                    [
+                        ("required/pushdown", mem_cap, spill_dir),
+                        ("off/default", mem_cap, spill_dir),
+                    ],
+                )
+                self.assertEqual(report["verified"]["q6"]["arms"], ["morsel_pushdown"])
+                self.assertEqual(
+                    set(report["verified"]["q6"]["failed_arms"].keys()),
+                    {"stock_default", "duckdb_default"},
+                )
+                self.assertEqual(len(report["failures"]), 2)
+                self.assertIn("ResourcesExhausted", report["failures"][0]["error"])
+                self.assertIn("Out of Memory", report["failures"][1]["error"])
+
+                # run_bench with continue_on_error=True times passing arms and
+                # summarize_jsonl renders both timings and recorded failures.
+                bench_args = type(
+                    "Args",
+                    (),
+                    {
+                        "path": data_dir,
+                        "runner": fake_bin,
+                        "revision": "rev-test",
+                        "clickhouse_bin": None,
+                        "threads": 2,
+                        "timeout": 60,
+                        "memory_limit": mem_cap,
+                        "spill_dir": spill_dir,
+                        "continue_on_error": True,
+                        "cache": "none",
+                        "warmups": 0,
+                        "repeats": 2,
+                        "queries": ["q6"],
+                        "morsel_arms": [
+                            "morsel_pushdown",
+                            "stock_default",
+                            "duckdb_default",
+                        ],
+                        "roadmap_arms": None,
+                    },
+                )()
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    run_bench(bench_args)
+                jsonl_path = Path(tmp) / "continue_on_error.jsonl"
+                jsonl_path.write_text(buf.getvalue())
+                recs = [json.loads(line) for line in buf.getvalue().splitlines()]
+                self.assertEqual(len(recs[0]["failures"]), 2)
+                trials = [r for r in recs[1:] if r["record_type"] == "trial"]
+                self.assertEqual(len(trials), 2)
+                self.assertTrue(all(t["arm"] == "morsel_pushdown" for t in trials))
+
+                sum_buf = io.StringIO()
+                with redirect_stdout(sum_buf):
+                    summarize_jsonl(jsonl_path)
+                summary_text = sum_buf.getvalue()
+                self.assertIn("`morsel_pushdown`", summary_text)
+                self.assertIn("| Query | Arm | Phase | Failure |", summary_text)
+                self.assertIn("ResourcesExhausted", summary_text)
+                self.assertIn("Out of Memory", summary_text)

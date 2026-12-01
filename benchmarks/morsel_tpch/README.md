@@ -30,7 +30,9 @@ Writer settings (standard analytical Parquet layout):
 - Default row-group size: `131,072` rows (`16 × 8,192` DataFusion batch size,
   configurable via `--row-group-size`)
 
-Three common scale modes are supported (or any positive `--sf`):
+Four common scale modes are supported (or any positive `--sf`, with chunked
+`CALL dbgen(sf=..., children=..., step=...)` automatically enabled for `SF > 5`
+or explicit `--chunks` to bound peak generation RAM):
 
 - **Smoke mode (`--sf 0.01`):** 86,805 total rows across 35 files; generates in
   under one second and is used by `test_harness.py` to verify byte-for-byte
@@ -55,6 +57,13 @@ Three common scale modes are supported (or any positive `--sf`):
   [sf5_22q_scorecard.md](sf5_22q_scorecard.md) for the initial `#192`
   22/22 SF5 scorecard, and [sf5_baseline_22q.md](sf5_baseline_22q.md)
   for the earlier pre-`#191` Stock vs. DuckDB 2.0.1 baseline).
+- **SF20 large-scale mode (`--sf 20`):** 173,194,638 total rows across 35 files
+  and 1,344 row groups (5,856,527,648 bytes / 5.45 GiB on disk; 119,994,608
+  `lineitem` rows across 16 files / 928 row groups; generated in 4 deterministic
+  chunks with `<11 GiB` peak RSS; see
+  [sf20_22q_4way_scorecard.md](sf20_22q_4way_scorecard.md) for the
+  **22/22 4-way SF20 scorecard at 8c & 16c + `4 GiB`/`1 GiB`/`512 MiB` spilling
+  stress checks** (`#260`)).
 
 ### SF1 Dataset Layout (`--sf 1 --row-group-size 131072`)
 
@@ -97,6 +106,12 @@ workloads** — run directly over the real TPC-H Parquet schemas (`l_quantity`,
 with zero casts or schema workarounds; `morsel_mode=required` admits all 25
 natively under `MorselExec` with zero fallbacks and verified DuckDB parity:
 
+- See [sf20_22q_4way_scorecard.md](sf20_22q_4way_scorecard.md) for the
+  large-scale **22/22 SF20 (120M `lineitem` rows) 4-way warm-cache scorecard
+  (8c & 16c)** comparing `morsel_pushdown` vs. `stock_default`,
+  `stock_pushdown`, DuckDB 2.0.1, and ClickHouse `clickhouse-local`
+  26.11.1.2942, plus tight-memory `4 GiB` / `1 GiB` / `512 MiB` spilling checks
+  (`#260`).
 - See [sf5_22q_4way_clickhouse.md](sf5_22q_4way_clickhouse.md) for the
   idle-`dduck2` **22/22 SF5 4-way warm-cache scorecard** comparing
   `morsel_pushdown` vs. `stock_default`, `stock_pushdown`, DuckDB 2.0.1, and
