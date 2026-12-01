@@ -762,13 +762,19 @@ def generate(
     For large scale factors (SF > 5 by default, or explicit ``chunks > 1``), uses
     DuckDB's deterministic ``CALL dbgen(sf=..., children=chunks, step=k)`` chunks
     and streams row-group-sized Arrow batches directly to Parquet so peak RAM stays
-    bounded while producing the exact same multi-file PK-ordered layout.
+    bounded. ``chunks`` must be a positive power of two so every table in
+    ``TPCH_TABLES`` divides evenly across chunks; chunked output preserves exact
+    table rows, primary-key order, file counts, and row-group size, while per-file
+    boundaries follow ``dbgen`` chunk boundaries (so ``lineitem`` file row counts
+    vary slightly around ``total_rows / nfiles`` with TPC-H's 1-7 lineitems/order).
     """
     if path.exists():
         raise FileExistsError(f"output directory already exists: {path}")
     resolved_chunks = _default_generate_chunks(sf) if chunks is None else chunks
-    if resolved_chunks < 1:
-        raise ValueError(f"chunks must be positive, got {resolved_chunks}")
+    if resolved_chunks < 1 or (resolved_chunks & (resolved_chunks - 1)) != 0:
+        raise ValueError(
+            f"chunks must be a positive power of two, got {resolved_chunks}"
+        )
 
     path.mkdir(parents=True)
     if resolved_chunks == 1:
@@ -1843,21 +1849,19 @@ def verify_suite(
     clickhouse_bin: Path | None = None,
     memory_limit_bytes: int | None = None,
     spill_dir: Path | None = None,
+    continue_on_error: bool = False,
 ) -> dict:
     summary = dataset_summary(data_dir)
     scale_factor = infer_scale_factor(summary)
     table_rgs = {name: info["row_groups"] for name, info in summary["tables"].items()}
-    duckdb_oracle = DuckDbRunner(
-        data_dir,
-        threads,
-        timeout,
-        memory_limit_bytes=memory_limit_bytes,
-        spill_dir=spill_dir,
-    )
+    # Keep the parity oracle unconstrained so --memory-limit applies only to
+    # measured arms and a tight cap never aborts the oracle before arms run.
+    duckdb_oracle = DuckDbRunner(data_dir, threads, timeout)
 
     verified = {}
     morsel_rejections = {}
     evidence = []
+    failures = []
     ch_version: str | None = None
 
     for qname in query_names:
@@ -1878,27 +1882,44 @@ def verify_suite(
                 memory_limit_bytes=memory_limit_bytes,
                 spill_dir=spill_dir,
             )
-            if arm.engine != "duckdb":
-                actual_table = runner.query(workload)
-                compare_tables(
-                    oracle_table,
-                    actual_table,
-                    workload.ordered,
-                    qname,
-                    arm_name,
-                    order_by_cols=workload.order_by_cols,
+            try:
+                if arm.engine != "duckdb" or memory_limit_bytes is not None:
+                    actual_table = runner.query(workload)
+                    compare_tables(
+                        oracle_table,
+                        actual_table,
+                        workload.ordered,
+                        qname,
+                        arm_name,
+                        order_by_cols=workload.order_by_cols,
+                    )
+                sample = runner.measure(workload)
+                if arm.engine == "clickhouse":
+                    sample["plan"] = runner.plan(workload)
+                    if ch_version is None:
+                        ch_version = sample.get("clickhouse_version")
+                validate_plan(sample, arm, workload, table_rgs)
+                if sample["output_rows"] != oracle_table.num_rows:
+                    raise ValueError(
+                        f"{arm_name}/{qname}: measure output_rows {sample['output_rows']} "
+                        f"!= verified rows {oracle_table.num_rows}"
+                    )
+            except (RuntimeError, subprocess.TimeoutExpired) as err:
+                if not continue_on_error:
+                    raise
+                verified[qname].setdefault("failed_arms", {})[arm_name] = str(err)
+                failures.append(
+                    {
+                        "case": qname,
+                        "arm": arm_name,
+                        "engine": arm.engine,
+                        "mode": arm.mode,
+                        "profile": arm.profile,
+                        "phase": "verify",
+                        "error": str(err),
+                    }
                 )
-            sample = runner.measure(workload)
-            if arm.engine == "clickhouse":
-                sample["plan"] = runner.plan(workload)
-                if ch_version is None:
-                    ch_version = sample.get("clickhouse_version")
-            validate_plan(sample, arm, workload, table_rgs)
-            if sample["output_rows"] != oracle_table.num_rows:
-                raise ValueError(
-                    f"{arm_name}/{qname}: measure output_rows {sample['output_rows']} "
-                    f"!= verified rows {oracle_table.num_rows}"
-                )
+                continue
             verified[qname]["arms"].append(arm_name)
             evidence.append(
                 {
@@ -1947,6 +1968,8 @@ def verify_suite(
         "morsel_rejections": morsel_rejections,
         "evidence": evidence,
     }
+    if failures:
+        report["failures"] = failures
     if ch_version is not None:
         report["clickhouse_version"] = ch_version
     return report
@@ -1960,6 +1983,7 @@ def run_bench(args):
     query_names = resolve_queries(args.queries, tuple(WORKLOADS.keys()))
     morsel_arms = resolve_arms(args.morsel_arms, DEFAULT_MORSEL_ARMS)
     roadmap_arms = resolve_arms(args.roadmap_arms, DEFAULT_ROADMAP_ARMS)
+    continue_on_error = bool(getattr(args, "continue_on_error", False))
 
     if args.cache in ("warm", "cold") and platform.system() != "Linux":
         raise ValueError(
@@ -1977,6 +2001,7 @@ def run_bench(args):
         clickhouse_bin=args.clickhouse_bin,
         memory_limit_bytes=args.memory_limit,
         spill_dir=args.spill_dir,
+        continue_on_error=continue_on_error,
     )
 
     # Check runner build revision on every DataFusion evidence record.
@@ -2017,6 +2042,8 @@ def run_bench(args):
         "morsel_rejections": verification["morsel_rejections"],
         "evidence": verification["evidence"],
     }
+    if verification.get("failures"):
+        header["failures"] = verification["failures"]
     print(json.dumps(header), flush=True)
 
     # Pre-warm all referenced table files once if warm regime is requested.
@@ -2031,7 +2058,9 @@ def run_bench(args):
     for qname in query_names:
         workload = _resolve_workload(qname, scale_factor)
         expected_rows = verification["verified"][qname]["rows"]
-        arm_names = morsel_arms if workload.morsel_admitted else roadmap_arms
+        arm_names = tuple(verification["verified"][qname]["arms"])
+        if not arm_names:
+            continue
         runners = {
             arm_name: make_runner(
                 ARMS[arm_name],
@@ -2046,10 +2075,13 @@ def run_bench(args):
             for arm_name in arm_names
         }
         q_files = [f for t in workload.tables for f in table_files(data_dir, t)]
+        failed_in_bench: set[str] = set()
 
         for rep in range(1 - args.warmups, args.repeats + 1):
             order = arm_names if rep % 2 else tuple(reversed(arm_names))
             for arm_name in order:
+                if arm_name in failed_in_bench:
+                    continue
                 arm = ARMS[arm_name]
                 before = None
                 if args.cache == "cold":
@@ -2060,7 +2092,28 @@ def run_bench(args):
                         before = require_warm_cache(q_files)
                     else:
                         before = cache_pages(q_files)
-                result = runners[arm_name].measure(workload)
+                try:
+                    result = runners[arm_name].measure(workload)
+                except (RuntimeError, subprocess.TimeoutExpired) as err:
+                    if not continue_on_error:
+                        raise
+                    failed_in_bench.add(arm_name)
+                    print(
+                        json.dumps(
+                            {
+                                "record_type": "failure",
+                                "case": qname,
+                                "arm": arm_name,
+                                "engine": arm.engine,
+                                "mode": arm.mode,
+                                "profile": arm.profile,
+                                "rep": rep,
+                                "error": str(err),
+                            }
+                        ),
+                        flush=True,
+                    )
+                    continue
                 validate_plan(result, arm, workload, table_rgs)
                 if (
                     arm.engine == "datafusion"
@@ -2422,6 +2475,18 @@ def summarize_jsonl(path: Path):
         for qname, err in rejections.items():
             print(f"| `{qname}` | `{err}` |")
 
+    recorded_failures = list(header.get("failures") or []) + [
+        r for r in lines[1:] if r.get("record_type") == "failure"
+    ]
+    if recorded_failures:
+        print()
+        print("| Query | Arm | Phase | Failure |")
+        print("| --- | --- | --- | --- |")
+        for fail in recorded_failures:
+            phase = fail.get("phase") or f"rep {fail.get('rep')}"
+            err_line = str(fail.get("error", "")).splitlines()[0]
+            print(f"| `{fail['case']}` | `{fail['arm']}` | {phase} | `{err_line}` |")
+
 
 def run_duckdb_profile(args):
     data_dir = args.path.resolve(strict=True)
@@ -2543,6 +2608,13 @@ def positive_float(value: str) -> float:
     return num
 
 
+def positive_power_of_two(value: str) -> int:
+    num = positive_int(value)
+    if (num & (num - 1)) != 0:
+        raise argparse.ArgumentTypeError("must be a power of two")
+    return num
+
+
 def memory_limit_arg(value: str) -> int:
     try:
         return parse_memory_limit(value)
@@ -2569,9 +2641,9 @@ def main():
     )
     gen.add_argument(
         "--chunks",
-        type=positive_int,
+        type=positive_power_of_two,
         default=None,
-        help="DuckDB dbgen chunk count (auto-scales for SF > 5 to bound peak RAM)",
+        help="DuckDB dbgen power-of-two chunk count (auto-scales for SF > 5 to bound peak RAM)",
     )
 
     info = sub.add_parser("info", help="Summarize an existing TPC-H Parquet dataset")
@@ -2599,6 +2671,11 @@ def main():
         type=Path,
         default=None,
         help="Directory for out-of-core spill/temp files",
+    )
+    ver.add_argument(
+        "--continue-on-error",
+        action="store_true",
+        help="Record per-arm execution failures (e.g. ResourcesExhausted OOM) and continue",
     )
     ver.add_argument(
         "--queries",
@@ -2631,6 +2708,11 @@ def main():
         type=Path,
         default=None,
         help="Directory for out-of-core spill/temp files",
+    )
+    bench.add_argument(
+        "--continue-on-error",
+        action="store_true",
+        help="Record per-arm execution failures (e.g. ResourcesExhausted OOM) and continue",
     )
     bench.add_argument(
         "--cache",
@@ -2726,6 +2808,7 @@ def main():
             clickhouse_bin=args.clickhouse_bin,
             memory_limit_bytes=args.memory_limit,
             spill_dir=args.spill_dir,
+            continue_on_error=args.continue_on_error,
         )
         print(json.dumps(report, indent=2))
         return

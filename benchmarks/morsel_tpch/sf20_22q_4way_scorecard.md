@@ -206,7 +206,7 @@ runner="$work/target/release-nonlto/examples/morsel_tpch_runner"
 ch_bin="$HOME/.cache/issue232/ch-26.11.1.2942/clickhouse-common-static-26.11.1.2942/usr/bin/clickhouse"
 py="$HOME/.cache/issue232/venv/bin/python"
 
-# 2. Run all 30/30 morsel_tpch unit + 4-way SF=0.01 parity tests.
+# 2. Run all 31/31 morsel_tpch unit + 4-way SF=0.01 parity tests.
 CLICKHOUSE_BIN="$ch_bin" MORSEL_TPCH_RUNNER="$runner" MORSEL_BENCH_REVISION="$revision" \
   timeout 600s "$py" -B -m unittest discover -s "$b" -v
 
@@ -236,15 +236,37 @@ timeout --kill-after=30s 7200s "$py" -B "$b/harness.py" bench \
   > "$work/sf20_16c_4way.jsonl"
 vmstat -y 1 3
 
-# 6. Run tight-memory SF=20 spilling checks (4G, plus 1G & 512M under RLIMIT_NOFILE=1024).
+# 6. Run tight-memory SF=20 spilling checks under RLIMIT_NOFILE=1024
+#    (--continue-on-error records ResourcesExhausted OOM arms while verifying
+#    all completing arms against the unconstrained DuckDB parity oracle).
 (
   ulimit -n 1024
+  # 6a. Primary 4 GiB tier (1 warmup + 3 repeats, all 4 arms on q9, q18, q21):
   timeout 1800s taskset -c 0-7 "$py" -B "$b/harness.py" bench \
     "$data_dir" --runner "$runner" --revision "$revision" \
     --threads 8 --timeout 600 --cache warm --warmups 1 --repeats 3 \
-    --memory-limit 4G --spill-dir "$work/spill" \
-    --queries q9,q18,q21 --morsel-arms morsel_pushdown,duckdb_default \
-    > "$work/sf20_4g_morsel_duckdb.jsonl"
+    --memory-limit 4G --spill-dir "$work/spill" --continue-on-error \
+    --queries q9,q18,q21 \
+    --morsel-arms morsel_pushdown,stock_default,stock_pushdown,duckdb_default \
+    > "$work/sf20_spill_4g.jsonl"
+
+  # 6b. Active-spill 1 GiB tier (1 warmup + 1 repeat, all 4 arms on q9, q18, q21):
+  timeout 1800s taskset -c 0-7 "$py" -B "$b/harness.py" bench \
+    "$data_dir" --runner "$runner" --revision "$revision" \
+    --threads 8 --timeout 600 --cache warm --warmups 1 --repeats 1 \
+    --memory-limit 1G --spill-dir "$work/spill" --continue-on-error \
+    --queries q9,q18,q21 \
+    --morsel-arms morsel_pushdown,stock_default,stock_pushdown,duckdb_default \
+    > "$work/sf20_spill_1g.jsonl"
+
+  # 6c. Active-spill 512 MiB tier on q18 (1 warmup + 1 repeat):
+  timeout 1800s taskset -c 0-7 "$py" -B "$b/harness.py" bench \
+    "$data_dir" --runner "$runner" --revision "$revision" \
+    --threads 8 --timeout 600 --cache warm --warmups 1 --repeats 1 \
+    --memory-limit 512M --spill-dir "$work/spill" --continue-on-error \
+    --queries q18 \
+    --morsel-arms morsel_pushdown,stock_pushdown,duckdb_default \
+    > "$work/sf20_spill_512m_q18.jsonl"
 )
 ```
 
@@ -468,7 +490,7 @@ on `2 / 3` (`stock_default`: `q18`, `q21`) and `1 / 3` (`stock_pushdown`:
 - \*\*`stock_default` `q21`: `ResourcesExhausted("Failed to allocate additional 504.0 KB for HashJoinInput[1]...")`
 - \*\*\*`stock_pushdown` `q21`: `ResourcesExhausted("Failed to allocate additional 684.4 KB for HashJoinInput[7]...")`
 
-### 5.2 Active `#194` Radix-Spilling Stress Tiers (`1 GiB` and `512 MiB`, `RLIMIT_NOFILE=1024`)
+### 5.2 Active `#194` Radix-Spilling Stress Tiers (`1 GiB` and `512 MiB`, `RLIMIT_NOFILE=1024`, 1 warmup + 1 measured repeat)
 
 Because Morsel DataFusion's compact radix hash tables and dynamic join filters
 kept all three SF=20 queries completely in-memory at `4 GiB`, we pushed the cap
