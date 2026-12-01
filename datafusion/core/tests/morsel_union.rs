@@ -2103,3 +2103,84 @@ async fn union_short_circuit_blocking_branches_and_projected_nested_union() -> R
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn union_single_worker_multi_parquet_branches_parity() -> Result<()> {
+    let dir = TempDir::new()?;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int32, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let mk_pq = |name: &str, base: i32, rows: i32| -> Result<String> {
+        let b = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(
+                    (base..base + rows).map(|i| i % 25).collect::<Vec<_>>(),
+                )),
+                Arc::new(Int64Array::from(
+                    (base..base + rows)
+                        .map(|i| i as i64 * 7)
+                        .collect::<Vec<_>>(),
+                )),
+            ],
+        )?;
+        write_parquet(&dir, name, &[b], 128)
+    };
+
+    let p1 = mk_pq("w1_a.parquet", 0, 300)?;
+    let p2 = mk_pq("w1_b.parquet", 300, 400)?;
+    let p3 = mk_pq("w1_c.parquet", 700, 200)?;
+
+    let stock = stock_context(1, 64);
+
+    // 1. Explicit 1-worker MorselQueryPlanner::new(1)
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+    let explicit_morsel = morsel_context_with_pool_and_metrics(
+        1,
+        64,
+        Arc::clone(&pool),
+        false,
+        None,
+        true,
+    )?;
+
+    // 2. Default session path (target_partitions=1, morsel_mode=Required)
+    let mut default_cfg = SessionConfig::new()
+        .with_target_partitions(1)
+        .with_batch_size(64);
+    default_cfg.options_mut().execution.morsel_mode = MorselMode::Required;
+    default_cfg.options_mut().execution.parquet.pushdown_filters = true;
+    default_cfg.options_mut().execution.parquet.reorder_filters = true;
+    let default_morsel = SessionContext::new_with_config(default_cfg);
+
+    for ctx in [&stock, &explicit_morsel, &default_morsel] {
+        ctx.register_parquet("p1", &p1, ParquetReadOptions::default())
+            .await?;
+        ctx.register_parquet("p2", &p2, ParquetReadOptions::default())
+            .await?;
+        ctx.register_parquet("p3", &p3, ParquetReadOptions::default())
+            .await?;
+    }
+
+    let union_sql =
+        "SELECT k, v FROM p1 UNION ALL SELECT k, v FROM p2 UNION ALL SELECT k, v FROM p3";
+    let agg_sql = format!(
+        "SELECT k, COUNT(*) AS cnt, SUM(v) AS total FROM ({union_sql}) u GROUP BY k ORDER BY k"
+    );
+    let topn_sql =
+        format!("SELECT k, v FROM ({union_sql}) u ORDER BY v DESC, k ASC LIMIT 20");
+    let build_join_sql = "SELECT a.k, COUNT(*) AS cnt FROM p1 a \
+         JOIN (SELECT k, v FROM p2 UNION ALL SELECT k, v FROM p3) b \
+         ON a.k = b.k GROUP BY a.k ORDER BY a.k";
+
+    for morsel in [&explicit_morsel, &default_morsel] {
+        assert_parity_unordered(&stock, morsel, union_sql).await?;
+        assert_parity_ordered(&stock, morsel, &agg_sql).await?;
+        assert_parity_ordered(&stock, morsel, &topn_sql).await?;
+        assert_parity_ordered(&stock, morsel, build_join_sql).await?;
+    }
+
+    assert_eq!(pool.reserved(), 0, "pool leaked after 1-worker union tests");
+    Ok(())
+}

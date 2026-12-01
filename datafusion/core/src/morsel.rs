@@ -140,7 +140,8 @@ fn source_result_capacity(source: &Source, workers: NonZeroUsize) -> usize {
         Source::Union(u) => workers
             .get()
             .saturating_mul(u.branches.len().clamp(2, 4))
-            .clamp(result_capacity(workers), MAX_UNION_RESULT_CAPACITY),
+            .min(MAX_UNION_RESULT_CAPACITY)
+            .max(result_capacity(workers)),
         _ => result_capacity(workers),
     }
 }
@@ -150,14 +151,13 @@ fn union_channel_capacity(
     branches: usize,
     sink_capacity: usize,
 ) -> usize {
+    let min_cap = result_capacity(workers).max(sink_capacity).max(4);
     workers
         .get()
         .saturating_mul(branches.max(1))
         .saturating_mul(2)
-        .clamp(
-            result_capacity(workers).max(sink_capacity).max(4),
-            MAX_UNION_CHANNEL_CAPACITY,
-        )
+        .min(MAX_UNION_CHANNEL_CAPACITY)
+        .max(min_cap)
 }
 
 fn pipeline_uses_stage(pipeline: &Pipeline) -> bool {
@@ -2042,7 +2042,8 @@ impl SharedUnionWorkPool {
             parent_workers
         } else {
             let scaled = (parent_workers.get().saturating_mul(2) / num_parquet_branches)
-                .clamp(2, parent_workers.get());
+                .max(2)
+                .min(parent_workers.get());
             NonZeroUsize::new(scaled).unwrap_or(NonZeroUsize::MIN)
         };
 

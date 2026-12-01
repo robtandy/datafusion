@@ -898,7 +898,8 @@ pub(super) fn ensure_stage<'a>(
                 .workers
                 .get()
                 .saturating_mul(4)
-                .clamp(base_cap, 64)
+                .min(64)
+                .max(base_cap)
         } else {
             base_cap
         };
