@@ -97,6 +97,12 @@ guard + vectorized `lexsort_to_indices(..., Some(K))` fallback) on `store_sales`
 | `poor_part_18K_keys_rn_le_1000` (18K partitions × ~160 rows, `rn <= 1000`) | poorly predicted | 171.7 | 196.1 | 0.88x | 0.87x |
 | `poor_unpart_rn_le_1M` (unpartitioned `rn <= 1,000,000` / 2.88M) | poorly predicted | 1984.0 | 800.1 | **2.48x** | **2.50x** |
 | `poor_unpart_rn_le_2_5M` (unpartitioned `rn <= 2,500,000` / 2.88M) | poorly predicted | 1967.5 | 1917.4 | **1.03x** | **1.03x** |
+| `poor_unpart_rank_all_ties_11_7M` (`RANK() OVER (ORDER BY inv_warehouse_sk * 0) <= 1`, 11.75M rows) | poorly predicted | 553.7 | 556.7 | 0.99x | 1.00x |
+| `poor_unpart_dense_rank_all_ties_11_7M` (`DENSE_RANK() OVER (ORDER BY inv_warehouse_sk * 0) <= 1`, 11.75M rows) | poorly predicted | 540.6 | 545.9 | 0.99x | 0.99x |
+| `rollup_item_ticket_256MB` (`ROLLUP(ss_item_sk, ss_ticket_number)`, 256 MiB `FairSpillPool`, 0 spills) | bounded fair pool | 133.6 | 121.0 | **1.10x** | **1.11x** |
+| `rollup_item_ticket_512MB` (`ROLLUP(ss_item_sk, ss_ticket_number)`, 512 MiB `FairSpillPool`, 0 spills) | bounded fair pool | 124.0 | 117.4 | **1.06x** | **1.06x** |
+| `q67_192MB` (TPC-DS `q67`, 192 MiB `FairSpillPool`) | bounded fair pool | 733.3 | 509.6 | **1.44x** | **1.45x** |
+| `q67_384MB` (TPC-DS `q67`, 384 MiB `FairSpillPool`) | bounded fair pool | 738.6 | 623.4 | **1.18x** | **1.19x** |
 | `ctrl_window_no_fusion` (window with `OR` filter, no Top-N fusion) | untouched control | 167.5 | 156.1 | 1.07x | 1.08x |
 | `ctrl_plain_groupby` (plain `GROUP BY`, no `ROLLUP`) | untouched control | 34.7 | 33.5 | 1.04x | 1.06x |
 
