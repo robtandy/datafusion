@@ -8476,6 +8476,8 @@ struct RollupLevelMerger {
     any_emitted: Arc<AtomicBool>,
 }
 
+type PreAggRollupLevel = (Vec<ArrayRef>, Vec<Vec<ArrayRef>>);
+
 impl RollupLevelMerger {
     /// Pre-aggregate finalized level-`k` rows by the coarser `(k - 1)` key
     /// prefix inside this worker partition before buffering for level `k - 1`.
@@ -8487,7 +8489,7 @@ impl RollupLevelMerger {
         state_arrays: &[Vec<ArrayRef>],
         num_rows: usize,
         part_res: &MemoryReservation,
-    ) -> Result<Option<(Vec<ArrayRef>, Vec<Vec<ArrayRef>>)>> {
+    ) -> Result<Option<PreAggRollupLevel>> {
         let Some(next_schema) = &self.next_group_schema else {
             return Ok(None);
         };

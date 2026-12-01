@@ -203,7 +203,6 @@ impl RadixPartitionStore {
     /// level spilling does not force a smaller later level to spill) and reuses
     /// already-reserved bytes in `reservation` (up to `reserved_floor`) without
     /// invoking `FairSpillPool::try_grow` when net memory does not grow.
-    #[expect(clippy::too_many_arguments)]
     pub(super) fn push_permuted_rollup_batch(
         &mut self,
         permuted: RecordBatch,
