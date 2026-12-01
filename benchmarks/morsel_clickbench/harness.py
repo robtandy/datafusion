@@ -25,6 +25,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.request
 
@@ -998,7 +999,7 @@ def cache_pages(files: list[Path]) -> dict[str, int] | None:
                 != 0
             ):
                 raise OSError(ctypes.get_errno(), "mincore failed", str(path))
-            resident += sum(p & 1 for p in status)
+            resident += int((np.frombuffer(status, dtype=np.uint8) & 1).sum())
             total += pages
     return {"resident": resident, "total": total}
 
@@ -1044,6 +1045,92 @@ def require_cold_cache(files: list[Path]) -> dict[str, int]:
     return pages
 
 
+def _run_subprocess_rusage(
+    cmd: list[str], *, timeout: int
+) -> tuple[subprocess.CompletedProcess, int | None, float | None]:
+    """Run a child command and collect its exact OS peak RSS and process CPU via wait4."""
+    if not hasattr(os, "wait4"):
+        res = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+        )
+        return res, None, None
+
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert proc.stdout is not None and proc.stderr is not None
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+
+    def _drain(stream, dst: list[bytes]):
+        try:
+            dst.append(stream.read())
+        finally:
+            stream.close()
+
+    t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    deadline = time.monotonic() + timeout
+    timed_out = False
+    while t_out.is_alive() or t_err.is_alive():
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            timed_out = True
+            proc.kill()
+            break
+        t_out.join(min(0.05, rem))
+        rem = deadline - time.monotonic()
+        if rem > 0 and t_err.is_alive():
+            t_err.join(min(0.05, rem))
+
+    if timed_out:
+        t_out.join(timeout=5)
+        t_err.join(timeout=5)
+        _, status, _ = os.wait4(proc.pid, 0)
+        proc.returncode = os.waitstatus_to_exitcode(status)
+        raise subprocess.TimeoutExpired(
+            cmd,
+            timeout,
+            output=b"".join(out_chunks),
+            stderr=b"".join(err_chunks),
+        )
+
+    rusage = None
+    status = 0
+    while True:
+        pid, status, rusage = os.wait4(proc.pid, os.WNOHANG)
+        if pid != 0:
+            break
+        if time.monotonic() >= deadline:
+            proc.kill()
+            _, status, _ = os.wait4(proc.pid, 0)
+            proc.returncode = os.waitstatus_to_exitcode(status)
+            raise subprocess.TimeoutExpired(
+                cmd,
+                timeout,
+                output=b"".join(out_chunks),
+                stderr=b"".join(err_chunks),
+            )
+        time.sleep(0.002)
+
+    rc = os.waitstatus_to_exitcode(status)
+    proc.returncode = rc
+    rss_unit = 1 if platform.system() == "Darwin" else 1024
+    peak_rss_bytes = int(rusage.ru_maxrss * rss_unit) if rusage is not None else None
+    proc_cpu = float(rusage.ru_utime + rusage.ru_stime) if rusage is not None else None
+    return (
+        subprocess.CompletedProcess(
+            cmd, rc, b"".join(out_chunks), b"".join(err_chunks)
+        ),
+        peak_rss_bytes,
+        proc_cpu,
+    )
+
+
 class DataFusionRunner:
     def __init__(
         self,
@@ -1061,38 +1148,52 @@ class DataFusionRunner:
         self.mode = mode
         self.profile = profile
 
-    def _run(self, operation: str, spec: QuerySpec) -> bytes:
-        result = subprocess.run(
-            [
-                str(self.binary),
-                operation,
-                self.mode,
-                self.profile,
-                str(self.threads),
-                str(self.data_path),
-                spec.sql,
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=self.timeout,
-        )
+    def _run(
+        self, operation: str, spec: QuerySpec, *, with_rusage: bool = False
+    ) -> tuple[bytes, int | None, float | None]:
+        cmd = [
+            str(self.binary),
+            operation,
+            self.mode,
+            self.profile,
+            str(self.threads),
+            str(self.data_path),
+            spec.sql,
+        ]
+        if with_rusage:
+            result, peak_rss, proc_cpu = _run_subprocess_rusage(
+                cmd, timeout=self.timeout
+            )
+        else:
+            result = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=self.timeout,
+            )
+            peak_rss = proc_cpu = None
         if result.returncode != 0:
             raise RuntimeError(
                 f"clickbench_runner {operation} ({self.mode}/{self.profile}) failed on "
                 f"{spec.name} (rc={result.returncode}): "
                 f"{result.stderr.decode(errors='replace').strip()}"
             )
-        return result.stdout
+        return result.stdout, peak_rss, proc_cpu
 
     def query(self, spec: QuerySpec) -> pa.Table:
-        raw = self._run("query", spec)
+        raw, _, _ = self._run("query", spec)
         return pa_ipc.open_stream(raw).read_all()
 
     def measure(self, spec: QuerySpec) -> dict:
-        return json.loads(self._run("measure", spec))
+        raw, peak_rss, proc_cpu = self._run("measure", spec, with_rusage=True)
+        out = json.loads(raw)
+        out["peak_rss_bytes"] = peak_rss
+        out["process_cpu_seconds"] = proc_cpu
+        return out
 
     def plan(self, spec: QuerySpec) -> dict:
-        return json.loads(self._run("plan", spec))
+        raw, _, _ = self._run("plan", spec)
+        return json.loads(raw)
 
 
 class DuckDbRunner:
@@ -1102,37 +1203,50 @@ class DuckDbRunner:
         self.timeout = timeout
         self.script = Path(__file__).resolve()
 
-    def _run(self, operation: str, spec: QuerySpec) -> bytes:
+    def _run(
+        self, operation: str, spec: QuerySpec, *, with_rusage: bool = False
+    ) -> tuple[bytes, int | None, float | None]:
         sql = adapt_sql_for_duckdb(spec.name, spec.sql)
-        result = subprocess.run(
-            [
-                sys.executable,
-                "-B",
-                str(self.script),
-                "_duckdb-exec",
-                operation,
-                str(self.threads),
-                str(self.data_path),
-                sql,
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=self.timeout,
-        )
+        cmd = [
+            sys.executable,
+            "-B",
+            str(self.script),
+            "_duckdb-exec",
+            operation,
+            str(self.threads),
+            str(self.data_path),
+            sql,
+        ]
+        if with_rusage:
+            result, peak_rss, proc_cpu = _run_subprocess_rusage(
+                cmd, timeout=self.timeout
+            )
+        else:
+            result = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=self.timeout,
+            )
+            peak_rss = proc_cpu = None
         if result.returncode != 0:
             raise RuntimeError(
                 f"duckdb {operation} failed on {spec.name} "
                 f"(rc={result.returncode}): "
                 f"{result.stderr.decode(errors='replace').strip()}"
             )
-        return result.stdout
+        return result.stdout, peak_rss, proc_cpu
 
     def query(self, spec: QuerySpec) -> pa.Table:
-        raw = self._run("query", spec)
+        raw, _, _ = self._run("query", spec)
         return pa_ipc.open_stream(raw).read_all()
 
     def measure(self, spec: QuerySpec) -> dict:
-        return json.loads(self._run("measure", spec))
+        raw, peak_rss, proc_cpu = self._run("measure", spec, with_rusage=True)
+        out = json.loads(raw)
+        out["peak_rss_bytes"] = peak_rss
+        out["process_cpu_seconds"] = proc_cpu
+        return out
 
 
 def _parquet_glob(data_path: Path) -> str:
@@ -1231,8 +1345,8 @@ class ClickHouseRunner:
         )
 
     def _exec(
-        self, spec: QuerySpec, fmt: str, timed: bool
-    ) -> subprocess.CompletedProcess:
+        self, spec: QuerySpec, fmt: str, timed: bool, *, with_rusage: bool = False
+    ) -> tuple[subprocess.CompletedProcess, int | None, float | None]:
         adapted = adapt_sql_for_clickhouse(spec.name, spec.sql)
         full_sql = f"{self._view_ddl()};\n{adapted}"
         cmd = [
@@ -1245,28 +1359,36 @@ class ClickHouseRunner:
         if timed:
             cmd.append("--time")
         cmd.extend(["-q", full_sql])
-        result = subprocess.run(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=self.timeout,
-        )
+        if with_rusage:
+            result, peak_rss, proc_cpu = _run_subprocess_rusage(
+                cmd, timeout=self.timeout
+            )
+        else:
+            result = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=self.timeout,
+            )
+            peak_rss = proc_cpu = None
         if result.returncode != 0:
             raise RuntimeError(
                 f"clickhouse local failed on {spec.name} (rc={result.returncode}): "
                 f"{result.stderr.decode(errors='replace').strip()}"
             )
-        return result
+        return result, peak_rss, proc_cpu
 
     def query(self, spec: QuerySpec) -> pa.Table:
-        res = self._exec(spec, fmt="ArrowStream", timed=False)
+        res, _, _ = self._exec(spec, fmt="ArrowStream", timed=False)
         if not res.stdout:
             return pa.table({})
         return pa_ipc.open_stream(res.stdout).read_all()
 
     def measure(self, spec: QuerySpec) -> dict:
         wall_start = time.perf_counter()
-        res = self._exec(spec, fmt="ArrowStream", timed=True)
+        res, peak_rss, proc_cpu = self._exec(
+            spec, fmt="ArrowStream", timed=True, with_rusage=True
+        )
         wall_seconds = time.perf_counter() - wall_start
         stderr_text = res.stderr.decode(errors="replace")
         stmt_times = _parse_clickhouse_times(stderr_text)
@@ -1298,6 +1420,8 @@ class ClickHouseRunner:
             "first_output_seconds": None,
             "seconds": register_seconds + exec_seconds,
             "process_wall_seconds": wall_seconds,
+            "peak_rss_bytes": peak_rss,
+            "process_cpu_seconds": proc_cpu,
         }
 
 

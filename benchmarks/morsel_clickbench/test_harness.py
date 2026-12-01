@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import platform
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -32,6 +33,7 @@ from harness import (
     DuckDbOracle,
     DuckDbRunner,
     QuerySpec,
+    _run_subprocess_rusage,
     adapt_sql_for_clickhouse,
     adapt_sql_for_duckdb,
     categorize_morsel_rejection,
@@ -506,6 +508,18 @@ class ClickBenchUnitTests(unittest.TestCase):
         self.assertNotIn("LIMIT", strip_order_limit(QUERIES["q38"].sql))
         self.assertNotIn("OFFSET", strip_order_limit(QUERIES["q38"].sql))
 
+    def test_run_subprocess_rusage_reports_rss_and_cpu(self):
+        res, peak_rss, proc_cpu = _run_subprocess_rusage(
+            [sys.executable, "-c", "print('ok')"], timeout=15
+        )
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual(res.stdout.strip(), b"ok")
+        if hasattr(os, "wait4"):
+            self.assertIsNotNone(peak_rss)
+            self.assertGreater(peak_rss, 0)
+            self.assertIsNotNone(proc_cpu)
+            self.assertGreaterEqual(proc_cpu, 0.0)
+
     def test_rejection_grouping(self):
         rejections = {
             "q4": "morsel_mode=required: unsupported DISTINCT aggregate",
@@ -818,18 +832,25 @@ class ClickBenchEndToEndSmokeTests(unittest.TestCase):
         ch_res = ch.measure(spec)
         self.assertEqual(ch_res["output_rows"], m_res["output_rows"])
         self.assertGreaterEqual(ch_res["seconds"], 0.0)
+        if hasattr(os, "wait4"):
+            for measured in (m_res, s_res, ch_res):
+                self.assertGreater(measured["peak_rss_bytes"], 0)
+                self.assertGreaterEqual(measured["process_cpu_seconds"], 0.0)
 
-        # Confirm morsel_mode=required explicitly rejects an unsupported window query.
-        window_spec = QuerySpec(
-            "q_window_neg",
+        # Confirm morsel_mode=required explicitly rejects an unsupported aggregate query.
+        unsupported_spec = QuerySpec(
+            "q_array_agg_neg",
             999,
-            'SELECT ROW_NUMBER() OVER (ORDER BY "EventTime") AS rn FROM hits LIMIT 5',
+            'SELECT ARRAY_AGG("EventTime") FROM hits',
             "exact",
         )
-        rej = morsel.plan(window_spec)
+        rej = morsel.plan(unsupported_spec)
         self.assertFalse(rej["admitted"])
         self.assertTrue(rej["error"])
-        self.assertEqual(categorize_morsel_rejection(rej["error"]), "Window operator")
+        self.assertEqual(
+            categorize_morsel_rejection(rej["error"]),
+            "Unsupported aggregate expression / mode",
+        )
 
 
 if __name__ == "__main__":
