@@ -1774,6 +1774,7 @@ fn is_direct_stealable_union_branch(
 ) -> bool {
     if !matches!(branch.sink, Sink::Result)
         || matches!(branch.source, Source::Union(_))
+        || prepared.skip_all
         || prepared.short_circuit_op.is_some()
     {
         return false;
@@ -1988,7 +1989,10 @@ impl SharedUnionWorkPool {
         for (idx, (branch, prepared)) in
             union_src.branches.iter().zip(prepared_branches).enumerate()
         {
-            if prepared.skip_all {
+            if prepared.skip_all
+                && (matches!(branch.sink, Sink::Result | Sink::Limit { .. })
+                    || branch.sink.is_zero_fetch())
+            {
                 continue;
             }
             if is_direct_stealable_union_branch(branch, &prepared) {
@@ -2185,8 +2189,6 @@ async fn prepare_union_branches(
     for (idx, branch) in union_src.branches.iter().enumerate() {
         if pipeline_uses_stage(branch) {
             stage_using.push(idx);
-        } else if pipeline_has_build_work(branch) {
-            stage_free_with_builds.push(idx);
         } else if branch.sink.is_zero_fetch() {
             slots[idx] = Some(PreparedPipeline {
                 finalized_tables: None,
@@ -2196,6 +2198,10 @@ async fn prepare_union_branches(
                 union_branch_inputs: None,
                 published_filters: HashMap::new(),
             });
+        } else if pipeline_has_build_work(branch)
+            || matches!(branch.source, Source::Union(_))
+        {
+            stage_free_with_builds.push(idx);
         } else {
             slots[idx] = Some(PreparedPipeline {
                 finalized_tables: None,

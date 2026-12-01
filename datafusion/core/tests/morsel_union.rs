@@ -1916,3 +1916,190 @@ async fn union_branch_with_joins_and_concurrent_build_error_cleanup() -> Result<
 
     Ok(())
 }
+
+#[tokio::test]
+async fn union_short_circuit_blocking_branches_and_projected_nested_union() -> Result<()>
+{
+    let stock = stock_context(4, 64);
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+    let morsel = morsel_context_with_pool_and_metrics(
+        4,
+        64,
+        Arc::clone(&pool),
+        false,
+        None,
+        true,
+    )?;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, true),
+        Field::new("grp", DataType::Int32, true),
+        Field::new("val", DataType::Int64, true),
+    ]));
+    let b1 = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from((1..=25).map(Some).collect::<Vec<_>>())),
+            Arc::new(Int32Array::from(
+                (1..=25).map(|i| Some(i % 4)).collect::<Vec<_>>(),
+            )),
+            Arc::new(Int64Array::from(
+                (1..=25).map(|i| Some(i as i64 * 10)).collect::<Vec<_>>(),
+            )),
+        ],
+    )?;
+    let b2 = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(vec![Some(1), Some(2), None, Some(5)])),
+            Arc::new(Int32Array::from(vec![Some(0), Some(1), Some(2), Some(3)])),
+            Arc::new(Int64Array::from(vec![
+                Some(10),
+                Some(20),
+                Some(30),
+                Some(40),
+            ])),
+        ],
+    )?;
+    let b3 = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from((100..135).map(Some).collect::<Vec<_>>())),
+            Arc::new(Int32Array::from(
+                (100..135).map(|i| Some(i % 4)).collect::<Vec<_>>(),
+            )),
+            Arc::new(Int64Array::from(
+                (100..135).map(|i| Some(i as i64 * 3)).collect::<Vec<_>>(),
+            )),
+        ],
+    )?;
+
+    for ctx in [&stock, &morsel] {
+        ctx.register_table("t1", make_mem_table(Arc::clone(&schema), vec![b1.clone()])?)?;
+        ctx.register_table("t2", make_mem_table(Arc::clone(&schema), vec![b2.clone()])?)?;
+        ctx.register_table("t3", make_mem_table(Arc::clone(&schema), vec![b3.clone()])?)?;
+    }
+
+    // 1. Scalar COUNT(*) branch over an empty inner-join build (ShortCircuitAll / skip_all)
+    //    must still emit its 0-count row at the root AND under an outer aggregate.
+    let sql_empty_join_count_root = "SELECT COUNT(*) AS c \
+         FROM t1 JOIN (SELECT id FROM t2 WHERE id < 0) e ON t1.id = e.id \
+         UNION ALL \
+         SELECT COUNT(*) AS c FROM t3";
+    assert_parity_unordered(&stock, &morsel, sql_empty_join_count_root).await?;
+
+    let sql_empty_join_count_outer = format!(
+        "SELECT COUNT(*) AS n, SUM(c) AS total FROM ({sql_empty_join_count_root}) u"
+    );
+    assert_parity_unordered(&stock, &morsel, &sql_empty_join_count_outer).await?;
+
+    // 2. Scalar SUM + COUNT over an empty inner-join build, at root, under outer agg,
+    //    and on a HashJoin build side.
+    let sql_empty_join_sum_root = "SELECT COUNT(*) AS c, SUM(t1.val) AS s \
+         FROM t1 JOIN (SELECT id FROM t2 WHERE id < 0) e ON t1.id = e.id \
+         UNION ALL \
+         SELECT COUNT(*) AS c, SUM(val) AS s FROM t3";
+    assert_parity_unordered(&stock, &morsel, sql_empty_join_sum_root).await?;
+
+    let sql_empty_join_sum_outer = format!(
+        "SELECT COUNT(*) AS branches, SUM(c) AS total_c, SUM(s) AS total_s \
+         FROM ({sql_empty_join_sum_root}) u"
+    );
+    assert_parity_unordered(&stock, &morsel, &sql_empty_join_sum_outer).await?;
+
+    let sql_empty_join_count_on_build = "SELECT d.k, u.c FROM \
+         (SELECT 0 AS k UNION ALL SELECT 35 AS k) d \
+         JOIN ( \
+             SELECT COUNT(*) AS c \
+             FROM t1 JOIN (SELECT id FROM t2 WHERE id < 0) e ON t1.id = e.id \
+             UNION ALL \
+             SELECT COUNT(*) AS c FROM t3 \
+         ) u ON d.k = u.c";
+    assert_parity_unordered(&stock, &morsel, sql_empty_join_count_on_build).await?;
+
+    // 3. Ungrouped aggregate over a null-aware anti join with NULLs on right side (ShortCircuitAll)
+    let sql_null_anti_agg = "SELECT COUNT(*) AS c, SUM(val) AS s \
+         FROM t1 WHERE id NOT IN (SELECT id FROM t2) \
+         UNION ALL \
+         SELECT COUNT(*) AS c, SUM(val) AS s FROM t3";
+    assert_parity_unordered(&stock, &morsel, sql_null_anti_agg).await?;
+    assert_parity_unordered(
+        &stock,
+        &morsel,
+        &format!("SELECT COUNT(*) AS n, SUM(c) AS total FROM ({sql_null_anti_agg}) u"),
+    )
+    .await?;
+
+    // 4. ROLLUP branch over an empty inner-join build still emits its () subtotal row
+    let sql_empty_join_rollup = "SELECT grp, COUNT(*) AS c \
+         FROM t1 JOIN (SELECT id FROM t2 WHERE id < 0) e ON t1.id = e.id \
+         GROUP BY ROLLUP(grp) \
+         UNION ALL \
+         SELECT grp, COUNT(*) AS c FROM t3 GROUP BY ROLLUP(grp)";
+    assert_parity_unordered(&stock, &morsel, sql_empty_join_rollup).await?;
+
+    // 5. Projected nested UNION ALL (cannot be flattened into outer Union) used as a branch:
+    //    at root, under outer aggregate, on HashJoin build side, and 3 levels deep.
+    let sql_nested_proj_root = "SELECT id * 2 AS id FROM ( \
+            SELECT id FROM t1 WHERE id IS NOT NULL \
+            UNION ALL \
+            SELECT id FROM t2 WHERE id IS NOT NULL \
+         ) a \
+         UNION ALL \
+         SELECT id FROM t3";
+    assert_parity_unordered(&stock, &morsel, sql_nested_proj_root).await?;
+
+    let sql_nested_proj_agg = format!(
+        "SELECT COUNT(*) AS n, SUM(CAST(id AS BIGINT)) AS s FROM ({sql_nested_proj_root}) u"
+    );
+    assert_parity_unordered(&stock, &morsel, &sql_nested_proj_agg).await?;
+
+    let sql_nested_proj_build = "SELECT t3.id, u.id AS uid FROM t3 JOIN ( \
+            SELECT id + 100 AS id FROM ( \
+                SELECT id FROM t1 WHERE id IS NOT NULL \
+                UNION ALL \
+                SELECT id FROM t2 WHERE id IS NOT NULL \
+            ) a \
+            UNION ALL \
+            SELECT id FROM t3 WHERE id < 105 \
+         ) u ON t3.id = u.id";
+    assert_parity_unordered(&stock, &morsel, sql_nested_proj_build).await?;
+
+    let sql_nested_proj_3level = "SELECT id + 1 AS id FROM ( \
+            SELECT id * 2 AS id FROM ( \
+                SELECT id FROM t1 WHERE id IS NOT NULL \
+                UNION ALL \
+                SELECT id FROM t2 WHERE id IS NOT NULL \
+            ) inner_u \
+            UNION ALL \
+            SELECT id FROM t3 \
+         ) mid_u \
+         UNION ALL \
+         SELECT id FROM t1 WHERE id IS NOT NULL";
+    assert_parity_unordered(&stock, &morsel, sql_nested_proj_3level).await?;
+
+    // 6. All open branches short-circuiting under outer COUNT(*) still yields 0,
+    //    and a LIMIT 0 projected nested union branch discards cleanly without panicking.
+    let sql_all_open_short_circuit = "SELECT COUNT(*) AS c FROM ( \
+            SELECT t1.id FROM t1 JOIN (SELECT id FROM t2 WHERE id < 0) e ON t1.id = e.id \
+            UNION ALL \
+            SELECT t3.id FROM t3 JOIN (SELECT id FROM t2 WHERE id < 0) e ON t3.id = e.id \
+         ) u";
+    assert_parity_unordered(&stock, &morsel, sql_all_open_short_circuit).await?;
+
+    let sql_zero_limit_nested_union = "(SELECT id * 2 AS id FROM ( \
+            SELECT id FROM t1 WHERE id IS NOT NULL \
+            UNION ALL \
+            SELECT id FROM t2 WHERE id IS NOT NULL \
+         ) a LIMIT 0) \
+         UNION ALL \
+         SELECT id FROM t3";
+    assert_parity_unordered(&stock, &morsel, sql_zero_limit_nested_union).await?;
+
+    assert_eq!(
+        pool.reserved(),
+        0,
+        "memory pool leaked after regression tests"
+    );
+    Ok(())
+}
