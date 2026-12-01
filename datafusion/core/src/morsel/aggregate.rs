@@ -409,6 +409,52 @@ fn create_groups_accumulator(
     }
 }
 
+fn arrays_slice_memory_size(arrays: &[ArrayRef]) -> usize {
+    arrays
+        .iter()
+        .map(|col| match col.data_type() {
+            DataType::Utf8View => {
+                let arr = col
+                    .as_any()
+                    .downcast_ref::<StringViewArray>()
+                    .expect("Utf8View column");
+                let views_bytes = arr.len() * size_of::<u128>();
+                let null_bytes = arr.nulls().map_or(0, |n| n.len().div_ceil(8));
+                let data_bytes: usize = arr
+                    .views()
+                    .iter()
+                    .map(|&v| {
+                        let len = (v as u32) as usize;
+                        if len > 12 { len } else { 0 }
+                    })
+                    .sum();
+                views_bytes + null_bytes + data_bytes
+            }
+            DataType::BinaryView => {
+                let arr = col
+                    .as_any()
+                    .downcast_ref::<BinaryViewArray>()
+                    .expect("BinaryView column");
+                let views_bytes = arr.len() * size_of::<u128>();
+                let null_bytes = arr.nulls().map_or(0, |n| n.len().div_ceil(8));
+                let data_bytes: usize = arr
+                    .views()
+                    .iter()
+                    .map(|&v| {
+                        let len = (v as u32) as usize;
+                        if len > 12 { len } else { 0 }
+                    })
+                    .sum();
+                views_bytes + null_bytes + data_bytes
+            }
+            _ => col
+                .to_data()
+                .get_slice_memory_size()
+                .unwrap_or_else(|_| col.get_array_memory_size()),
+        })
+        .fold(0usize, usize::saturating_add)
+}
+
 fn arrays_memory_size(arrays: &[ArrayRef]) -> usize {
     arrays
         .iter()
@@ -5031,7 +5077,7 @@ impl GroupedState {
     }
 
     fn estimate_batch_delta(&self, num_rows: usize, key_arrays: &[ArrayRef]) -> usize {
-        let key_bytes = arrays_memory_size(key_arrays);
+        let key_bytes = arrays_slice_memory_size(key_arrays);
         let per_row = 24usize.saturating_add(self.accumulators.len().saturating_mul(24));
         key_bytes.saturating_add(num_rows.saturating_mul(per_row))
     }
@@ -5391,10 +5437,10 @@ impl GroupedState {
             if matches!(err, DataFusionError::ResourcesExhausted(_))
                 && self.spill.is_some()
             {
-                // Both `group_values` and `accumulators` already include `batch`
-                // and are 100% consistent: spill them cleanly now and verify
-                // minimum headroom.
-                self.spill_on_oom(tx)?;
+                // Compact the pre-agg table into radix chunks first so we
+                // reclaim hash-table overhead before spilling; if the compacted
+                // batch still exceeds the pool, `push_partial_batch` spills cleanly.
+                self.flush_to_radix(tx)?;
                 return Ok(());
             }
             return Err(err);
@@ -8708,27 +8754,33 @@ impl RadixGroupMerger for RollupLevelMerger {
                 let (perm, ranges) = radix_permute_indices(&hashes, shift, radix_bits);
                 let permuted = take_record_batch(&next_batch, &perm)?;
                 drop(next_batch);
-                let mut guard = self.next_sink.lock();
-                if let RollupNextLevel::Radix {
-                    store,
-                    reservation,
-                    spill,
-                } = &mut *guard
-                {
-                    let res_guard = reservation.lock();
-                    let reserved_floor = if res_guard.size() > store.total_mem_bytes {
-                        res_guard.size()
+                let pending_spill = {
+                    let mut guard = self.next_sink.lock();
+                    if let RollupNextLevel::Radix {
+                        store,
+                        reservation,
+                        spill,
+                    } = &mut *guard
+                    {
+                        let res_guard = reservation.lock();
+                        let reserved_floor = if res_guard.size() > store.total_mem_bytes {
+                            res_guard.size()
+                        } else {
+                            0
+                        };
+                        store.push_permuted_rollup_batch_deferred_spill(
+                            permuted,
+                            &ranges,
+                            reserved_floor,
+                            &res_guard,
+                            spill.as_ref(),
+                        )?
                     } else {
-                        0
-                    };
-                    store.push_permuted_rollup_batch(
-                        permuted,
-                        &ranges,
-                        reserved_floor,
-                        &res_guard,
-                        spill.as_ref(),
-                        tx,
-                    )?;
+                        None
+                    }
+                };
+                if let Some(spill_work) = pending_spill {
+                    spill_work.write_all(&ranges, tx)?;
                 }
             }
 

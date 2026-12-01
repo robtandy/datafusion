@@ -33,7 +33,9 @@ use super::radix::{
     DEFAULT_RADIX_BITS, MAX_RADIX_DEPTH, RECURSIVE_RADIX_BITS, RadixChunk, level0_shift,
     next_level_shift, radix_permute_indices,
 };
-use super::spill::{SpillContext, SyncSpillWriter, spill_batches_async};
+use super::spill::{
+    SharedPartitionWriters, SpillContext, SyncSpillWriter, spill_batches_async,
+};
 use super::{Operator, abort_and_drain, apply_operators};
 
 /// Stay on the unpartitioned `R = 0` fast path while worker-local distinct
@@ -99,6 +101,45 @@ pub(super) fn hash_group_columns(
         create_hashes(cols, &state, hashes)?;
     }
     Ok(())
+}
+
+/// Deferred spill payload returned by
+/// [`RadixPartitionStore::push_permuted_rollup_batch_deferred_spill`] so
+/// parallel workers perform disk I/O outside the next-level store lock.
+pub(super) struct DeferredRollupSpill {
+    writers: Arc<SharedPartitionWriters>,
+    prev_chunks: Vec<RadixChunk>,
+    prev_non_empty: Vec<bool>,
+    permuted: RecordBatch,
+}
+
+impl DeferredRollupSpill {
+    pub(super) fn write_all(
+        self,
+        ranges: &[(usize, usize)],
+        tx: &mpsc::Sender<RecordBatch>,
+    ) -> Result<()> {
+        for (p, &(offset, len)) in ranges.iter().enumerate() {
+            if tx.is_closed() {
+                return Ok(());
+            }
+            let mut to_spill = Vec::new();
+            if self.prev_non_empty[p] {
+                for c in &self.prev_chunks {
+                    if let Some(s) = c.part_slice(p) {
+                        to_spill.push(s);
+                    }
+                }
+            }
+            if len > 0 {
+                to_spill.push(self.permuted.slice(offset, len));
+            }
+            if !to_spill.is_empty() {
+                self.writers.append_batches(p, &to_spill)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Worker-local (and later combined) radix-partitioned store of partial
@@ -197,31 +238,79 @@ impl RadixPartitionStore {
         )
     }
 
-    /// Push a permuted partial batch for a coarser hierarchical ROLLUP level.
-    ///
-    /// Unlike worker ingest, this checks only `self.spilled` (so an earlier
-    /// level spilling does not force a smaller later level to spill) and reuses
-    /// already-reserved bytes in `reservation` (up to `reserved_floor`) without
-    /// invoking `FairSpillPool::try_grow` when net memory does not grow.
-    pub(super) fn push_permuted_rollup_batch(
+    /// Push a permuted partial batch for a coarser hierarchical ROLLUP level,
+    /// returning any required spill I/O as a [`DeferredRollupSpill`] so the
+    /// caller can write outside the shared store mutex.
+    pub(super) fn push_permuted_rollup_batch_deferred_spill(
         &mut self,
         permuted: RecordBatch,
         ranges: &[(usize, usize)],
         reserved_floor: usize,
         reservation: &MemoryReservation,
         spill: Option<&SpillContext>,
-        tx: &mpsc::Sender<RecordBatch>,
-    ) -> Result<()> {
-        self.push_permuted_batch_inner(
-            permuted,
-            ranges,
-            0,
-            reserved_floor,
-            false,
-            reservation,
-            spill,
-            tx,
-        )
+    ) -> Result<Option<DeferredRollupSpill>> {
+        if permuted.num_rows() == 0 {
+            return Ok(None);
+        }
+
+        let batch_bytes = get_record_batch_memory_size(&permuted);
+        let next_mem_bytes = self.total_mem_bytes.saturating_add(batch_bytes);
+        let target_bytes = next_mem_bytes.max(reserved_floor);
+
+        const SPILLED_FLUSH_CAP_BYTES: usize = 16 * 1024 * 1024;
+        let mut should_spill = self.spilled && next_mem_bytes >= SPILLED_FLUSH_CAP_BYTES;
+        if !should_spill {
+            if let Err(err) = reservation.try_resize(target_bytes) {
+                if spill.is_none() {
+                    return Err(err);
+                }
+                should_spill = true;
+            } else if reserved_floor == 0 && spill.is_some() {
+                let headroom = reservation.new_empty();
+                let ok = headroom.try_grow(next_mem_bytes.max(64 * 1024)).is_ok();
+                drop(headroom);
+                if !ok {
+                    should_spill = true;
+                }
+            }
+        }
+        if should_spill {
+            let Some(spill_ctx) = spill else {
+                return Err(datafusion_common::resources_datafusion_err!(
+                    "Morsel radix GROUP BY spill requested without an active SpillContext"
+                ));
+            };
+            self.spilled = true;
+            spill_ctx.mark_spilled();
+            let num_parts = self.num_partitions();
+            let writers =
+                spill_ctx.get_or_init_partition_writers(num_parts, "MorselGroupBySpill");
+            let prev_chunks = std::mem::take(&mut self.mem_chunks);
+            let prev_non_empty =
+                std::mem::replace(&mut self.part_non_empty, vec![false; num_parts]);
+            self.mem_part_bytes.fill(0);
+            self.total_mem_bytes = 0;
+            reservation.resize(reserved_floor);
+            return Ok(Some(DeferredRollupSpill {
+                writers,
+                prev_chunks,
+                prev_non_empty,
+                permuted,
+            }));
+        }
+
+        let total_rows = permuted.num_rows().max(1);
+        for (p, &(_, len)) in ranges.iter().enumerate() {
+            if len > 0 {
+                self.part_non_empty[p] = true;
+                let share = batch_bytes.saturating_mul(len) / total_rows;
+                self.mem_part_bytes[p] = self.mem_part_bytes[p].saturating_add(share);
+            }
+        }
+        self.mem_chunks
+            .push(RadixChunk::from_permuted(permuted, ranges));
+        self.total_mem_bytes = self.total_mem_bytes.saturating_add(batch_bytes);
+        Ok(None)
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -600,12 +689,159 @@ pub(super) async fn finalize_and_emit_radix_shared<M: RadixGroupMerger>(
         }
         input_reservation.lock().resize(0);
 
-        for files in spill_files {
+        let non_empty_files: Vec<Vec<Arc<dyn SpillFile>>> =
+            spill_files.into_iter().filter(|f| !f.is_empty()).collect();
+        if non_empty_files.is_empty() || tx.is_closed() {
+            return Ok(());
+        }
+
+        // Replay independent spilled partitions in parallel when the pool has
+        // comfortable headroom per worker (>= 4 MiB each); under tight pools
+        // fall back to sequential 1-partition-at-a-time replay.
+        let parallel_replay_workers = if cfg.workers > 1 && non_empty_files.len() > 1 {
+            let want = cfg.workers.min(non_empty_files.len());
+            const PARALLEL_SPILL_PROBE_PER_WORKER: usize = 4 * 1024 * 1024;
+            let probes: Vec<MemoryReservation> = (0..want)
+                .map(|_| {
+                    MemoryConsumer::new(cfg.consumer_name)
+                        .with_can_spill(true)
+                        .register(cfg.memory_pool)
+                })
+                .collect();
+            let ok = probes
+                .iter()
+                .all(|p| p.try_grow(PARALLEL_SPILL_PROBE_PER_WORKER).is_ok());
+            drop(probes);
+            if ok { want } else { 1 }
+        } else {
+            1
+        };
+
+        if parallel_replay_workers == 1 {
+            for files in non_empty_files {
+                if tx.is_closed() {
+                    break;
+                }
+                finalize_spilled_partition(
+                    &merger,
+                    files,
+                    shift,
+                    0,
+                    cfg.memory_pool,
+                    &spill_ctx,
+                    cfg.consumer_name,
+                    cfg.result_operators.ops(),
+                    cfg.batch_size,
+                    &tx,
+                    cfg.measurement.as_deref(),
+                )
+                .await?;
+            }
+            return Ok(());
+        }
+
+        let work_queue = Arc::new(Mutex::new(non_empty_files));
+        let overflow_seq: Arc<Mutex<Vec<Vec<Arc<dyn SpillFile>>>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let mut tasks: JoinSet<Result<()>> = JoinSet::new();
+        for _ in 0..parallel_replay_workers {
+            let merger = Arc::clone(&merger);
+            let work_queue = Arc::clone(&work_queue);
+            let overflow_seq = Arc::clone(&overflow_seq);
+            let pool = Arc::clone(cfg.memory_pool);
+            let spill_ctx = spill_ctx.clone();
+            let consumer_name = cfg.consumer_name;
+            let result_ops = cfg.result_operators.clone();
+            let batch_size = cfg.batch_size;
+            let tx = tx.clone();
+            let measurement = cfg.measurement.clone();
+            tasks.spawn(async move {
+                loop {
+                    if tx.is_closed() {
+                        return Ok(());
+                    }
+                    let next_files = work_queue.lock().pop();
+                    let Some(files) = next_files else {
+                        return Ok(());
+                    };
+                    // Attempt in-memory replay of this single spilled partition.
+                    // If it overflows while sibling workers are live, defer it
+                    // to the sequential phase (after all parallel workers free
+                    // their memory) rather than running recursive/sorted spill
+                    // under parallel pool contention.
+                    let part_res = MemoryConsumer::new(consumer_name)
+                        .with_can_spill(true)
+                        .register(&pool);
+                    let mut table = merger.new_table(part_res)?;
+                    let mut overflowed = false;
+                    'files: for sf in &files {
+                        if tx.is_closed() {
+                            return Ok(());
+                        }
+                        let mut stream = spill_ctx
+                            .manager
+                            .read_spill_as_stream_unbuffered(Arc::clone(sf), None)?;
+                        while let Some(batch_res) = stream.next().await {
+                            if tx.is_closed() {
+                                return Ok(());
+                            }
+                            let batch = batch_res?;
+                            if batch.num_rows() == 0 {
+                                continue;
+                            }
+                            match merger.merge_partial_batch(&mut table, &batch) {
+                                Ok(()) => {}
+                                Err(DataFusionError::ResourcesExhausted(_)) => {
+                                    overflowed = true;
+                                    break 'files;
+                                }
+                                Err(err) => return Err(err),
+                            }
+                        }
+                    }
+                    if overflowed {
+                        drop(table);
+                        overflow_seq.lock().push(files);
+                        continue;
+                    }
+                    drop(files);
+                    if !merger.table_is_empty(&table) {
+                        merger
+                            .emit_table(
+                                table,
+                                result_ops.ops(),
+                                batch_size,
+                                &tx,
+                                measurement.as_deref(),
+                            )
+                            .await?;
+                    }
+                }
+            });
+        }
+        while let Some(res) = tasks.join_next().await {
+            match res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    abort_and_drain(&mut tasks).await;
+                    return Err(err);
+                }
+                Err(err) if err.is_panic() => {
+                    abort_and_drain(&mut tasks).await;
+                    std::panic::resume_unwind(err.into_panic());
+                }
+                Err(err) => {
+                    abort_and_drain(&mut tasks).await;
+                    return Err(exec_datafusion_err!(
+                        "Morsel spilled GROUP BY finalize task failed: {err}"
+                    ));
+                }
+            }
+        }
+        let deferred = std::mem::take(&mut *overflow_seq.lock());
+        for files in deferred {
             if tx.is_closed() {
                 break;
-            }
-            if files.is_empty() {
-                continue;
             }
             finalize_spilled_partition(
                 &merger,
@@ -1024,14 +1260,21 @@ async fn finalize_sorted_spill_fallback<M: RadixGroupMerger>(
         drop(sort_cols);
         let sorted = take_record_batch(&merged_batch, &indices)?;
         drop(merged_batch);
-        // Write in `batch_size` slices so `max_record_batch_memory` stays small
-        // for `MultiLevelMergeBuilder`'s tight-pool fan-in sizing!
-        let chunk_size = batch_size.max(1);
+        // Write in compact slices so `max_record_batch_memory` reflects the
+        // chunk size (not the full parent `sorted` buffer) for tight-pool fan-in.
+        let chunk_size = batch_size.clamp(1, 1_024);
         let mut chunks = Vec::with_capacity(sorted.num_rows().div_ceil(chunk_size));
         let mut off = 0usize;
         while off < sorted.num_rows() {
             let len = (sorted.num_rows() - off).min(chunk_size);
-            chunks.push(sorted.slice(off, len));
+            if off == 0 && len == sorted.num_rows() {
+                chunks.push(sorted.clone());
+            } else {
+                let idx = arrow::array::UInt32Array::from_iter_values(
+                    (off as u32)..((off + len) as u32),
+                );
+                chunks.push(take_record_batch(&sorted, &idx)?);
+            }
             off += len;
         }
         if let Some((run_sf, max_mem)) = spill_batches_async(
