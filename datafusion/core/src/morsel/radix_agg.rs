@@ -254,11 +254,24 @@ impl RadixPartitionStore {
         let in_spill_mode = self.spilled
             || (check_global_spill_flag && spill.is_some_and(SpillContext::is_spilled));
         let mut should_spill = in_spill_mode && next_mem_bytes >= SPILLED_FLUSH_CAP_BYTES;
-        if !should_spill && let Err(err) = reservation.try_resize(target_bytes) {
-            if spill.is_none() {
-                return Err(err);
+        if !should_spill {
+            if let Err(err) = reservation.try_resize(target_bytes) {
+                if spill.is_none() {
+                    return Err(err);
+                }
+                should_spill = true;
+            } else if !check_global_spill_flag && reserved_floor == 0 && spill.is_some() {
+                // During sequential spilled replay of the current rollup level,
+                // leave at least equal headroom in the pool (especially for
+                // `GreedyMemoryPool`) so next-level buffering never starves the
+                // remaining spilled partitions of the current level.
+                let headroom = reservation.new_empty();
+                let ok = headroom.try_grow(next_mem_bytes.max(64 * 1024)).is_ok();
+                drop(headroom);
+                if !ok {
+                    should_spill = true;
+                }
             }
-            should_spill = true;
         }
         if should_spill {
             let Some(spill_ctx) = spill else {
