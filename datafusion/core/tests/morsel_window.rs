@@ -1620,3 +1620,79 @@ async fn morsel_window_top_n_zero_column_input_parity() -> Result<()> {
 
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn morsel_window_top_n_low_pruning_fallback_parity() -> Result<()> {
+    // Exercises all finalize-time cost-guard fallback paths:
+    // - High-cardinality tiny partitions (2 rows/key) with rn <= 5, RANK <= 5, rn = 1
+    // - Partitioned large K exceeding partition size (rn <= 1000 on ~20-row partitions)
+    // - Heavy ties where >= 75% of rows tie at rank 1
+    // - Unpartitioned large K (K >= 12.5% of total_rows) using lexsort_to_indices(..., Some(K))
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("p_many", DataType::Int32, false),
+        Field::new("p_med", DataType::Int32, false),
+        Field::new("o", DataType::Int32, true),
+        Field::new("id", DataType::Int64, false),
+    ]));
+
+    let mut parts: Vec<Vec<RecordBatch>> = vec![Vec::new(); 4];
+    for (p, part) in parts.iter_mut().enumerate() {
+        let mut p_manys = Vec::with_capacity(2_500);
+        let mut p_meds = Vec::with_capacity(2_500);
+        let mut os = Vec::with_capacity(2_500);
+        let mut ids = Vec::with_capacity(2_500);
+        for i in 0..2_500usize {
+            let idx = p * 2_500 + i;
+            p_manys.push((idx / 2) as i32); // 5,000 keys x 2 rows
+            p_meds.push((idx % 500) as i32); // 500 keys x 20 rows
+            os.push((idx % 23 != 0).then_some(((idx * 37) % 101) as i32));
+            ids.push(idx as i64);
+        }
+        part.push(RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(p_manys)),
+                Arc::new(Int32Array::from(p_meds)),
+                Arc::new(Int32Array::from(os)),
+                Arc::new(Int64Array::from(ids)),
+            ],
+        )?);
+    }
+    let table = Arc::new(MemTable::try_new(Arc::clone(&schema), parts)?);
+
+    let stock = stock_context(4, 512);
+    let morsel = morsel_context(4, 512, MorselMode::Required);
+    stock.register_table("t", Arc::clone(&table) as _)?;
+    morsel.register_table("t", Arc::clone(&table) as _)?;
+
+    for sql in [
+        "SELECT p_many, o, id, rn FROM ( \
+            SELECT p_many, o, id, ROW_NUMBER() OVER (PARTITION BY p_many ORDER BY o ASC NULLS FIRST, id ASC) AS rn FROM t \
+         ) s WHERE rn <= 5",
+        "SELECT p_many, o, id, rk FROM ( \
+            SELECT p_many, o, id, RANK() OVER (PARTITION BY p_many ORDER BY o ASC NULLS FIRST) AS rk FROM t \
+         ) s WHERE rk <= 5",
+        "SELECT p_many, o, id, rn FROM ( \
+            SELECT p_many, o, id, ROW_NUMBER() OVER (PARTITION BY p_many ORDER BY o DESC NULLS LAST, id ASC) AS rn FROM t \
+         ) s WHERE rn = 1",
+        "SELECT p_med, o, id, rn FROM ( \
+            SELECT p_med, o, id, ROW_NUMBER() OVER (PARTITION BY p_med ORDER BY o ASC, id ASC) AS rn FROM t \
+         ) s WHERE rn <= 1000",
+        "SELECT p_med, id, rk FROM ( \
+            SELECT p_med, id, RANK() OVER (PARTITION BY p_med ORDER BY (id % 1) ASC) AS rk FROM t \
+         ) s WHERE rk <= 5",
+        "SELECT o, id, rn FROM ( \
+            SELECT o, id, ROW_NUMBER() OVER (ORDER BY o DESC NULLS LAST, id ASC) AS rn FROM t \
+         ) s WHERE rn <= 5000",
+        "SELECT o, id, rn FROM ( \
+            SELECT o, id, ROW_NUMBER() OVER (ORDER BY o ASC NULLS FIRST, id ASC) AS rn FROM t \
+         ) s WHERE rn <= 9000",
+        "SELECT o, id, rk FROM ( \
+            SELECT o, id, RANK() OVER (ORDER BY o ASC NULLS FIRST) AS rk FROM t \
+         ) s WHERE rk <= 5000",
+    ] {
+        assert_window_parity(&stock, &morsel, sql, false).await?;
+    }
+
+    Ok(())
+}

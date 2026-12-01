@@ -70,11 +70,11 @@ use super::spill::{SpillContext, SyncSpillWriter, spill_batches_async};
 use super::{Operator, abort_and_drain, apply_operators, supported_expr};
 
 const SPILLED_FLUSH_CAP_BYTES: usize = 16 * 1024 * 1024;
-const LOCAL_TOPK_PARTITIONED_MAX_K: usize = 1_024;
+const LOCAL_TOPK_PARTITIONED_MAX_K: usize = 128;
 const LOCAL_TOPK_UNPARTITIONED_MAX_K: usize = 65_536;
 const LOCAL_TOPK_MAX_GROUPS: usize = 16_384;
 const LOCAL_TOPK_FLUSH_BYTES: usize = 4 * 1024 * 1024;
-const LOCAL_TOPK_ADAPTIVE_MIN_ROWS: usize = 8_192;
+const LOCAL_TOPK_ADAPTIVE_MIN_ROWS: usize = 1_024;
 
 #[cfg(test)]
 pub(super) static TEST_INGEST_SPILL_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -1682,10 +1682,40 @@ impl WindowState {
         }
         if let Some(mut local) = self.local_top_n.take() {
             if !local.bypassed {
-                let res = local.push_batch(&self.inner, batch);
-                if let Err(err) = res {
-                    self.local_top_n = Some(local);
-                    return Err(err);
+                // On the initial adaptive probe batch for partitioned Top-N,
+                // probe only a small prefix first so high-cardinality / low-prune
+                // inputs bypass without allocating heaps for the full 8K batch.
+                if local.is_partitioned()
+                    && local.rows_seen < LOCAL_TOPK_ADAPTIVE_MIN_ROWS
+                    && num_rows > LOCAL_TOPK_ADAPTIVE_MIN_ROWS
+                {
+                    let probe_len = LOCAL_TOPK_ADAPTIVE_MIN_ROWS - local.rows_seen;
+                    let prefix = batch.slice(0, probe_len);
+                    let rest = batch.slice(probe_len, num_rows - probe_len);
+                    let res = local.push_batch(&self.inner, prefix);
+                    if let Err(err) = res {
+                        self.local_top_n = Some(local);
+                        return Err(err);
+                    }
+                    let should_bypass =
+                        local.rows_pruned.saturating_mul(2) < local.rows_seen;
+                    if should_bypass {
+                        local.bypassed = true;
+                        self.local_top_n = Some(local);
+                        self.flush_local_top_n(tx)?;
+                        return self.push_batch_to_store(rest, tx);
+                    }
+                    let res2 = local.push_batch(&self.inner, rest);
+                    if let Err(err) = res2 {
+                        self.local_top_n = Some(local);
+                        return Err(err);
+                    }
+                } else {
+                    let res = local.push_batch(&self.inner, batch);
+                    if let Err(err) = res {
+                        self.local_top_n = Some(local);
+                        return Err(err);
+                    }
                 }
 
                 // Compact dead evicted rows before checking memory ceiling so
@@ -1714,7 +1744,7 @@ impl WindowState {
 
                 let should_bypass = local.is_partitioned()
                     && local.rows_seen >= LOCAL_TOPK_ADAPTIVE_MIN_ROWS
-                    && local.rows_pruned.saturating_mul(4) < local.rows_seen;
+                    && local.rows_pruned.saturating_mul(2) < local.rows_seen;
                 let too_big = local.is_partitioned()
                     && (local.groups.len() >= LOCAL_TOPK_MAX_GROUPS
                         || local.total_bytes() >= LOCAL_TOPK_FLUSH_BYTES);
@@ -2144,10 +2174,26 @@ fn batch_slice_memory_size(batch: &RecordBatch) -> usize {
         .sum()
 }
 
+fn should_try_top_n_heap(
+    inner: &WindowSinkInner,
+    top_n: WindowTopN,
+    total_rows: usize,
+) -> bool {
+    if top_n.limit == 0 || top_n.limit >= total_rows {
+        return false;
+    }
+    if inner.partition_by.is_empty() {
+        top_n.limit <= LOCAL_TOPK_UNPARTITIONED_MAX_K
+            && top_n.limit.saturating_mul(8) < total_rows
+    } else {
+        top_n.limit.saturating_mul(3) < total_rows
+    }
+}
+
 #[expect(clippy::too_many_arguments)]
 async fn evaluate_partition_batches(
     inner: &WindowSinkInner,
-    mut batches: Vec<RecordBatch>,
+    batches: Vec<RecordBatch>,
     base_res_bytes: usize,
     result_ops: &[Operator],
     batch_size: usize,
@@ -2167,22 +2213,63 @@ async fn evaluate_partition_batches(
         if total_rows == 0 {
             return Ok(());
         }
-        if !(inner.partition_by.is_empty() && total_rows <= top_n.limit) {
-            return evaluate_partition_batches_top_n(
+        if should_try_top_n_heap(inner, top_n, total_rows) {
+            let chunk_target = batch_size.max(4_096);
+            match build_top_n_groups(
                 inner,
-                batches,
+                &batches,
                 top_n,
+                total_rows,
                 base_res_bytes,
-                result_ops,
-                batch_size,
+                chunk_target,
                 reservation,
                 tx,
-                measurement,
-            )
-            .await;
+            )? {
+                TopNBuildOutcome::Built(built) => {
+                    return emit_built_top_n_groups(
+                        inner,
+                        batches,
+                        built,
+                        chunk_target,
+                        result_ops,
+                        batch_size,
+                        tx,
+                        measurement,
+                    )
+                    .await;
+                }
+                TopNBuildOutcome::Cancelled => return Ok(()),
+                TopNBuildOutcome::FallbackToSort => {
+                    reservation.resize(base_res_bytes);
+                }
+            }
         }
     }
 
+    evaluate_partition_batches_sorted(
+        inner,
+        batches,
+        base_res_bytes,
+        result_ops,
+        batch_size,
+        reservation,
+        tx,
+        measurement,
+    )
+    .await
+}
+
+#[expect(clippy::too_many_arguments)]
+async fn evaluate_partition_batches_sorted(
+    inner: &WindowSinkInner,
+    mut batches: Vec<RecordBatch>,
+    base_res_bytes: usize,
+    result_ops: &[Operator],
+    batch_size: usize,
+    reservation: &MemoryReservation,
+    tx: &mpsc::Sender<RecordBatch>,
+    measurement: Option<&RunMetrics>,
+) -> Result<()> {
     let batch = if batches.len() == 1 {
         batches.pop().unwrap()
     } else {
@@ -2195,10 +2282,21 @@ async fn evaluate_partition_batches(
         return Ok(());
     }
 
+    let unpart_rn_limit = inner.partition_by.is_empty().then_some(()).and_then(|()| {
+        inner
+            .top_n
+            .filter(|tn| tn.kind == WindowTopNKind::RowNumber)
+            .map(|tn| tn.limit)
+    });
+
     let batch_bytes = batch_slice_memory_size(&batch);
     let sorted = if inner.full_sort_exprs.is_empty() {
         reservation.try_resize(batch_bytes)?;
-        batch
+        if let Some(limit) = unpart_rn_limit {
+            batch.slice(0, batch.num_rows().min(limit))
+        } else {
+            batch
+        }
     } else {
         // Reserve working space for input + sorted copy during lexsort/take.
         reservation.try_resize(batch_bytes.saturating_mul(2))?;
@@ -2207,7 +2305,7 @@ async fn evaluate_partition_batches(
             .iter()
             .map(|e| e.evaluate_to_sort_column(&batch))
             .collect::<Result<Vec<_>>>()?;
-        let indices = lexsort_to_indices(&sort_cols, None)?;
+        let indices = lexsort_to_indices(&sort_cols, unpart_rn_limit)?;
         let taken = take_batch_rows(&batch, &indices)?;
         drop(sort_cols);
         drop(indices);
@@ -2258,15 +2356,23 @@ struct BuiltTopNGroups {
     kept_rows: usize,
 }
 
+enum TopNBuildOutcome {
+    Built(BuiltTopNGroups),
+    FallbackToSort,
+    Cancelled,
+}
+
+#[expect(clippy::too_many_arguments)]
 fn build_top_n_groups(
     inner: &WindowSinkInner,
     batches: &[RecordBatch],
     top_n: WindowTopN,
+    total_rows: usize,
     base_res_bytes: usize,
     chunk_target: usize,
     reservation: &MemoryReservation,
     tx: &mpsc::Sender<RecordBatch>,
-) -> Result<Option<BuiltTopNGroups>> {
+) -> Result<TopNBuildOutcome> {
     let part_converter = inner.make_part_converter()?;
     let order_converter = inner.make_order_converter()?;
     let partitioned = part_converter.is_some();
@@ -2277,16 +2383,16 @@ fn build_top_n_groups(
     let mut total_in = 0usize;
     let mut kept_rows = 0usize;
     let mut total_batch_bytes = 0usize;
+    let probe_at = (total_rows / 16).clamp(256, 512);
 
     for (b_idx, batch) in batches.iter().enumerate() {
         if tx.is_closed() {
-            return Ok(None);
+            return Ok(TopNBuildOutcome::Cancelled);
         }
         let n = batch.num_rows();
         if n == 0 {
             continue;
         }
-        total_in = total_in.saturating_add(n);
         total_batch_bytes =
             total_batch_bytes.saturating_add(batch_slice_memory_size(batch));
         let part_rows: Option<Rows> = if let Some(conv) = &part_converter {
@@ -2315,6 +2421,34 @@ fn build_top_n_groups(
             if outcome.accepted {
                 kept_rows = kept_rows + 1 - outcome.evicted;
             }
+            total_in += 1;
+
+            // Adaptive finalize cost guard for partitioned Top-N: check at
+            // `probe_at` and periodically thereafter so low-pruning partitions
+            // (small groups, large K, or heavy ties) abort early into the fast
+            // vectorized `lexsort_to_indices` path.
+            if partitioned
+                && total_in >= probe_at
+                && total_in < total_rows
+                && (total_in == probe_at || total_in.is_multiple_of(1_024))
+            {
+                let g = groups.len();
+                let min_total_kept = g.saturating_mul(top_n.limit);
+                let high_kept_floor = min_total_kept.saturating_mul(3) >= total_rows;
+                let high_discovery_low_prune = kept_rows.saturating_mul(5)
+                    >= total_in.saturating_mul(2)
+                    && g.saturating_mul(4) >= total_in;
+                let heavy_ties_low_prune = total_in
+                    >= min_total_kept.saturating_mul(2).max(512)
+                    && kept_rows.saturating_mul(4) >= total_in.saturating_mul(3);
+                if high_kept_floor || high_discovery_low_prune || heavy_ties_low_prune {
+                    drop(part_rows);
+                    drop(order_rows);
+                    drop(groups);
+                    reservation.resize(base_res_bytes);
+                    return Ok(TopNBuildOutcome::FallbackToSort);
+                }
+            }
         }
         drop(part_rows);
         drop(order_rows);
@@ -2333,7 +2467,7 @@ fn build_top_n_groups(
         )?;
     }
 
-    Ok(Some(BuiltTopNGroups {
+    Ok(TopNBuildOutcome::Built(BuiltTopNGroups {
         groups,
         total_in,
         kept_rows,
@@ -2467,44 +2601,6 @@ async fn emit_built_top_n_groups(
         }
     }
     Ok(())
-}
-
-#[expect(clippy::too_many_arguments)]
-async fn evaluate_partition_batches_top_n(
-    inner: &WindowSinkInner,
-    batches: Vec<RecordBatch>,
-    top_n: WindowTopN,
-    base_res_bytes: usize,
-    result_ops: &[Operator],
-    batch_size: usize,
-    reservation: &MemoryReservation,
-    tx: &mpsc::Sender<RecordBatch>,
-    measurement: Option<&RunMetrics>,
-) -> Result<()> {
-    let chunk_target = batch_size.max(4_096);
-    let Some(built) = build_top_n_groups(
-        inner,
-        &batches,
-        top_n,
-        base_res_bytes,
-        chunk_target,
-        reservation,
-        tx,
-    )?
-    else {
-        return Ok(());
-    };
-    emit_built_top_n_groups(
-        inner,
-        batches,
-        built,
-        chunk_target,
-        result_ops,
-        batch_size,
-        tx,
-        measurement,
-    )
-    .await
 }
 
 async fn evaluate_sorted_groups(
@@ -2834,6 +2930,8 @@ fn finalize_spilled_partition<'a>(
         // dropping `spill_files` so OOM cleanly falls through to recursive split
         // or sorted-run fallback with zero emitted rows.
         if !overflowed && !part_batches.is_empty() {
+            let total_rows: usize = part_batches.iter().map(RecordBatch::num_rows).sum();
+            let mut try_sort_path = true;
             if let Some(top_n) = inner.top_n {
                 if top_n.limit == 0 {
                     drop(spill_files);
@@ -2841,48 +2939,56 @@ fn finalize_spilled_partition<'a>(
                     drop(part_res);
                     return Ok(());
                 }
-                let chunk_target = batch_size.clamp(1, 4_096);
-                match build_top_n_groups(
-                    inner,
-                    &part_batches,
-                    top_n,
-                    loaded_bytes,
-                    chunk_target,
-                    &part_res,
-                    tx,
-                ) {
-                    Ok(Some(built)) => {
-                        drop(spill_files);
-                        emit_built_top_n_groups(
-                            inner,
-                            part_batches,
-                            built,
-                            chunk_target,
-                            result_ops,
-                            batch_size,
-                            tx,
-                            measurement,
-                        )
-                        .await?;
-                        drop(part_res);
-                        return Ok(());
-                    }
-                    Ok(None) => {
-                        drop(spill_files);
-                        drop(part_batches);
-                        drop(part_res);
-                        return Ok(());
-                    }
-                    Err(DataFusionError::ResourcesExhausted(_)) => {
-                        overflowed = true;
-                    }
-                    Err(err) => {
-                        drop(part_batches);
-                        drop(part_res);
-                        return Err(err);
+                if should_try_top_n_heap(inner, top_n, total_rows) {
+                    let chunk_target = batch_size.clamp(1, 4_096);
+                    match build_top_n_groups(
+                        inner,
+                        &part_batches,
+                        top_n,
+                        total_rows,
+                        loaded_bytes,
+                        chunk_target,
+                        &part_res,
+                        tx,
+                    ) {
+                        Ok(TopNBuildOutcome::Built(built)) => {
+                            drop(spill_files);
+                            emit_built_top_n_groups(
+                                inner,
+                                part_batches,
+                                built,
+                                chunk_target,
+                                result_ops,
+                                batch_size,
+                                tx,
+                                measurement,
+                            )
+                            .await?;
+                            drop(part_res);
+                            return Ok(());
+                        }
+                        Ok(TopNBuildOutcome::Cancelled) => {
+                            drop(spill_files);
+                            drop(part_batches);
+                            drop(part_res);
+                            return Ok(());
+                        }
+                        Ok(TopNBuildOutcome::FallbackToSort) => {
+                            part_res.resize(loaded_bytes);
+                        }
+                        Err(DataFusionError::ResourcesExhausted(_)) => {
+                            overflowed = true;
+                            try_sort_path = false;
+                        }
+                        Err(err) => {
+                            drop(part_batches);
+                            drop(part_res);
+                            return Err(err);
+                        }
                     }
                 }
-            } else {
+            }
+            if try_sort_path {
                 let work_need = if inner.full_sort_exprs.is_empty() {
                     loaded_bytes
                 } else {
@@ -2898,7 +3004,7 @@ fn finalize_spilled_partition<'a>(
             // Unlink partition spill files immediately before evaluating.
             drop(spill_files);
             if !part_batches.is_empty() {
-                evaluate_partition_batches(
+                evaluate_partition_batches_sorted(
                     inner,
                     part_batches,
                     loaded_bytes,
