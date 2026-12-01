@@ -1451,6 +1451,40 @@ impl LocalWindowTopN {
         self.stored_rows = 0;
     }
 
+    fn should_bypass(&self) -> bool {
+        if self.is_partitioned() {
+            if self.rows_seen < LOCAL_TOPK_ADAPTIVE_MIN_ROWS {
+                return false;
+            }
+            let g = self.groups.len();
+            // When partitions look large relative to `rows_seen` (avg >= 4 rows
+            // per seen partition), wait until we have seen ~3 * G * K rows so
+            // partitions have a chance to exceed K before judging pruning.
+            // High-cardinality tiny partitions (e.g., 1M keys x ~2.5 rows) fail
+            // `g * 4 <= rows_seen` and bypass immediately at 1,024 rows.
+            if g.saturating_mul(4) <= self.rows_seen {
+                let min_rows = g
+                    .saturating_mul(self.top_n.limit)
+                    .saturating_mul(3)
+                    .clamp(LOCAL_TOPK_ADAPTIVE_MIN_ROWS, 65_536);
+                if self.rows_seen < min_rows {
+                    return false;
+                }
+            }
+            self.rows_pruned.saturating_mul(2) < self.rows_seen
+        } else if self.top_n.kind != WindowTopNKind::RowNumber {
+            let min_rows = self
+                .top_n
+                .limit
+                .saturating_mul(4)
+                .max(LOCAL_TOPK_ADAPTIVE_MIN_ROWS);
+            self.rows_seen >= min_rows
+                && self.rows_pruned.saturating_mul(2) < self.rows_seen
+        } else {
+            false
+        }
+    }
+
     fn push_batch(&mut self, inner: &WindowSinkInner, batch: RecordBatch) -> Result<()> {
         let num_rows = batch.num_rows();
         if num_rows == 0 {
@@ -1684,7 +1718,7 @@ impl WindowState {
             if !local.bypassed {
                 let can_bypass = local.is_partitioned()
                     || local.top_n.kind != WindowTopNKind::RowNumber;
-                let bypass_min_rows = if local.is_partitioned() {
+                let probe_min_rows = if local.is_partitioned() {
                     LOCAL_TOPK_ADAPTIVE_MIN_ROWS
                 } else {
                     local
@@ -1699,10 +1733,10 @@ impl WindowState {
                 // unpartitioned RANK/DENSE_RANK) bypass without allocating heaps
                 // for the full 8K batch.
                 if can_bypass
-                    && local.rows_seen < bypass_min_rows
-                    && local.rows_seen.saturating_add(num_rows) > bypass_min_rows
+                    && local.rows_seen < probe_min_rows
+                    && local.rows_seen.saturating_add(num_rows) > probe_min_rows
                 {
-                    let probe_len = bypass_min_rows - local.rows_seen;
+                    let probe_len = probe_min_rows - local.rows_seen;
                     let prefix = batch.slice(0, probe_len);
                     let rest = batch.slice(probe_len, num_rows - probe_len);
                     let res = local.push_batch(&self.inner, prefix);
@@ -1710,9 +1744,7 @@ impl WindowState {
                         self.local_top_n = Some(local);
                         return Err(err);
                     }
-                    let should_bypass =
-                        local.rows_pruned.saturating_mul(2) < local.rows_seen;
-                    if should_bypass {
+                    if local.should_bypass() {
                         local.bypassed = true;
                         self.local_top_n = Some(local);
                         self.flush_local_top_n(tx)?;
@@ -1760,9 +1792,7 @@ impl WindowState {
                     false
                 };
 
-                let should_bypass = can_bypass
-                    && local.rows_seen >= bypass_min_rows
-                    && local.rows_pruned.saturating_mul(2) < local.rows_seen;
+                let should_bypass = local.should_bypass();
                 let too_big = local.is_partitioned()
                     && (local.groups.len() >= LOCAL_TOPK_MAX_GROUPS
                         || local.total_bytes() >= LOCAL_TOPK_FLUSH_BYTES);

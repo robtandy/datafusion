@@ -1551,6 +1551,72 @@ async fn morsel_window_top_n_reduced_memory_and_tight_spill_parity() -> Result<(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn morsel_window_top_n_local_pruning_large_partitions_k_over_probe_parity()
+-> Result<()> {
+    // Regression for premature LocalWindowTopN bypass when `G * K > 1,024`:
+    // 11 partitions x 6,000 rows = 66,000 rows (~10 MiB payload), RANK <= 100
+    // (11 * 100 = 1,100 > LOCAL_TOPK_ADAPTIVE_MIN_ROWS = 1,024).
+    // Under a 4 MiB GreedyMemoryPool with spilling disabled, local Top-K MUST
+    // NOT bypass at 1,024 rows — it must stay active, prune to ~1,100 rows,
+    // succeed without OOM, and match Stock DataFusion exactly.
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int32, false),
+        Field::new("v", DataType::Int64, false),
+        Field::new("pad", DataType::Utf8, false),
+    ]));
+
+    let mut parts: Vec<Vec<RecordBatch>> = vec![Vec::new(); 4];
+    for chunk in 0..33usize {
+        let mut ks = Vec::with_capacity(2_000);
+        let mut vs = Vec::with_capacity(2_000);
+        let mut pads = Vec::with_capacity(2_000);
+        for i in 0..2_000usize {
+            let idx = chunk * 2_000 + i;
+            ks.push((idx % 11) as i32);
+            vs.push(((idx as i64 * 2654435761_i64) & 0x7FFF_FFFF) as i64);
+            pads.push(format!("{idx:0120}"));
+        }
+        parts[chunk % 4].push(RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(ks)),
+                Arc::new(Int64Array::from(vs)),
+                Arc::new(StringArray::from(pads)),
+            ],
+        )?);
+    }
+    let table = Arc::new(MemTable::try_new(Arc::clone(&schema), parts)?);
+
+    let sql = "SELECT k, v, pad, rk FROM ( \
+                   SELECT k, v, pad, RANK() OVER (PARTITION BY k ORDER BY v DESC) AS rk \
+                   FROM t \
+               ) s WHERE rk <= 100";
+
+    let stock = stock_context(4, 2_048);
+    stock.register_table("t", Arc::clone(&table) as _)?;
+    let expected = to_rows(
+        &collect(physical(&stock, sql).await?, stock.task_ctx()).await?,
+        true,
+    )?;
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
+    let morsel = morsel_context_with_runtime(
+        4,
+        2_048,
+        Arc::clone(&pool),
+        DiskManagerMode::Disabled,
+    )?;
+    morsel.register_table("t", Arc::clone(&table) as _)?;
+    let plan = physical(&morsel, sql).await?;
+    let actual = to_rows(&collect(Arc::clone(&plan), morsel.task_ctx()).await?, true)?;
+    assert_eq!(actual, expected);
+    drop(plan);
+    assert_eq!(pool.reserved(), 0);
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn morsel_window_top_n_zero_column_input_parity() -> Result<()> {
     let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, false)]));
 
