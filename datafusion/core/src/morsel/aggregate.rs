@@ -33,7 +33,7 @@ use datafusion_common::{
     DataFusionError, HashMap, Result, ScalarValue, exec_err, internal_err,
 };
 use datafusion_common_runtime::SpawnedTask;
-use datafusion_execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+use datafusion_execution::memory_pool::{MemoryPool, MemoryReservation};
 use datafusion_expr::expr::{AggregateFunctionParams, physical_name};
 use datafusion_expr::logical_plan::Aggregate;
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
@@ -79,8 +79,8 @@ use super::radix::radix_permute_indices;
 use super::radix_agg::{
     NULL_GROUP_HASH, PREAGG_FLUSH_BYTES, PREAGG_FLUSH_GROUPS, RADIX_TRANSITION_GROUPS,
     RadixFinalizeConfig, RadixGroupMerger, RadixPartitionStore, ResultOpsRef,
-    emit_finalized_batch, finalize_and_emit_radix, has_float_group_type,
-    hash_group_columns,
+    emit_finalized_batch, finalize_and_emit_radix, finalize_and_emit_radix_shared,
+    has_float_group_type, hash_group_columns,
 };
 use super::sort::gc_view_batch;
 use super::spill::SpillContext;
@@ -8454,7 +8454,7 @@ enum RollupNextLevel {
     LevelZero(LevelZeroCollector),
     Radix {
         store: RadixPartitionStore,
-        reservation: MemoryReservation,
+        reservation: Arc<Mutex<MemoryReservation>>,
         spill: Option<SpillContext>,
     },
 }
@@ -8465,6 +8465,7 @@ struct RollupLevelMerger {
     schema: SchemaRef,
     full_group_schema: SchemaRef,
     level_group_schema: SchemaRef,
+    next_group_schema: Option<SchemaRef>,
     partial_schema: SchemaRef,
     spec: Arc<GroupingSetSpec>,
     plan: AggregatePlan,
@@ -8473,6 +8474,70 @@ struct RollupLevelMerger {
     next_has_float_keys: bool,
     next_sink: Arc<Mutex<RollupNextLevel>>,
     any_emitted: Arc<AtomicBool>,
+}
+
+impl RollupLevelMerger {
+    /// Pre-aggregate finalized level-`k` rows by the coarser `(k - 1)` key
+    /// prefix inside this worker partition before buffering for level `k - 1`.
+    /// Falls back cleanly to un-pre-aggregated rows if there are no duplicates
+    /// or if the partition reservation cannot accommodate the pre-agg table.
+    fn try_preagg_next_level(
+        &self,
+        key_cols: &[ArrayRef],
+        state_arrays: &[Vec<ArrayRef>],
+        num_rows: usize,
+        part_res: &MemoryReservation,
+    ) -> Result<Option<(Vec<ArrayRef>, Vec<Vec<ArrayRef>>)>> {
+        let Some(next_schema) = &self.next_group_schema else {
+            return Ok(None);
+        };
+        if num_rows <= 1 {
+            return Ok(None);
+        }
+        let next_level = self.level - 1;
+        let mut pre_gv = FastGroupValues::new(Arc::clone(next_schema))?;
+        let mut pre_indices = Vec::new();
+        pre_gv.intern(&key_cols[..next_level], &mut pre_indices)?;
+        let collapsed_groups = pre_gv.len();
+        if collapsed_groups >= num_rows {
+            return Ok(None);
+        }
+        let gv_bytes = pre_gv
+            .size()
+            .saturating_add(pre_indices.capacity().saturating_mul(size_of::<usize>()));
+        if part_res.try_resize(gv_bytes).is_err() {
+            return Ok(None);
+        }
+        let mut pre_accs = self
+            .plan
+            .phys_aggrs
+            .iter()
+            .map(FastGroupsAccumulator::from_spec)
+            .collect::<Result<Vec<_>>>()?;
+        merge_state_arrays_into_accumulators(
+            &mut pre_accs,
+            state_arrays,
+            &pre_indices,
+            0,
+            collapsed_groups,
+            self.plan.count_star_idx,
+        )?;
+        let total_bytes = gv_bytes.saturating_add(
+            pre_accs
+                .iter()
+                .map(FastGroupsAccumulator::size)
+                .fold(0usize, usize::saturating_add),
+        );
+        if part_res.try_resize(total_bytes).is_err() {
+            part_res.resize(0);
+            return Ok(None);
+        }
+        let pre_keys = pre_gv.emit(EmitTo::All)?;
+        let pre_states =
+            drain_fast_groups_state(&mut pre_accs, self.plan.count_star_idx)?;
+        part_res.resize(0);
+        Ok(Some((pre_keys, pre_states)))
+    }
 }
 
 impl RadixGroupMerger for RollupLevelMerger {
@@ -8569,45 +8634,66 @@ impl RadixGroupMerger for RollupLevelMerger {
 
     fn emit_table<'a>(
         &'a self,
-        mut table: Self::Table,
+        table: Self::Table,
         result_operators: &'a [Operator],
         batch_size: usize,
         tx: &'a mpsc::Sender<RecordBatch>,
         measurement: Option<&'a RunMetrics>,
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
         Box::pin(async move {
-            let num_rows = table.group_values.len();
+            let GroupedPartitionTable {
+                mut group_values,
+                mut accumulators,
+                group_indices,
+                reservation: part_res,
+            } = table;
+            let num_rows = group_values.len();
             if num_rows == 0 || tx.is_closed() {
+                drop(group_values);
+                drop(accumulators);
+                drop(group_indices);
+                drop(part_res);
                 return Ok(());
             }
             self.any_emitted.store(true, Ordering::Relaxed);
-            let key_cols = table.group_values.emit(EmitTo::All)?;
-            let state_arrays = drain_fast_groups_state(
-                &mut table.accumulators,
-                self.plan.count_star_idx,
-            )?;
-            drop(table);
+            let key_cols = group_values.emit(EmitTo::All)?;
+            let state_arrays =
+                drain_fast_groups_state(&mut accumulators, self.plan.count_star_idx)?;
+            drop(group_values);
+            drop(accumulators);
+            drop(group_indices);
+            part_res.resize(0);
 
             if self.level == 1 {
+                drop(part_res);
                 let mut guard = self.next_sink.lock();
                 if let RollupNextLevel::LevelZero(lz) = &mut *guard {
                     lz.merge_states(&state_arrays, num_rows, &self.plan)?;
                 }
             } else {
                 let next_level = self.level - 1;
+                let preagg = self.try_preagg_next_level(
+                    &key_cols,
+                    &state_arrays,
+                    num_rows,
+                    &part_res,
+                )?;
+                drop(part_res);
+                let (next_keys, next_states): (&[ArrayRef], &[Vec<ArrayRef>]) =
+                    match &preagg {
+                        Some((pk, ps)) => (pk.as_slice(), ps.as_slice()),
+                        None => (&key_cols[..next_level], state_arrays.as_slice()),
+                    };
                 let next_batch = build_rollup_partial_batch(
                     next_level,
                     self.num_rollup_cols,
-                    &key_cols,
-                    &state_arrays,
+                    next_keys,
+                    next_states,
                     &self.partial_schema,
                 )?;
                 let mut hashes = Vec::new();
-                hash_group_columns(
-                    &key_cols[..next_level],
-                    self.next_has_float_keys,
-                    &mut hashes,
-                )?;
+                hash_group_columns(next_keys, self.next_has_float_keys, &mut hashes)?;
+                drop(preagg);
                 let (shift, radix_bits) = {
                     let guard = self.next_sink.lock();
                     match &*guard {
@@ -8627,22 +8713,20 @@ impl RadixGroupMerger for RollupLevelMerger {
                     spill,
                 } = &mut *guard
                 {
-                    store.push_permuted_partial_batch(
+                    let res_guard = reservation.lock();
+                    let reserved_floor = if res_guard.size() > store.total_mem_bytes {
+                        res_guard.size()
+                    } else {
+                        0
+                    };
+                    store.push_permuted_rollup_batch(
                         permuted,
                         &ranges,
-                        0,
-                        reservation,
+                        reserved_floor,
+                        &res_guard,
                         spill.as_ref(),
                         tx,
                     )?;
-                    // While in spill mode, flush next-level chunks immediately so
-                    // current-level spilled partitions keep 100% of MemoryPool.
-                    if let Some(spill_ctx) = spill.as_ref()
-                        && spill_ctx.is_spilled()
-                        && store.total_mem_bytes > 0
-                    {
-                        store.spill_all_mem(0, reservation, spill_ctx, tx)?;
-                    }
                 }
             }
 
@@ -8670,7 +8754,7 @@ impl RadixGroupMerger for RollupLevelMerger {
 async fn emit_hierarchical_rollup_radix(
     start_level: usize,
     mut cur_store: RadixPartitionStore,
-    mut cur_res: MemoryReservation,
+    cur_res: MemoryReservation,
     spill: Option<SpillContext>,
     partial_schema: SchemaRef,
     schema: SchemaRef,
@@ -8706,32 +8790,29 @@ async fn emit_hierarchical_rollup_radix(
         return Ok(());
     }
 
+    let shared_res = Arc::new(Mutex::new(cur_res));
     for level in (1..=start_level).rev() {
         if tx.is_closed() {
             drop(cur_store);
-            drop(cur_res);
+            shared_res.lock().resize(0);
             return Ok(());
         }
         let level_group_schema =
             Arc::new(Schema::new(full_group_schema.fields()[..level].to_vec()));
         let level_has_floats = has_float_group_type(&level_group_schema);
-        let next_has_floats = if level > 1 {
-            let next_schema = Arc::new(Schema::new(
+        let next_group_schema = (level > 1).then(|| {
+            Arc::new(Schema::new(
                 full_group_schema.fields()[..(level - 1)].to_vec(),
-            ));
-            has_float_group_type(&next_schema)
-        } else {
-            false
-        };
+            ))
+        });
+        let next_has_floats =
+            next_group_schema.as_ref().is_some_and(has_float_group_type);
         let next_sink = Arc::new(Mutex::new(if level == 1 {
             RollupNextLevel::LevelZero(LevelZeroCollector::try_new(&plan)?)
         } else {
-            let next_res = MemoryConsumer::new("MorselRollupNextLevel")
-                .with_can_spill(spill.is_some())
-                .register(memory_pool);
             RollupNextLevel::Radix {
                 store: RadixPartitionStore::new_default(),
-                reservation: next_res,
+                reservation: Arc::clone(&shared_res),
                 spill: spill.clone(),
             }
         }));
@@ -8742,6 +8823,7 @@ async fn emit_hierarchical_rollup_radix(
             schema: Arc::clone(&schema),
             full_group_schema: Arc::clone(&full_group_schema),
             level_group_schema,
+            next_group_schema,
             partial_schema: Arc::clone(&partial_schema),
             spec: Arc::clone(&spec),
             plan: plan.clone(),
@@ -8752,10 +8834,11 @@ async fn emit_hierarchical_rollup_radix(
             any_emitted: Arc::clone(&any_emitted),
         });
 
-        finalize_and_emit_radix(
+        finalize_and_emit_radix_shared(
             merger,
             cur_store,
-            cur_res,
+            Arc::clone(&shared_res),
+            level > 1,
             RadixFinalizeConfig {
                 workers,
                 batch_size,
@@ -8770,6 +8853,7 @@ async fn emit_hierarchical_rollup_radix(
         .await?;
 
         if tx.is_closed() {
+            shared_res.lock().resize(0);
             return Ok(());
         }
 
@@ -8782,6 +8866,7 @@ async fn emit_hierarchical_rollup_radix(
             .into_inner();
         match next_level {
             RollupNextLevel::LevelZero(lz) => {
+                shared_res.lock().resize(0);
                 lz.emit(
                     &schema,
                     &full_group_schema,
@@ -8795,12 +8880,10 @@ async fn emit_hierarchical_rollup_radix(
                 .await?;
                 return Ok(());
             }
-            RollupNextLevel::Radix {
-                store, reservation, ..
-            } => {
+            RollupNextLevel::Radix { store, .. } => {
                 if !any_emitted.load(Ordering::Relaxed) {
                     drop(store);
-                    drop(reservation);
+                    shared_res.lock().resize(0);
                     let lz = LevelZeroCollector::try_new(&plan)?;
                     lz.emit(
                         &schema,
@@ -8815,8 +8898,10 @@ async fn emit_hierarchical_rollup_radix(
                     .await?;
                     return Ok(());
                 }
+                // Release current-level bytes now that its chunks are dropped,
+                // keeping only the exact in-memory bytes of the next level.
+                shared_res.lock().resize(store.total_mem_bytes);
                 cur_store = store;
-                cur_res = reservation;
             }
         }
     }

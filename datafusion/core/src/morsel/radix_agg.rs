@@ -185,25 +185,76 @@ impl RadixPartitionStore {
         spill: Option<&SpillContext>,
         tx: &mpsc::Sender<RecordBatch>,
     ) -> Result<()> {
+        self.push_permuted_batch_inner(
+            permuted,
+            ranges,
+            extra_bytes,
+            0,
+            true,
+            reservation,
+            spill,
+            tx,
+        )
+    }
+
+    /// Push a permuted partial batch for a coarser hierarchical ROLLUP level.
+    ///
+    /// Unlike worker ingest, this checks only `self.spilled` (so an earlier
+    /// level spilling does not force a smaller later level to spill) and reuses
+    /// already-reserved bytes in `reservation` (up to `reserved_floor`) without
+    /// invoking `FairSpillPool::try_grow` when net memory does not grow.
+    #[expect(clippy::too_many_arguments)]
+    pub(super) fn push_permuted_rollup_batch(
+        &mut self,
+        permuted: RecordBatch,
+        ranges: &[(usize, usize)],
+        reserved_floor: usize,
+        reservation: &MemoryReservation,
+        spill: Option<&SpillContext>,
+        tx: &mpsc::Sender<RecordBatch>,
+    ) -> Result<()> {
+        self.push_permuted_batch_inner(
+            permuted,
+            ranges,
+            0,
+            reserved_floor,
+            false,
+            reservation,
+            spill,
+            tx,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn push_permuted_batch_inner(
+        &mut self,
+        permuted: RecordBatch,
+        ranges: &[(usize, usize)],
+        extra_bytes: usize,
+        reserved_floor: usize,
+        check_global_spill_flag: bool,
+        reservation: &MemoryReservation,
+        spill: Option<&SpillContext>,
+        tx: &mpsc::Sender<RecordBatch>,
+    ) -> Result<()> {
         if permuted.num_rows() == 0 {
             return Ok(());
         }
 
         // If we are already spilling (or trying to grow fails), spill cleanly.
         let batch_bytes = get_record_batch_memory_size(&permuted);
-        let target_bytes = self
-            .total_mem_bytes
-            .saturating_add(batch_bytes)
-            .saturating_add(extra_bytes);
+        let next_mem_bytes = self.total_mem_bytes.saturating_add(batch_bytes);
+        let target_bytes = next_mem_bytes
+            .saturating_add(extra_bytes)
+            .max(reserved_floor);
 
         // Buffer in memory until `try_resize` actually hits the pool ceiling
         // (or buffered bytes reach 16 MiB while in spill mode) so spilled runs
         // write large coalesced partition files instead of 64 tiny files/batch.
         const SPILLED_FLUSH_CAP_BYTES: usize = 16 * 1024 * 1024;
-        let in_spill_mode = self.spilled || spill.is_some_and(SpillContext::is_spilled);
-        let mut should_spill = in_spill_mode
-            && self.total_mem_bytes.saturating_add(batch_bytes)
-                >= SPILLED_FLUSH_CAP_BYTES;
+        let in_spill_mode = self.spilled
+            || (check_global_spill_flag && spill.is_some_and(SpillContext::is_spilled));
+        let mut should_spill = in_spill_mode && next_mem_bytes >= SPILLED_FLUSH_CAP_BYTES;
         if !should_spill && let Err(err) = reservation.try_resize(target_bytes) {
             if spill.is_none() {
                 return Err(err);
@@ -225,10 +276,11 @@ impl RadixPartitionStore {
             let writers =
                 spill_ctx.get_or_init_partition_writers(num_parts, "MorselGroupBySpill");
             let prev_chunks = std::mem::take(&mut self.mem_chunks);
+            let reset_bytes = extra_bytes.max(reserved_floor);
             for (p, &(offset, len)) in ranges.iter().enumerate() {
                 if tx.is_closed() {
                     self.clear_mem_batches();
-                    reservation.resize(extra_bytes);
+                    reservation.resize(reset_bytes);
                     return Ok(());
                 }
                 let mut to_spill = Vec::new();
@@ -251,7 +303,7 @@ impl RadixPartitionStore {
             drop(prev_chunks);
             self.total_mem_bytes = 0;
             drop(permuted);
-            reservation.resize(extra_bytes);
+            reservation.resize(reset_bytes);
             return Ok(());
         }
 
@@ -416,14 +468,42 @@ pub(super) struct RadixFinalizeConfig<'a> {
 /// and sorted-run skew fallback).
 pub(super) async fn finalize_and_emit_radix<M: RadixGroupMerger>(
     merger: Arc<M>,
-    mut store: RadixPartitionStore,
+    store: RadixPartitionStore,
     input_reservation: MemoryReservation,
+    cfg: RadixFinalizeConfig<'_>,
+    tx: mpsc::Sender<RecordBatch>,
+) -> Result<()> {
+    let shared_res = Arc::new(Mutex::new(input_reservation));
+    let res = finalize_and_emit_radix_shared(
+        merger,
+        store,
+        Arc::clone(&shared_res),
+        false,
+        cfg,
+        tx,
+    )
+    .await;
+    drop(shared_res);
+    res
+}
+
+/// Variant of [`finalize_and_emit_radix`] that shares `input_reservation` with
+/// the caller (used by hierarchical `ROLLUP` so the next level can reuse the
+/// current level's reservation without registering an extra `FairSpillPool`
+/// consumer). When `defer_input_shrink` is `true`, `input_reservation` keeps
+/// its current-level floor during in-memory finalize and is shrunk to `0` if
+/// sequential spilled replay runs.
+pub(super) async fn finalize_and_emit_radix_shared<M: RadixGroupMerger>(
+    merger: Arc<M>,
+    mut store: RadixPartitionStore,
+    input_reservation: Arc<Mutex<MemoryReservation>>,
+    defer_input_shrink: bool,
     cfg: RadixFinalizeConfig<'_>,
     tx: mpsc::Sender<RecordBatch>,
 ) -> Result<()> {
     if tx.is_closed() || store.is_empty() {
         drop(store);
-        drop(input_reservation);
+        input_reservation.lock().resize(0);
         return Ok(());
     }
 
@@ -444,7 +524,7 @@ pub(super) async fn finalize_and_emit_radix<M: RadixGroupMerger>(
 
     if !any_spilled && non_empty == 0 {
         drop(mem_chunks);
-        drop(input_reservation);
+        input_reservation.lock().resize(0);
         return Ok(());
     }
 
@@ -485,7 +565,7 @@ pub(super) async fn finalize_and_emit_radix<M: RadixGroupMerger>(
             for (p, &has_mem) in part_non_empty.iter().enumerate() {
                 if tx.is_closed() {
                     drop(mem_chunks);
-                    drop(input_reservation);
+                    input_reservation.lock().resize(0);
                     return Ok(());
                 }
                 if has_mem {
@@ -506,7 +586,7 @@ pub(super) async fn finalize_and_emit_radix<M: RadixGroupMerger>(
                 }
             }
         }
-        drop(input_reservation);
+        input_reservation.lock().resize(0);
 
         for files in spill_files {
             if tx.is_closed() {
@@ -537,7 +617,6 @@ pub(super) async fn finalize_and_emit_radix<M: RadixGroupMerger>(
     let mem_chunks = Arc::new(mem_chunks);
     let part_non_empty = Arc::new(part_non_empty);
     let mem_part_bytes = Arc::new(mem_part_bytes);
-    let input_reservation = Arc::new(Mutex::new(input_reservation));
     let next_part = Arc::new(AtomicUsize::new(0));
     let worker_count = cfg.workers.min(non_empty).max(1);
     let mut tasks: JoinSet<Result<()>> = JoinSet::new();
@@ -613,7 +692,7 @@ pub(super) async fn finalize_and_emit_radix<M: RadixGroupMerger>(
                             Vec::new()
                         };
                         drop(part_batches);
-                        {
+                        if !defer_input_shrink {
                             let guard = input_res.lock();
                             let cur = guard.size();
                             guard.resize(cur.saturating_sub(est));
@@ -638,7 +717,7 @@ pub(super) async fn finalize_and_emit_radix<M: RadixGroupMerger>(
                 }
 
                 // Shrink static lease for this partition before emit.
-                {
+                if !defer_input_shrink {
                     let guard = input_res.lock();
                     let cur = guard.size();
                     guard.resize(cur.saturating_sub(est));

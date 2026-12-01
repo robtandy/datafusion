@@ -4417,3 +4417,126 @@ async fn hierarchical_rollup_merge_from_fair_spill_pool_sweep_parity() -> Result
 
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hierarchical_rollup_no_spurious_spill_under_fair_pool() -> Result<()> {
+    // High-cardinality 2-col and 4-col ROLLUP (~64K finest groups, ~8 MiB state)
+    // under a 32 MiB FairSpillPool with 4 workers where the equivalent general
+    // GROUPING SETS query spills nothing. Sharing the current level's reservation
+    // and pre-aggregating by the shorter prefix must keep hierarchical ROLLUP at
+    // spill_count == 0 with exact Stock parity.
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("g1", DataType::Int32, false),
+        Field::new("g2", DataType::Int32, false),
+        Field::new("g3", DataType::Int32, false),
+        Field::new("g4", DataType::Int32, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+
+    let mut parts: Vec<Vec<RecordBatch>> = vec![Vec::new(); 4];
+    for (p, part) in parts.iter_mut().enumerate() {
+        let mut g1s = Vec::with_capacity(20_000);
+        let mut g2s = Vec::with_capacity(20_000);
+        let mut g3s = Vec::with_capacity(20_000);
+        let mut g4s = Vec::with_capacity(20_000);
+        let mut vs = Vec::with_capacity(20_000);
+        for i in 0..20_000usize {
+            let idx = p * 20_000 + i;
+            let g1 = (idx % 2_000) as i32;
+            let g2 = ((idx / 2_000) % 32) as i32; // 64,000 distinct (g1, g2)
+            let g3 = (idx % 8) as i32;
+            let g4 = (idx % 4) as i32;
+            g1s.push(g1);
+            g2s.push(g2);
+            g3s.push(g3);
+            g4s.push(g4);
+            vs.push((idx as i64 % 100) + 1);
+        }
+        part.push(RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(g1s)),
+                Arc::new(Int32Array::from(g2s)),
+                Arc::new(Int32Array::from(g3s)),
+                Arc::new(Int32Array::from(g4s)),
+                Arc::new(Int64Array::from(vs)),
+            ],
+        )?);
+    }
+    let table = Arc::new(MemTable::try_new(Arc::clone(&schema), parts)?);
+
+    let stock = SessionContext::new_with_config(
+        SessionConfig::new()
+            .with_target_partitions(4)
+            .with_batch_size(4096),
+    );
+    stock.register_table("t", Arc::clone(&table) as _)?;
+
+    let run_with_fair_pool = |pool_bytes: usize, sql: &str| {
+        let table = Arc::clone(&table);
+        let sql = sql.to_owned();
+        async move {
+            let pool: Arc<dyn MemoryPool> = Arc::new(
+                datafusion::execution::memory_pool::FairSpillPool::new(pool_bytes),
+            );
+            let spill_dir = TempDir::new()?;
+            let runtime = RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::clone(&pool))
+                .with_temp_file_path(spill_dir.path())
+                .build_arc()?;
+            let mut cfg = SessionConfig::new()
+                .with_target_partitions(4)
+                .with_batch_size(4096);
+            cfg.options_mut().execution.morsel_mode =
+                datafusion::config::MorselMode::Required;
+            let state = SessionStateBuilder::new_with_default_features()
+                .with_config(cfg)
+                .with_runtime_env(runtime)
+                .with_query_planner(Arc::new(MorselQueryPlanner::new(
+                    NonZeroUsize::new(4).unwrap(),
+                )))
+                .build();
+            let native = SessionContext::new_with_state(state);
+            native.register_table("t", table as _)?;
+            let plan = physical(&native, &sql).await?;
+            let batches = collect(Arc::clone(&plan), native.task_ctx()).await?;
+            let spills = plan.metrics().and_then(|m| m.spill_count()).unwrap_or(0);
+            drop(plan);
+            assert_eq!(pool.reserved(), 0, "memory leak for {sql}");
+            Ok::<_, DataFusionError>((batches, spills))
+        }
+    };
+
+    // 24 MiB FairSpillPool: equivalent GROUPING SETS spills 0, so hierarchical
+    // ROLLUP (which buffers fewer total groups) must also spill 0.
+    let pool_bytes = 24 * 1024 * 1024;
+    let gs_sql = "SELECT g1, g2, GROUPING(g1, g2) AS gg, COUNT(*), SUM(v) \
+                  FROM t GROUP BY GROUPING SETS ((g1, g2), (g1), ())";
+    let rollup_2_sql = "SELECT g1, g2, GROUPING(g1, g2) AS gg, COUNT(*), SUM(v) \
+                        FROM t GROUP BY ROLLUP(g1, g2)";
+    let rollup_4_sql = "SELECT g1, g2, g3, g4, GROUPING(g1, g2, g3, g4) AS gg, COUNT(*), SUM(v) \
+         FROM t GROUP BY ROLLUP(g1, g2, g3, g4)";
+
+    let expected_2 = stock.sql(rollup_2_sql).await?.collect().await?;
+    let expected_4 = stock.sql(rollup_4_sql).await?.collect().await?;
+
+    let (gs_batches, gs_spills) = run_with_fair_pool(pool_bytes, gs_sql).await?;
+    assert_eq!(gs_spills, 0, "baseline GROUPING SETS should not spill");
+    assert_float_batch_parity(&expected_2, &gs_batches, 1e-11, gs_sql)?;
+
+    let (r2_batches, r2_spills) = run_with_fair_pool(pool_bytes, rollup_2_sql).await?;
+    assert_eq!(
+        r2_spills, 0,
+        "hierarchical ROLLUP(g1, g2) must not spuriously spill under FairSpillPool"
+    );
+    assert_float_batch_parity(&expected_2, &r2_batches, 1e-11, rollup_2_sql)?;
+
+    let (r4_batches, r4_spills) = run_with_fair_pool(pool_bytes, rollup_4_sql).await?;
+    assert_eq!(
+        r4_spills, 0,
+        "hierarchical 4-col ROLLUP must not spuriously spill under FairSpillPool"
+    );
+    assert_float_batch_parity(&expected_4, &r4_batches, 1e-11, rollup_4_sql)?;
+
+    Ok(())
+}
