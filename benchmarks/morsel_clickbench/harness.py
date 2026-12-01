@@ -19,6 +19,7 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import signal
 import stat
 import statistics
 import subprocess
@@ -1045,11 +1046,38 @@ def require_cold_cache(files: list[Path]) -> dict[str, int]:
     return pages
 
 
+# Fork-exec launcher executed under `python -S` (~5 MiB RSS) so Linux
+# `exec_mmap()` copies the tiny launcher's hiwater_rss instead of the parent
+# harness's lifetime peak RSS (which CPython >=3.10's vfork/posix_spawn inherits).
+_RUSAGE_LAUNCHER = (
+    "import os, sys\n"
+    "fd = int(sys.argv[1])\n"
+    "cmd = sys.argv[2:]\n"
+    "pid = os.fork()\n"
+    "if pid == 0:\n"
+    "    os.close(fd)\n"
+    "    try:\n"
+    "        os.execvp(cmd[0], cmd)\n"
+    "    except OSError as err:\n"
+    "        os.write(2, f'execvp failed for {cmd[0]!r}: {err}\\n'.encode())\n"
+    "        os._exit(127)\n"
+    "_, status, ru = os.wait4(pid, 0)\n"
+    "rc = os.waitstatus_to_exitcode(status)\n"
+    "unit = 1 if sys.platform == 'darwin' else 1024\n"
+    "msg = f'{int(ru.ru_maxrss * unit)} {ru.ru_utime + ru.ru_stime:.9f} {rc}\\n'.encode()\n"
+    "view = memoryview(msg)\n"
+    "while view:\n"
+    "    view = view[os.write(fd, view):]\n"
+    "os.close(fd)\n"
+    "os._exit(rc if rc >= 0 else 128 - rc)\n"
+)
+
+
 def _run_subprocess_rusage(
-    cmd: list[str], *, timeout: int
+    cmd: list[str], *, timeout: int | float
 ) -> tuple[subprocess.CompletedProcess, int | None, float | None]:
-    """Run a child command and collect its exact OS peak RSS and process CPU via wait4."""
-    if not hasattr(os, "wait4"):
+    """Run a child command via a minimal fork/wait4 launcher for accurate peak RSS & CPU."""
+    if not (hasattr(os, "wait4") and hasattr(os, "fork") and hasattr(os, "pipe")):
         res = subprocess.run(
             cmd,
             stdout=subprocess.PIPE,
@@ -1058,10 +1086,25 @@ def _run_subprocess_rusage(
         )
         return res, None, None
 
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    r_fd, w_fd = os.pipe()
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-S", "-c", _RUSAGE_LAUNCHER, str(w_fd), *cmd],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            pass_fds=(w_fd,),
+            start_new_session=True,
+        )
+    except Exception:
+        os.close(r_fd)
+        os.close(w_fd)
+        raise
+    os.close(w_fd)
+
     assert proc.stdout is not None and proc.stderr is not None
     out_chunks: list[bytes] = []
     err_chunks: list[bytes] = []
+    ru_chunks: list[bytes] = []
 
     def _drain(stream, dst: list[bytes]):
         try:
@@ -1069,29 +1112,48 @@ def _run_subprocess_rusage(
         finally:
             stream.close()
 
+    ru_stream = os.fdopen(r_fd, "rb")
     t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks), daemon=True)
     t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks), daemon=True)
+    t_ru = threading.Thread(target=_drain, args=(ru_stream, ru_chunks), daemon=True)
     t_out.start()
     t_err.start()
+    t_ru.start()
 
     deadline = time.monotonic() + timeout
     timed_out = False
-    while t_out.is_alive() or t_err.is_alive():
+    while t_out.is_alive() or t_err.is_alive() or t_ru.is_alive():
         rem = deadline - time.monotonic()
         if rem <= 0:
             timed_out = True
-            proc.kill()
             break
-        t_out.join(min(0.05, rem))
+        for thread in (t_out, t_err, t_ru):
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                timed_out = True
+                break
+            if thread.is_alive():
+                thread.join(min(0.02, rem))
+
+    if not timed_out:
         rem = deadline - time.monotonic()
-        if rem > 0 and t_err.is_alive():
-            t_err.join(min(0.05, rem))
+        try:
+            proc.wait(timeout=max(0.0, rem))
+        except subprocess.TimeoutExpired:
+            timed_out = True
 
     if timed_out:
+        try:
+            if hasattr(os, "killpg"):
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                os.kill(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
         t_out.join(timeout=5)
         t_err.join(timeout=5)
-        _, status, _ = os.wait4(proc.pid, 0)
-        proc.returncode = os.waitstatus_to_exitcode(status)
+        t_ru.join(timeout=5)
+        proc.wait()
         raise subprocess.TimeoutExpired(
             cmd,
             timeout,
@@ -1099,29 +1161,16 @@ def _run_subprocess_rusage(
             stderr=b"".join(err_chunks),
         )
 
-    rusage = None
-    status = 0
-    while True:
-        pid, status, rusage = os.wait4(proc.pid, os.WNOHANG)
-        if pid != 0:
-            break
-        if time.monotonic() >= deadline:
-            proc.kill()
-            _, status, _ = os.wait4(proc.pid, 0)
-            proc.returncode = os.waitstatus_to_exitcode(status)
-            raise subprocess.TimeoutExpired(
-                cmd,
-                timeout,
-                output=b"".join(out_chunks),
-                stderr=b"".join(err_chunks),
-            )
-        time.sleep(0.002)
-
-    rc = os.waitstatus_to_exitcode(status)
-    proc.returncode = rc
-    rss_unit = 1 if platform.system() == "Darwin" else 1024
-    peak_rss_bytes = int(rusage.ru_maxrss * rss_unit) if rusage is not None else None
-    proc_cpu = float(rusage.ru_utime + rusage.ru_stime) if rusage is not None else None
+    peak_rss_bytes: int | None = None
+    proc_cpu: float | None = None
+    rc = proc.returncode if proc.returncode is not None else 0
+    raw_ru = b"".join(ru_chunks).decode(errors="replace").strip()
+    if raw_ru:
+        parts = raw_ru.split()
+        if len(parts) == 3:
+            peak_rss_bytes = int(parts[0])
+            proc_cpu = float(parts[1])
+            rc = int(parts[2])
     return (
         subprocess.CompletedProcess(
             cmd, rc, b"".join(out_chunks), b"".join(err_chunks)

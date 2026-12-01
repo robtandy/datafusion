@@ -509,16 +509,67 @@ class ClickBenchUnitTests(unittest.TestCase):
         self.assertNotIn("OFFSET", strip_order_limit(QUERIES["q38"].sql))
 
     def test_run_subprocess_rusage_reports_rss_and_cpu(self):
+        if not (hasattr(os, "wait4") and hasattr(os, "fork")):
+            self.skipTest("requires POSIX wait4 and fork")
+
+        # 1. Inflating the parent's RSS must NOT bleed into a trivial child's peak_rss_bytes
+        # (regression for Linux vfork/exec_mmap inheriting parent hiwater_rss).
+        harness_dir = str(Path(__file__).resolve().parent)
+        trivial_cmd = (
+            ["/bin/true"]
+            if Path("/bin/true").is_file()
+            else [sys.executable, "-S", "-c", ""]
+        )
+        parent_probe = (
+            "import json, sys\n"
+            f"sys.path.insert(0, {harness_dir!r})\n"
+            "import harness\n"
+            "buf = bytearray(128 * 1024 * 1024)\n"
+            "buf[::4096] = bytes(len(buf[::4096]))\n"
+            f"res, rss, cpu = harness._run_subprocess_rusage({trivial_cmd!r}, timeout=15)\n"
+            "assert res.returncode == 0, res\n"
+            "print(json.dumps({'rss': rss, 'cpu': cpu, 'keep': buf[0]}))\n"
+        )
+        probe = subprocess.run(
+            [sys.executable, "-B", "-c", parent_probe],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+        payload = json.loads(probe.stdout)
+        self.assertIsNotNone(payload["rss"])
+        self.assertGreater(payload["rss"], 0)
+        self.assertLess(payload["rss"], 32 * 1024 * 1024)
+        self.assertIsNotNone(payload["cpu"])
+        self.assertGreaterEqual(payload["cpu"], 0.0)
+
+        # 2. A child touching 64 MiB must report peak_rss_bytes >= 64 MiB.
+        alloc_bytes = 64 * 1024 * 1024
         res, peak_rss, proc_cpu = _run_subprocess_rusage(
-            [sys.executable, "-c", "print('ok')"], timeout=15
+            [
+                sys.executable,
+                "-S",
+                "-c",
+                f"b = bytearray({alloc_bytes}); b[::4096] = bytes(len(b[::4096])); print('ok')",
+            ],
+            timeout=15,
         )
         self.assertEqual(res.returncode, 0)
         self.assertEqual(res.stdout.strip(), b"ok")
-        if hasattr(os, "wait4"):
-            self.assertIsNotNone(peak_rss)
-            self.assertGreater(peak_rss, 0)
-            self.assertIsNotNone(proc_cpu)
-            self.assertGreaterEqual(proc_cpu, 0.0)
+        self.assertIsNotNone(peak_rss)
+        self.assertGreaterEqual(peak_rss, alloc_bytes)
+        self.assertIsNotNone(proc_cpu)
+        self.assertGreaterEqual(proc_cpu, 0.0)
+
+    def test_run_subprocess_rusage_timeout_does_not_raise_child_process_error(self):
+        if not (hasattr(os, "wait4") and hasattr(os, "fork")):
+            self.skipTest("requires POSIX wait4 and fork")
+        # Background grandchild keeps stdout open after shell prints "hi"; must raise
+        # TimeoutExpired cleanly (never ChildProcessError from premature reaping).
+        with self.assertRaises(subprocess.TimeoutExpired):
+            _run_subprocess_rusage(["/bin/sh", "-c", "sleep 5 & echo hi"], timeout=0.5)
 
     def test_rejection_grouping(self):
         rejections = {

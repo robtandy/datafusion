@@ -52,11 +52,11 @@ All prior 20-file scorecards (`README.md` `#230` baseline and
     `491.6 ms` (**`0.82×`**), `stock_default` `505.1 ms` (**`0.80×`**), and
     `duckdb_default` `547.4 ms` (**`0.74×`**, `1.36×` faster).
   - **Pairwise query wins (8c):** `morsel_pushdown` beats **`stock_pushdown`**
-    on **`33 / 43`**, **`stock_default`** on **`32 / 43`** (plus 1 tie on `q6`
-    at `54.1 ms`), **DuckDB `2.0.1`** on **`22 / 43`**, and **ClickHouse
-    `26.11.5.8`** on **`7 / 43`** (`q0`, `q6`, `q17`, `q21`, `q23`, `q25`,
-    `q32`), winning **`5 / 43`** outright #1 fastest (`q6`, `q17`, `q21`, `q23`,
-    `q25`).
+    on **`33 / 43`**, **`stock_default`** on **`31 / 43`** (plus 1 tie on `q6`
+    at `54.1 ms`; `54.098` vs. `54.102 ms` raw), **DuckDB `2.0.1`** on
+    **`22 / 43`**, and **ClickHouse `26.11.5.8`** on **`7 / 43`** (`q0`, `q6`,
+    `q17`, `q21`, `q23`, `q25`, `q32`), winning **`5 / 43`** outright #1 fastest
+    (`q6`, `q17`, `q21`, `q23`, `q25`).
 - **16 Cores (`--threads 16`) — Morsel DataFusion completes all 43 official
   100M-row queries in `32.15 s` Total Sum (`1.55×` total / `1.60×` exec-only
   8c→16c speedup; `79.9%` exec parallel efficiency), stays #1 on 43/43 Exec-Only
@@ -124,7 +124,8 @@ All prior 20-file scorecards (`README.md` `#230` baseline and
 | Stock DataFusion (`stock_default`, `off`)         |   16c |       427.3 ms |     40,248.8 ms |      224.6 ms |               333.7 ms |       37,804.8 |       450.81 |     853 MiB / 8.86 GiB |                   1.01× / 1.10× |                   1.25× / 1.18× |                       1.50× / 1.76× |                 1.63× / 1.67× |
 
 _Process-level total CPU (`wait4` `ru_utime + ru_stime`, including startup and
-registration) summed across 43 queries: **8c:** `clickhouse_default` `276.47 s`,
+registration; DuckDB arm includes its Python/PyArrow `_duckdb-exec` host
+process) summed across 43 queries: **8c:** `clickhouse_default` `276.47 s`,
 `morsel_pushdown` `330.25 s`, `stock_pushdown` `392.32 s`, `stock_default`
 `451.49 s`, `duckdb_default` `504.26 s`; **16c:** `clickhouse_default`
 `297.25 s`, `morsel_pushdown` `347.82 s`, `stock_pushdown` `403.86 s`,
@@ -214,7 +215,7 @@ py="$work/venv/bin/python"
 ch="$HOME/.cache/morsel-clickbench/bin/clickhouse"
 data_dir="$HOME/.cache/morsel-clickbench/hits_partitioned"
 
-# 2. Run all 13/13 morsel_clickbench unit + 50K-row 43-query 4-way smoke tests.
+# 2. Run all 14/14 morsel_clickbench unit + 50K-row 43-query 4-way smoke tests.
 MORSEL_CLICKBENCH_RUNNER="$runner" MORSEL_CLICKBENCH_CLICKHOUSE="$ch" \
   timeout 300s "$py" -B -m unittest discover -s benchmarks/morsel_clickbench -v
 
@@ -239,6 +240,28 @@ timeout --kill-after=15s 3600s "$py" -B benchmarks/morsel_clickbench/harness.py 
   --threads 16 --timeout 300 --cache warm --warmups 1 --repeats 3 --skip-parity \
   > "$work/clickbench_100m_16c_warm.jsonl"
 vmstat -y 1 3
+
+# 6. Post-hoc check: verify every trial's output_rows matches verify_100m.json
+#    and confirm 100% mincore residency (0 drops) across all 1,290 trials.
+"$py" -B -c "
+import json
+from pathlib import Path
+work = Path('$work')
+expected = {q: info['rows'] for q, info in json.loads((work / 'verify_100m.json').read_text())['queries'].items()}
+total_trials = 0
+for name in ('clickbench_100m_8c_warm.jsonl', 'clickbench_100m_16c_warm.jsonl'):
+    for line in (work / name).read_text().splitlines()[1:]:
+        t = json.loads(line)
+        if t.get('record_type') != 'trial':
+            continue
+        total_trials += 1
+        assert t['output_rows'] == expected[t['case']], (name, t['case'], t['arm'], t['output_rows'], expected[t['case']])
+        for k in ('cache_pages_before', 'cache_pages_after'):
+            cp = t[k]
+            assert cp['resident'] == cp['total'] == 3598114, (name, t['case'], t['arm'], k, cp)
+assert total_trials == 1290, total_trials
+print(f'Verified {total_trials}/1290 trials: 0 output_rows mismatches, 0 mincore drops')
+"
 
 "$py" -B benchmarks/morsel_clickbench/harness.py summarize "$work/clickbench_100m_8c_warm.jsonl"
 "$py" -B benchmarks/morsel_clickbench/harness.py summarize "$work/clickbench_100m_16c_warm.jsonl"
@@ -448,7 +471,16 @@ Key 5× data-scaling observations:
 ### 5.1 Peak RSS Across All 5 Arms (Top 12 Memory-Intensive Queries at 100M Rows)
 
 OS-measured child process peak RSS (`wait4` `ru_maxrss`, median of 3 measured
-repeats, in GiB):
+repeats, in GiB). Note two measurement caveats: (1) the 8c and 16c JSONLs were
+collected prior to switching `_run_subprocess_rusage` to its isolated
+`python -S` `fork`+`execvp`+`wait4` launcher, so Linux `vfork`/`exec_mmap`
+imposed a harness-inherited floor of `F = 129.6 MiB` (`135,933,952` bytes) at
+8c and `130.1 MiB` (`136,421,376` bytes) at 16c on tiny metadata/scan queries;
+every published value below (`>= 199 MiB` on `q17`, `>= 472 MiB` across all
+43-query medians, and `>= 6.56 GiB` across all 43-query maxima) is strictly
+above `F` (spot-checked `q17` Morsel 8c with the fixed fork launcher = `196.5
+MiB`), and (2) `duckdb_default` peak RSS (and `process_cpu_seconds`) includes
+its Python/PyArrow `_duckdb-exec` host process:
 
 | Query           |    Morsel 8c | Stock-Def 8c | Stock-PD 8c | DuckDB 8c | ClickHouse 8c |  Morsel 16c | Stock-Def 16c | Stock-PD 16c |   DuckDB 16c | ClickHouse 16c |
 | --------------- | -----------: | -----------: | ----------: | --------: | ------------: | ----------: | ------------: | -----------: | -----------: | -------------: |
@@ -495,8 +527,9 @@ repeats, in GiB):
 ## 6. Remaining Gap Analysis vs. ClickHouse on 100M-Row Total Sum
 
 Excluding `q28` (`REGEXP_REPLACE`) alone cuts the 8c sum gap to ClickHouse by
-`30.7%` (and `24.0%` at 16c); the top 8 long-tail queries explain over `91%` of
-the total sum difference at both core counts:
+`30.7%` (and `24.0%` at 16c); the top 8 long-tail queries explain **`91.7%`**
+(`12,566.6 / 13,703.9 ms`) of the total sum difference at 8c and **`83.5%`**
+(`7,760.2 / 9,291.1 ms`) at 16c:
 
 | Query | 8c Morsel (ms) | 8c ClickHouse (ms) | 8c Delta (% of Gap) | 16c Morsel (ms) | 16c ClickHouse (ms) | 16c Delta (% of Gap) | Primary Bottleneck                                                              |
 | ----- | -------------: | -----------------: | ------------------: | --------------: | ------------------: | -------------------: | ------------------------------------------------------------------------------- |
@@ -527,5 +560,5 @@ are **`q23`** (`−1,210.3 ms`, `0.22×` at 8c; `−694.7 ms`, `0.28×` at 16c),
 - **`mincore` warm-cache residency:** `3,598,114 / 3,598,114` (100.000%) 4 KiB
   pages resident before and after all `1,290 / 1,290` measured trials (`0`
   drops).
-- **Unit & smoke test suite:** `13 / 13` tests in
+- **Unit & smoke test suite:** `14 / 14` tests in
   `benchmarks/morsel_clickbench/test_harness.py` passed.
