@@ -5402,6 +5402,43 @@ impl GroupedState {
         self.maybe_flush_preagg(tx)
     }
 
+    fn push_partial_arrays_to_radix(
+        &mut self,
+        group_arrays: &[ArrayRef],
+        state_arrays: &[Vec<ArrayRef>],
+        offset: usize,
+        len: usize,
+        tx: &mpsc::Sender<RecordBatch>,
+    ) -> Result<()> {
+        if len == 0 || tx.is_closed() {
+            return Ok(());
+        }
+        let key_slices: Vec<ArrayRef> = group_arrays
+            .iter()
+            .map(|array| array.slice(offset, len))
+            .collect();
+        hash_group_columns(&key_slices, self.has_float_keys, &mut self.hash_buf)?;
+        let mut cols = Vec::with_capacity(self.partial_schema.fields().len());
+        cols.extend(key_slices);
+        for states in state_arrays {
+            for array in states {
+                cols.push(array.slice(offset, len));
+            }
+        }
+        let batch = RecordBatch::try_new(Arc::clone(&self.partial_schema), cols)?;
+        let radix = self
+            .radix
+            .get_or_insert_with(RadixPartitionStore::new_default);
+        radix.push_partial_batch(
+            batch,
+            &self.hash_buf,
+            self.table_tracked_bytes,
+            &self.reservation,
+            self.spill.as_ref(),
+            tx,
+        )
+    }
+
     async fn merge_from(
         &mut self,
         mut other: Self,
@@ -5409,6 +5446,8 @@ impl GroupedState {
     ) -> Result<bool> {
         if self.radix.is_some()
             || other.radix.is_some()
+            || self.spill.as_ref().is_some_and(SpillContext::is_spilled)
+            || other.spill.as_ref().is_some_and(SpillContext::is_spilled)
             || self
                 .group_values
                 .len()
@@ -5457,7 +5496,23 @@ impl GroupedState {
         );
         let emitted_reservation = other.reservation.new_empty();
         drop(other);
-        emitted_reservation.try_grow(emitted_bytes)?;
+        if let Err(err) = emitted_reservation.try_grow(emitted_bytes) {
+            if matches!(err, DataFusionError::ResourcesExhausted(_))
+                && self.spill.is_some()
+            {
+                drop(emitted_reservation);
+                self.spill_on_oom(tx)?;
+                self.push_partial_arrays_to_radix(
+                    &group_arrays,
+                    &state_arrays,
+                    0,
+                    total_other,
+                    tx,
+                )?;
+                return Ok(!tx.is_closed());
+            }
+            return Err(err);
+        }
 
         let cs_full_arr = self
             .count_star_idx
@@ -5502,7 +5557,26 @@ impl GroupedState {
                     same_as_cs,
                 )?;
             }
-            self.update_reservation()?;
+            if let Err(err) = self.update_reservation() {
+                if matches!(err, DataFusionError::ResourcesExhausted(_))
+                    && self.spill.is_some()
+                {
+                    drop(emitted_reservation);
+                    self.spill_on_oom(tx)?;
+                    let next_off = offset + len;
+                    if next_off < total_other {
+                        self.push_partial_arrays_to_radix(
+                            &group_arrays,
+                            &state_arrays,
+                            next_off,
+                            total_other - next_off,
+                            tx,
+                        )?;
+                    }
+                    return Ok(!tx.is_closed());
+                }
+                return Err(err);
+            }
 
             offset += len;
             if offset < total_other {
@@ -8817,6 +8891,13 @@ async fn emit_hierarchical_rollup(
         drain_fast_groups_state(&mut state.accumulators, plan.count_star_idx)?;
     drop(state.group_values);
     drop(state.accumulators);
+    let cur_bytes = arrays_memory_size(&cur_keys).saturating_add(
+        cur_states
+            .iter()
+            .map(|states| arrays_memory_size(states))
+            .fold(0usize, usize::saturating_add),
+    );
+    reservation.resize(cur_bytes.min(reservation.size()));
 
     for level in (1..=d).rev() {
         if tx.is_closed() {

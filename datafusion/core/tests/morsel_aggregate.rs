@@ -4311,3 +4311,109 @@ async fn hierarchical_rollup_4col_high_card_radix_and_tight_spill_parity() -> Re
 
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hierarchical_rollup_merge_from_fair_spill_pool_sweep_parity() -> Result<()> {
+    // Reproduces the exact merge_from in-memory OOM hazard:
+    // 8,000 rows across 4 workers whose combined finest-level group count
+    // (~3,000..5,300) stays near/under RADIX_TRANSITION_GROUPS so worker states
+    // merge via `GroupedState::merge_from` under a tight FairSpillPool (0.9..1.8 MiB).
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("x", DataType::Int32, true),
+        Field::new("d", DataType::Utf8, true),
+        Field::new("a", DataType::Utf8, true),
+        Field::new("v", DataType::Int64, true),
+        Field::new("f", DataType::Float64, true),
+    ]));
+
+    let mut parts: Vec<Vec<RecordBatch>> = vec![Vec::new(); 4];
+    for (p, part) in parts.iter_mut().enumerate() {
+        let mut xs = Vec::with_capacity(2_000);
+        let mut ds = Vec::with_capacity(2_000);
+        let mut as_ = Vec::with_capacity(2_000);
+        let mut vs = Vec::with_capacity(2_000);
+        let mut fs = Vec::with_capacity(2_000);
+        for i in 0..2_000usize {
+            let idx = p * 2_000 + i;
+            // ~5,300 distinct (x, d) pairs across 8,000 rows, ~1,600 per worker
+            // (< RADIX_TRANSITION_GROUPS = 4,096 per worker, and < 4,096 on pairwise merge).
+            let key = idx % 3_500;
+            xs.push((key % 17 != 0).then_some((key % 131) as i32));
+            ds.push(
+                (key % 19 != 0).then(|| format!("desc_{key:05}_padding_bytes_01234")),
+            );
+            as_.push((key % 11 != 0).then(|| format!("attr_{:03}", key % 23)));
+            vs.push(Some((idx as i64 % 97) - 30));
+            fs.push(Some(((idx % 43) as f64) * 0.25));
+        }
+        part.push(RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(xs)),
+                Arc::new(StringArray::from(ds)),
+                Arc::new(StringArray::from(as_)),
+                Arc::new(Int64Array::from(vs)),
+                Arc::new(Float64Array::from(fs)),
+            ],
+        )?);
+    }
+    let table = Arc::new(MemTable::try_new(Arc::clone(&schema), parts)?);
+
+    let stock = SessionContext::new_with_config(
+        SessionConfig::new()
+            .with_target_partitions(4)
+            .with_batch_size(1024),
+    );
+    stock.register_table("t", Arc::clone(&table) as _)?;
+
+    let queries = [
+        "SELECT x, d, GROUPING(x, d) AS gg, COUNT(*), SUM(v), AVG(f) FROM t GROUP BY ROLLUP(x, d)",
+        "SELECT d, x, a, GROUPING(d, x, a) AS gg, COUNT(*), SUM(v), AVG(f) FROM t GROUP BY ROLLUP(d, x, a)",
+    ];
+
+    for sql in queries {
+        let expected = stock.sql(sql).await?.collect().await?;
+        for pool_kib in [896usize, 1024, 1152, 1280, 1408, 1536, 1792] {
+            let pool: Arc<dyn MemoryPool> = Arc::new(
+                datafusion::execution::memory_pool::FairSpillPool::new(pool_kib * 1024),
+            );
+            let spill_dir = TempDir::new()?;
+            let runtime = RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::clone(&pool))
+                .with_temp_file_path(spill_dir.path())
+                .build_arc()?;
+            let mut cfg = SessionConfig::new()
+                .with_target_partitions(4)
+                .with_batch_size(1024);
+            cfg.options_mut().execution.morsel_mode =
+                datafusion::config::MorselMode::Required;
+            cfg.options_mut().execution.sort_spill_reservation_bytes = 32 * 1024;
+            let state = SessionStateBuilder::new_with_default_features()
+                .with_config(cfg)
+                .with_runtime_env(runtime)
+                .with_query_planner(Arc::new(MorselQueryPlanner::new(
+                    NonZeroUsize::new(4).unwrap(),
+                )))
+                .build();
+            let native = SessionContext::new_with_state(state);
+            native.register_table("t", Arc::clone(&table) as _)?;
+
+            let plan = physical(&native, sql).await?;
+            let actual = collect(Arc::clone(&plan), native.task_ctx()).await?;
+            drop(plan);
+            assert_eq!(
+                pool.reserved(),
+                0,
+                "pool_kib={pool_kib}: memory leak for {sql}"
+            );
+            assert_float_batch_parity(
+                &expected,
+                &actual,
+                1e-11,
+                &format!("pool_kib={pool_kib}: {sql}"),
+            )?;
+        }
+    }
+
+    Ok(())
+}
