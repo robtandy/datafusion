@@ -1682,14 +1682,27 @@ impl WindowState {
         }
         if let Some(mut local) = self.local_top_n.take() {
             if !local.bypassed {
-                // On the initial adaptive probe batch for partitioned Top-N,
-                // probe only a small prefix first so high-cardinality / low-prune
-                // inputs bypass without allocating heaps for the full 8K batch.
-                if local.is_partitioned()
-                    && local.rows_seen < LOCAL_TOPK_ADAPTIVE_MIN_ROWS
-                    && num_rows > LOCAL_TOPK_ADAPTIVE_MIN_ROWS
+                let can_bypass = local.is_partitioned()
+                    || local.top_n.kind != WindowTopNKind::RowNumber;
+                let bypass_min_rows = if local.is_partitioned() {
+                    LOCAL_TOPK_ADAPTIVE_MIN_ROWS
+                } else {
+                    local
+                        .top_n
+                        .limit
+                        .saturating_mul(4)
+                        .max(LOCAL_TOPK_ADAPTIVE_MIN_ROWS)
+                };
+
+                // On the initial adaptive probe batch, probe only a small prefix
+                // first so low-prune inputs (many small partitions or heavy-tie
+                // unpartitioned RANK/DENSE_RANK) bypass without allocating heaps
+                // for the full 8K batch.
+                if can_bypass
+                    && local.rows_seen < bypass_min_rows
+                    && local.rows_seen.saturating_add(num_rows) > bypass_min_rows
                 {
-                    let probe_len = LOCAL_TOPK_ADAPTIVE_MIN_ROWS - local.rows_seen;
+                    let probe_len = bypass_min_rows - local.rows_seen;
                     let prefix = batch.slice(0, probe_len);
                     let rest = batch.slice(probe_len, num_rows - probe_len);
                     let res = local.push_batch(&self.inner, prefix);
@@ -1718,10 +1731,15 @@ impl WindowState {
                     }
                 }
 
-                // Compact dead evicted rows before checking memory ceiling so
-                // streaming Top-K stays tiny in RAM.
-                if (local.stored_rows > local.live_rows.saturating_mul(4).max(4_096)
-                    || local.kept_batches.len() >= 32)
+                // Compact dead evicted rows only when meaningful dead space has
+                // accumulated; never compact when nearly all stored rows are live
+                // (e.g., heavy ties).
+                let has_significant_dead_rows = local.stored_rows
+                    > local.live_rows.saturating_mul(2).max(4_096)
+                    || (local.kept_batches.len() >= 32
+                        && local.stored_rows
+                            > local.live_rows.saturating_add(local.live_rows / 4));
+                if has_significant_dead_rows
                     && let Err(err) = local.compact_in_place(&self.inner.input_schema)
                 {
                     self.local_top_n = Some(local);
@@ -1742,8 +1760,8 @@ impl WindowState {
                     false
                 };
 
-                let should_bypass = local.is_partitioned()
-                    && local.rows_seen >= LOCAL_TOPK_ADAPTIVE_MIN_ROWS
+                let should_bypass = can_bypass
+                    && local.rows_seen >= bypass_min_rows
                     && local.rows_pruned.saturating_mul(2) < local.rows_seen;
                 let too_big = local.is_partitioned()
                     && (local.groups.len() >= LOCAL_TOPK_MAX_GROUPS
@@ -2384,6 +2402,7 @@ fn build_top_n_groups(
     let mut kept_rows = 0usize;
     let mut total_batch_bytes = 0usize;
     let probe_at = (total_rows / 16).clamp(256, 512);
+    let unpart_probe_at = top_n.limit.saturating_mul(4).clamp(1_024, 4_096);
 
     for (b_idx, batch) in batches.iter().enumerate() {
         if tx.is_closed() {
@@ -2423,10 +2442,10 @@ fn build_top_n_groups(
             }
             total_in += 1;
 
-            // Adaptive finalize cost guard for partitioned Top-N: check at
-            // `probe_at` and periodically thereafter so low-pruning partitions
-            // (small groups, large K, or heavy ties) abort early into the fast
-            // vectorized `lexsort_to_indices` path.
+            // Adaptive finalize cost guard: abort early into the fast vectorized
+            // `lexsort_to_indices` path when pruning is too low (small groups,
+            // large K, or heavy ties on either partitioned or unpartitioned
+            // `RANK`/`DENSE_RANK`).
             if partitioned
                 && total_in >= probe_at
                 && total_in < total_rows
@@ -2448,6 +2467,18 @@ fn build_top_n_groups(
                     reservation.resize(base_res_bytes);
                     return Ok(TopNBuildOutcome::FallbackToSort);
                 }
+            } else if !partitioned
+                && top_n.kind != WindowTopNKind::RowNumber
+                && total_in >= unpart_probe_at
+                && total_in < total_rows
+                && (total_in == unpart_probe_at || total_in.is_multiple_of(1_024))
+                && kept_rows.saturating_mul(2) >= total_in
+            {
+                drop(part_rows);
+                drop(order_rows);
+                drop(groups);
+                reservation.resize(base_res_bytes);
+                return Ok(TopNBuildOutcome::FallbackToSort);
             }
         }
         drop(part_rows);

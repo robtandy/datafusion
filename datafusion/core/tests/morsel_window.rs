@@ -1690,6 +1690,12 @@ async fn morsel_window_top_n_low_pruning_fallback_parity() -> Result<()> {
         "SELECT o, id, rk FROM ( \
             SELECT o, id, RANK() OVER (ORDER BY o ASC NULLS FIRST) AS rk FROM t \
          ) s WHERE rk <= 5000",
+        "SELECT id, rk FROM ( \
+            SELECT id, RANK() OVER (ORDER BY (id * 0) ASC) AS rk FROM t \
+         ) s WHERE rk <= 1",
+        "SELECT id, dr FROM ( \
+            SELECT id, DENSE_RANK() OVER (ORDER BY (id % 2) ASC) AS dr FROM t \
+         ) s WHERE dr <= 2",
     ] {
         assert_window_parity(&stock, &morsel, sql, false).await?;
     }
