@@ -30,9 +30,8 @@ Verification of two general-purpose analytical execution optimizations in
 2. **Hierarchical `ROLLUP` aggregation (`GroupingSet::Rollup(g_1, ..., g_d)`):**
    - Whenever all aggregate functions in a `ROLLUP` are decomposable/mergeable
      via constant-size partial states (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`,
-     `BIT_*`, `BOOL_*`, `STDDEV*`, `VAR*`, `COVAR*`, `CORR`, or zero
-     aggregates; excluding `COUNT(DISTINCT)`, `MEDIAN`, `CUBE`, and general
-     `GROUPING SETS` which cleanly keep the general path):
+     `STDDEV*`, `VAR*`, or zero aggregates; excluding `COUNT(DISTINCT)`,
+     `CUBE`, and general `GROUPING SETS` which cleanly keep the general path):
      - Aggregates raw input rows **once** into the finest grouping level
        `(g_1, ..., g_d)` (without carrying `__grouping_id` in the ingest key).
      - During finalization, hierarchically rolls up each coarser level

@@ -1519,5 +1519,104 @@ async fn morsel_window_top_n_reduced_memory_and_tight_spill_parity() -> Result<(
         assert_eq!(spill_pool.reserved(), 0, "{label}: reservation leak");
     }
 
+    // Unpartitioned Top-N with K = 3,000 (~360 KiB output from ~5 MiB input)
+    // under a tight 3 MiB FairSpillPool.
+    let large_k_sql = "SELECT p, o, id, pad, rn FROM ( \
+                           SELECT p, o, id, pad, ROW_NUMBER() OVER (ORDER BY o ASC, id ASC) AS rn \
+                           FROM t \
+                       ) s WHERE rn <= 3000";
+    let expected_large_k = to_rows(
+        &collect(physical(&stock, large_k_sql).await?, stock.task_ctx()).await?,
+        true,
+    )?;
+    assert_eq!(expected_large_k.len(), 3_000);
+    let fair_3mb: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(3 * 1024 * 1024));
+    let morsel_3mb = morsel_context_with_runtime(
+        4,
+        1_024,
+        Arc::clone(&fair_3mb),
+        DiskManagerMode::OsTmpDirectory,
+    )?;
+    morsel_3mb.register_table("t", Arc::clone(&table) as _)?;
+    let plan_3mb = physical(&morsel_3mb, large_k_sql).await?;
+    let actual_3mb = to_rows(
+        &collect(Arc::clone(&plan_3mb), morsel_3mb.task_ctx()).await?,
+        true,
+    )?;
+    assert_eq!(actual_3mb, expected_large_k);
+    drop(plan_3mb);
+    assert_eq!(fair_3mb.reserved(), 0);
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn morsel_window_top_n_zero_column_input_parity() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, false)]));
+
+    // 4 partitions x 16 tiny batches (2 rows each -> 128 rows total) so that
+    // projection pruning produces zero-column input batches into WindowSink and
+    // exercises multi-batch local compaction/drain and finalize gather_coords.
+    let mut parts: Vec<Vec<RecordBatch>> = vec![Vec::new(); 4];
+    for p in 0..4usize {
+        for b in 0..16usize {
+            let base = (p * 16 + b) as i32 * 2;
+            parts[p].push(RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(Int32Array::from(vec![base, base + 1]))],
+            )?);
+        }
+    }
+    let table = Arc::new(MemTable::try_new(Arc::clone(&schema), parts)?);
+
+    let stock = stock_context(4, 8);
+    stock.register_table("t", Arc::clone(&table) as _)?;
+
+    let queries: &[(&str, &str)] = &[
+        (
+            "SELECT rn FROM (SELECT ROW_NUMBER() OVER () rn FROM t) WHERE rn <= 5",
+            "top_n=row_number(5)",
+        ),
+        (
+            "SELECT ROW_NUMBER() OVER () AS rn FROM t QUALIFY rn <= 3",
+            "top_n=row_number(3)",
+        ),
+        (
+            "SELECT COUNT(*) FROM (SELECT ROW_NUMBER() OVER () rn FROM t) WHERE rn <= 5",
+            "top_n=row_number(5)",
+        ),
+        // Larger K crossing many batches across all 4 workers (triggers local
+        // multi-batch drain + finalize multi-batch interleave/gather_coords).
+        (
+            "SELECT rn FROM (SELECT ROW_NUMBER() OVER () rn FROM t) WHERE rn <= 50",
+            "top_n=row_number(50)",
+        ),
+        // Constant PARTITION BY with zero input columns after projection pruning.
+        (
+            "SELECT rn FROM (SELECT ROW_NUMBER() OVER (PARTITION BY 1) rn FROM t) WHERE rn <= 7",
+            "top_n=row_number(7)",
+        ),
+        // K = 0 short-circuit with zero input columns.
+        (
+            "SELECT rn FROM (SELECT ROW_NUMBER() OVER () rn FROM t) WHERE rn <= 0",
+            "top_n=row_number(0)",
+        ),
+    ];
+
+    for mode in [MorselMode::Required, MorselMode::Prefer] {
+        let morsel = morsel_context(4, 8, mode);
+        morsel.register_table("t", Arc::clone(&table) as _)?;
+
+        for (sql, expected_tag) in queries {
+            let plan = physical(&morsel, sql).await?;
+            let plan_str = displayable(plan.as_ref()).indent(true).to_string();
+            assert!(
+                plan_str.contains("MorselExec") && plan_str.contains(expected_tag),
+                "expected '{expected_tag}' in {mode:?} plan for:\n{sql}\ngot:\n{plan_str}"
+            );
+            assert_window_parity(&stock, &morsel, sql, false).await?;
+        }
+    }
+
     Ok(())
 }
