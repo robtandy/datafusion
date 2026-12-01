@@ -122,6 +122,18 @@ class Workload:
     is_aggregate: bool = False
     is_sort: bool = False
     is_topn: bool = False
+    order_by_cols: tuple[str, ...] = ()
+
+
+# Non-unique ORDER BY columns for standard TPC-H queries where SQL permits any
+# tie-breaking order among rows with identical sort-key values (e.g. Q11 at SF20).
+_STANDARD_TPCH_ORDER_BY_COLS: dict[int, tuple[str, ...]] = {
+    3: ("revenue", "o_orderdate"),
+    5: ("revenue",),
+    10: ("revenue",),
+    11: ("value",),
+    18: ("o_totalprice", "o_orderdate"),
+}
 
 
 # (qnum, tables, ordered, morsel_admitted, is_aggregate, is_sort, is_topn, description)
@@ -374,6 +386,7 @@ def _build_workloads() -> dict[str, Workload]:
             is_aggregate=is_agg,
             is_sort=is_sort,
             is_topn=is_topn,
+            order_by_cols=_STANDARD_TPCH_ORDER_BY_COLS.get(qnum, ()),
             description=desc,
         )
     workloads["q1_unordered"] = Workload(
@@ -595,6 +608,77 @@ DEFAULT_MORSEL_ARMS = (
 )
 
 
+class _StreamingShardWriter:
+    """Streams Arrow batches into a Parquet shard one exact row group at a time."""
+
+    def __init__(self, out_file: Path, schema: pa.Schema, row_group_size: int):
+        self.out_file = out_file
+        self.schema = schema
+        self.row_group_size = row_group_size
+        self._writer: pq.ParquetWriter | None = None
+        self._buf: list[pa.RecordBatch] = []
+        self._buf_rows = 0
+        self.total_rows = 0
+
+    def _ensure_writer(self) -> pq.ParquetWriter:
+        if self._writer is None:
+            self._writer = pq.ParquetWriter(
+                self.out_file,
+                self.schema,
+                compression="zstd",
+                compression_level=3,
+                use_dictionary=True,
+                write_statistics=True,
+                version="2.6",
+                data_page_version="1.0",
+            )
+        return self._writer
+
+    def _flush_buffer(self):
+        if not self._buf:
+            return
+        tbl = pa.Table.from_batches(self._buf, schema=self.schema)
+        self._ensure_writer().write_table(tbl, row_group_size=self.row_group_size)
+        self._buf = []
+        self._buf_rows = 0
+
+    def write_batch(self, batch: pa.RecordBatch):
+        if batch.num_rows == 0:
+            return
+        offset = 0
+        while offset < batch.num_rows:
+            need = self.row_group_size - self._buf_rows
+            take = min(need, batch.num_rows - offset)
+            self._buf.append(batch.slice(offset, take))
+            self._buf_rows += take
+            self.total_rows += take
+            offset += take
+            if self._buf_rows == self.row_group_size:
+                self._flush_buffer()
+
+    def close(self) -> dict[str, int] | None:
+        self._flush_buffer()
+        if self._writer is None:
+            return None
+        self._writer.close()
+        self._writer = None
+        meta = pq.read_metadata(self.out_file)
+        return {
+            "files": 1,
+            "rows": self.total_rows,
+            "row_groups": meta.num_row_groups,
+            "parquet_bytes": self.out_file.stat().st_size,
+        }
+
+
+def _default_generate_chunks(sf: float) -> int:
+    """Choose deterministic dbgen chunk count so large SF fits comfortably in RAM."""
+    if sf <= 5.0:
+        return 1
+    raw = math.ceil(sf / 5.0)
+    return 1 << (raw - 1).bit_length()
+
+
 def _write_ordered_table_shards(
     con: duckdb.DuckDBPyConnection,
     table: str,
@@ -602,8 +686,11 @@ def _write_ordered_table_shards(
     nfiles: int,
     table_dir: Path,
     row_group_size: int,
+    start_file_idx: int = 0,
 ) -> dict[str, int]:
     total_rows = con.execute(f"SELECT COUNT(*) FROM {table}").fetchall()[0][0]
+    if total_rows == 0:
+        return {"files": 0, "rows": 0, "row_groups": 0, "parquet_bytes": 0}
     actual_files = min(nfiles, max(1, total_rows))
     bounds = [
         ((idx * total_rows) // actual_files, ((idx + 1) * total_rows) // actual_files)
@@ -620,29 +707,9 @@ def _write_ordered_table_shards(
     written_bytes = 0
 
     shard_idx = 0
-    shard_batches: list[pa.RecordBatch] = []
     shard_rows = 0
     row_pos = 0
-
-    def flush_shard(idx: int, batches: list[pa.RecordBatch]):
-        nonlocal written_files, written_rgs, written_bytes
-        shard = pa.Table.from_batches(batches, schema=schema)
-        out_file = table_dir / f"part-{idx:06d}.parquet"
-        with pq.ParquetWriter(
-            out_file,
-            schema,
-            compression="zstd",
-            compression_level=3,
-            use_dictionary=True,
-            write_statistics=True,
-            version="2.6",
-            data_page_version="1.0",
-        ) as writer:
-            writer.write_table(shard, row_group_size=row_group_size)
-        meta = pq.read_metadata(out_file)
-        written_files += 1
-        written_rgs += meta.num_row_groups
-        written_bytes += out_file.stat().st_size
+    active_writer: _StreamingShardWriter | None = None
 
     for batch in reader:
         if batch.num_rows == 0:
@@ -650,18 +717,28 @@ def _write_ordered_table_shards(
         offset = 0
         while offset < batch.num_rows:
             lo, hi = bounds[shard_idx]
+            if active_writer is None:
+                out_file = table_dir / f"part-{start_file_idx + shard_idx:06d}.parquet"
+                active_writer = _StreamingShardWriter(out_file, schema, row_group_size)
             need = (hi - lo) - shard_rows
             take = min(need, batch.num_rows - offset)
-            shard_batches.append(batch.slice(offset, take))
+            active_writer.write_batch(batch.slice(offset, take))
             shard_rows += take
             offset += take
             row_pos += take
             if shard_rows == hi - lo:
-                flush_shard(shard_idx, shard_batches)
-                shard_batches = []
+                stats = active_writer.close()
+                active_writer = None
+                if stats is not None:
+                    written_files += stats["files"]
+                    written_rgs += stats["row_groups"]
+                    written_bytes += stats["parquet_bytes"]
                 shard_rows = 0
                 shard_idx += 1
 
+    if active_writer is not None:
+        active_writer.close()
+        raise RuntimeError(f"table {table}: unclosed shard writer at EOF")
     if row_pos != total_rows or shard_idx != len(bounds):
         raise RuntimeError(
             f"table {table}: wrote {row_pos}/{total_rows} rows across {shard_idx}/{len(bounds)} shards"
@@ -674,25 +751,125 @@ def _write_ordered_table_shards(
     }
 
 
-def generate(path: Path, sf: float, row_group_size: int = DEFAULT_ROW_GROUP_SIZE):
-    """Deterministically generate standard TPC-H Parquet tables via DuckDB dbgen."""
+def generate(
+    path: Path,
+    sf: float,
+    row_group_size: int = DEFAULT_ROW_GROUP_SIZE,
+    chunks: int | None = None,
+):
+    """Deterministically generate standard TPC-H Parquet tables via DuckDB dbgen.
+
+    For large scale factors (SF > 5 by default, or explicit ``chunks > 1``), uses
+    DuckDB's deterministic ``CALL dbgen(sf=..., children=chunks, step=k)`` chunks
+    and streams row-group-sized Arrow batches directly to Parquet so peak RAM stays
+    bounded while producing the exact same multi-file PK-ordered layout.
+    """
     if path.exists():
         raise FileExistsError(f"output directory already exists: {path}")
-    path.mkdir(parents=True)
-    con = duckdb.connect(":memory:")
-    con.execute("SET threads = 1")
-    con.execute(f"CALL dbgen(sf={sf})")
+    resolved_chunks = _default_generate_chunks(sf) if chunks is None else chunks
+    if resolved_chunks < 1:
+        raise ValueError(f"chunks must be positive, got {resolved_chunks}")
 
-    summary = {}
-    for table, (pk_cols, nfiles) in TPCH_TABLES.items():
-        table_dir = path / table
-        table_dir.mkdir()
-        summary[table] = _write_ordered_table_shards(
-            con, table, pk_cols, nfiles, table_dir, row_group_size
-        )
-        # Drop exported tables promptly to bound peak memory at SF=5+.
-        con.execute(f"DROP TABLE {table}")
-    con.close()
+    path.mkdir(parents=True)
+    if resolved_chunks == 1:
+        con = duckdb.connect(":memory:")
+        try:
+            con.execute("SET threads = 1")
+            con.execute(f"CALL dbgen(sf={sf})")
+
+            summary = {}
+            for table, (pk_cols, nfiles) in TPCH_TABLES.items():
+                table_dir = path / table
+                table_dir.mkdir()
+                summary[table] = _write_ordered_table_shards(
+                    con, table, pk_cols, nfiles, table_dir, row_group_size
+                )
+                # Drop exported tables promptly to bound peak memory at SF=5+.
+                con.execute(f"DROP TABLE {table}")
+        finally:
+            con.close()
+        return summary
+
+    summary = {
+        table: {"files": 0, "rows": 0, "row_groups": 0, "parquet_bytes": 0}
+        for table in TPCH_TABLES
+    }
+    next_file_idx = {table: 0 for table in TPCH_TABLES}
+    active_writers: dict[str, _StreamingShardWriter | None] = {
+        table: None for table in TPCH_TABLES
+    }
+    for table in TPCH_TABLES:
+        (path / table).mkdir()
+
+    try:
+        for step in range(resolved_chunks):
+            con = duckdb.connect(":memory:")
+            try:
+                con.execute("SET threads = 1")
+                con.execute(
+                    f"CALL dbgen(sf={sf}, children={resolved_chunks}, step={step})"
+                )
+                for table, (pk_cols, nfiles) in TPCH_TABLES.items():
+                    table_dir = path / table
+                    if nfiles >= resolved_chunks:
+                        shard_lo = (step * nfiles) // resolved_chunks
+                        shard_hi = ((step + 1) * nfiles) // resolved_chunks
+                        step_nfiles = max(1, shard_hi - shard_lo)
+                        stats = _write_ordered_table_shards(
+                            con,
+                            table,
+                            pk_cols,
+                            step_nfiles,
+                            table_dir,
+                            row_group_size,
+                            start_file_idx=next_file_idx[table],
+                        )
+                        next_file_idx[table] += stats["files"]
+                        for k in ("files", "rows", "row_groups", "parquet_bytes"):
+                            summary[table][k] += stats[k]
+                    else:
+                        target_shard = (step * nfiles) // resolved_chunks
+                        is_last_for_shard = (step == resolved_chunks - 1) or (
+                            ((step + 1) * nfiles) // resolved_chunks != target_shard
+                        )
+                        reader = con.sql(
+                            f"SELECT * FROM {table} ORDER BY {pk_cols}"
+                        ).to_arrow_reader(batch_size=row_group_size)
+                        writer = active_writers[table]
+                        for batch in reader:
+                            if batch.num_rows == 0:
+                                continue
+                            if writer is None:
+                                out_file = (
+                                    table_dir
+                                    / f"part-{next_file_idx[table]:06d}.parquet"
+                                )
+                                writer = _StreamingShardWriter(
+                                    out_file, reader.schema, row_group_size
+                                )
+                                active_writers[table] = writer
+                            writer.write_batch(batch)
+                        if is_last_for_shard and writer is not None:
+                            stats = writer.close()
+                            active_writers[table] = None
+                            if stats is not None:
+                                next_file_idx[table] += stats["files"]
+                                for k in (
+                                    "files",
+                                    "rows",
+                                    "row_groups",
+                                    "parquet_bytes",
+                                ):
+                                    summary[table][k] += stats[k]
+                    con.execute(f"DROP TABLE {table}")
+            finally:
+                con.close()
+    finally:
+        for table, writer in active_writers.items():
+            if writer is not None:
+                writer.close()
+                active_writers[table] = None
+
     return summary
 
 
@@ -791,6 +968,41 @@ def require_cold_cache(files: list[Path]) -> dict[str, int]:
     return pages
 
 
+_MEM_LIMIT_RE = re.compile(r"^\s*(\d+)\s*([a-zA-Z]*)\s*$")
+_MEM_LIMIT_UNITS: dict[str, int] = {
+    "": 1,
+    "b": 1,
+    "k": 1024,
+    "kb": 1024,
+    "kib": 1024,
+    "m": 1024**2,
+    "mb": 1024**2,
+    "mib": 1024**2,
+    "g": 1024**3,
+    "gb": 1024**3,
+    "gib": 1024**3,
+    "t": 1024**4,
+    "tb": 1024**4,
+    "tib": 1024**4,
+}
+
+
+def parse_memory_limit(raw: str) -> int:
+    """Parse a positive memory limit such as '4G', '4GiB', '512M', or raw bytes."""
+    match = _MEM_LIMIT_RE.match(raw)
+    if match is None:
+        raise ValueError(
+            f"invalid memory limit '{raw}'; expected positive bytes or suffix like 512M, 4G, 4GiB"
+        )
+    value = int(match.group(1))
+    unit = match.group(2).lower()
+    if value <= 0 or unit not in _MEM_LIMIT_UNITS:
+        raise ValueError(
+            f"invalid memory limit '{raw}'; expected positive bytes or suffix like 512M, 4G, 4GiB"
+        )
+    return value * _MEM_LIMIT_UNITS[unit]
+
+
 class DataFusionRunner:
     def __init__(
         self,
@@ -800,6 +1012,8 @@ class DataFusionRunner:
         timeout: int,
         mode: str,
         profile: str,
+        memory_limit_bytes: int | None = None,
+        spill_dir: Path | None = None,
     ):
         self.binary = binary.resolve(strict=True)
         self.data_dir = data_dir.resolve(strict=True)
@@ -807,9 +1021,20 @@ class DataFusionRunner:
         self.timeout = timeout
         self.mode = mode
         self.profile = profile
+        self.memory_limit_bytes = memory_limit_bytes
+        self.spill_dir = spill_dir
 
     def _run(self, operation: str, workload: Workload) -> bytes:
         tables_csv = ",".join(workload.tables)
+        env = None
+        if self.memory_limit_bytes is not None or self.spill_dir is not None:
+            env = os.environ.copy()
+            if self.memory_limit_bytes is not None:
+                env["MORSEL_MEMORY_LIMIT_BYTES"] = str(self.memory_limit_bytes)
+                env.pop("MORSEL_MEMORY_LIMIT_MB", None)
+            if self.spill_dir is not None:
+                self.spill_dir.mkdir(parents=True, exist_ok=True)
+                env["TMPDIR"] = str(self.spill_dir.resolve())
         result = subprocess.run(
             [
                 str(self.binary),
@@ -824,6 +1049,7 @@ class DataFusionRunner:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             timeout=self.timeout,
+            env=env,
         )
         if result.returncode != 0:
             raise RuntimeError(
@@ -845,26 +1071,41 @@ class DataFusionRunner:
 
 
 class DuckDbRunner:
-    def __init__(self, data_dir: Path, threads: int, timeout: int):
+    def __init__(
+        self,
+        data_dir: Path,
+        threads: int,
+        timeout: int,
+        memory_limit_bytes: int | None = None,
+        spill_dir: Path | None = None,
+    ):
         self.data_dir = data_dir.resolve(strict=True)
         self.threads = threads
         self.timeout = timeout
+        self.memory_limit_bytes = memory_limit_bytes
+        self.spill_dir = spill_dir
         self.script = Path(__file__).resolve()
 
     def _run(self, operation: str, workload: Workload) -> bytes:
         tables_csv = ",".join(workload.tables)
+        cmd = [
+            sys.executable,
+            "-B",
+            str(self.script),
+            "_duckdb-exec",
+            operation,
+            str(self.threads),
+            str(self.data_dir),
+            tables_csv,
+            workload.sql,
+        ]
+        if self.memory_limit_bytes is not None:
+            cmd.extend(["--memory-limit-bytes", str(self.memory_limit_bytes)])
+        if self.spill_dir is not None:
+            self.spill_dir.mkdir(parents=True, exist_ok=True)
+            cmd.extend(["--spill-dir", str(self.spill_dir.resolve())])
         result = subprocess.run(
-            [
-                sys.executable,
-                "-B",
-                str(self.script),
-                "_duckdb-exec",
-                operation,
-                str(self.threads),
-                str(self.data_dir),
-                tables_csv,
-                workload.sql,
-            ],
+            cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             timeout=self.timeout,
@@ -965,11 +1206,21 @@ def _escape_clickhouse_literal(value: str) -> str:
 
 
 class ClickHouseRunner:
-    def __init__(self, binary: Path, data_dir: Path, threads: int, timeout: int):
+    def __init__(
+        self,
+        binary: Path,
+        data_dir: Path,
+        threads: int,
+        timeout: int,
+        memory_limit_bytes: int | None = None,
+        spill_dir: Path | None = None,
+    ):
         self.binary = binary.resolve(strict=True)
         self.data_dir = data_dir.resolve(strict=True)
         self.threads = threads
         self.timeout = timeout
+        self.memory_limit_bytes = memory_limit_bytes
+        self.spill_dir = spill_dir
         self._version: str | None = None
 
     @property
@@ -993,20 +1244,27 @@ class ClickHouseRunner:
         return args
 
     def _base_cmd(self, data_path: Path) -> list[str]:
-        return [
+        cmd = [
             *clickhouse_cmd_prefix(self.binary),
             "--path",
             str(data_path),
             "--max_threads",
             str(self.threads),
         ]
+        if self.memory_limit_bytes is not None:
+            cmd.extend(["--max_memory_usage", str(self.memory_limit_bytes)])
+        return cmd
 
     def _run(
         self, operation: str, workload: Workload, extra_args: list[str]
     ) -> subprocess.CompletedProcess[bytes]:
         # Give each clickhouse local invocation its own empty --path data dir so
         # ClickHouse#116042+ builds do not persist views under ~/.local/share/clickhouse-local.
-        ch_path = Path(tempfile.mkdtemp(prefix="morsel_tpch_ch_"))
+        parent = None
+        if self.spill_dir is not None:
+            self.spill_dir.mkdir(parents=True, exist_ok=True)
+            parent = str(self.spill_dir.resolve())
+        ch_path = Path(tempfile.mkdtemp(prefix="morsel_tpch_ch_", dir=parent))
         try:
             cmd = [*self._base_cmd(ch_path), *extra_args]
             result = subprocess.run(
@@ -1107,7 +1365,7 @@ class ClickHouseRunner:
             "sort_finalizations": None,
             "topn_finalizations": None,
             "bytes_scanned": events.get("ParquetPrefetcherReadBytes"),
-            "memory_limit_bytes": None,
+            "memory_limit_bytes": self.memory_limit_bytes,
             "spill_count": None,
             "spilled_bytes": None,
             "spilled_rows": None,
@@ -1138,130 +1396,154 @@ def _sum_duckdb_operator_timings(nodes: list[dict], out: dict[str, float]):
 
 
 def _duckdb_exec(
-    operation: str, threads: int, data_dir: Path, tables: list[str], sql: str
+    operation: str,
+    threads: int,
+    data_dir: Path,
+    tables: list[str],
+    sql: str,
+    memory_limit_bytes: int | None = None,
+    spill_dir: Path | None = None,
 ):
+    temp_dir_path: Path | None = None
     con = duckdb.connect(":memory:")
-    con.execute(f"SET threads = {threads}")
-    # Load Parquet extension and initialize Arrow bridge before starting the clock so
-    # one-time extension loading does not skew query timing vs statically linked DataFusion.
-    con.execute("LOAD parquet")
-    for _ in con.sql("SELECT 1").to_arrow_reader(batch_size=BATCH_SIZE):
-        pass
-
-    for table in tables:
-        glob = (data_dir / table / "part-*.parquet").as_posix().replace("'", "''")
-        con.execute(f"CREATE VIEW {table} AS SELECT * FROM read_parquet('{glob}')")
-
-    if operation == "query":
-        tbl = con.sql(sql).to_arrow_table()
-        with pa_ipc.new_stream(sys.stdout.buffer, tbl.schema) as writer:
-            writer.write_table(tbl)
-        return
-
-    if operation == "measure":
-        start = time.perf_counter()
-        cpu_start = time.process_time()
-        reader = con.sql(sql).to_arrow_reader(batch_size=BATCH_SIZE)
-        output_rows = 0
-        output_batches = 0
-        first_output_seconds = None
-        first_8192_seconds = None
-        for batch in reader:
-            if batch.num_rows:
-                before = output_rows
-                output_rows += batch.num_rows
-                output_batches += 1
-                reached_8192 = before < BATCH_SIZE and output_rows >= BATCH_SIZE
-                if output_batches == 1 or reached_8192:
-                    elapsed = time.perf_counter() - start
-                    if output_batches == 1:
-                        first_output_seconds = elapsed
-                    if reached_8192:
-                        first_8192_seconds = elapsed
-        seconds = time.perf_counter() - start
-        exec_cpu_seconds = time.process_time() - cpu_start
-        plan_rows = con.execute(f"EXPLAIN {sql}").fetchall()
-        plan = "\n".join(str(r[1]) for r in plan_rows)
-        print(
-            json.dumps(
-                {
-                    "duckdb_version": duckdb.__version__,
-                    "output_rows": output_rows,
-                    "output_batches": output_batches,
-                    "register_seconds": None,
-                    "plan_seconds": None,
-                    "exec_seconds": None,
-                    "exec_cpu_seconds": exec_cpu_seconds,
-                    "first_output_seconds": first_output_seconds,
-                    "first_8192_seconds": first_8192_seconds,
-                    "seconds": seconds,
-                    "plan": plan,
-                    "parquet_morsels_claimed": None,
-                    "count_finalizations": None,
-                    "group_count_finalizations": None,
-                    "aggregate_finalizations": None,
-                    "join_build_finalizations": None,
-                    "join_empty_build_short_circuits": None,
-                    "join_null_aware_short_circuits": None,
-                    "join_dynamic_filters_pushed": None,
-                    "join_dynamic_filter_short_circuits": None,
-                    "adaptive_row_filter_rgs": None,
-                    "adaptive_bulk_decode_rgs": None,
-                    "adaptive_fast_path_bulk_rgs": None,
-                    "adaptive_mode_switches": None,
-                    "sort_finalizations": None,
-                    "topn_finalizations": None,
-                    "bytes_scanned": None,
-                    "memory_limit_bytes": None,
-                    "spill_count": None,
-                    "spilled_bytes": None,
-                    "spilled_rows": None,
-                    "worker_claims": None,
-                    "worker_completions": None,
-                    "morsel_decode_work_ms": None,
-                    "morsel_process_work_ms": None,
-                    "morsel_ready_wait_ms": None,
-                    "morsel_output_wait_ms": None,
-                    "morsel_pending_io_ms": None,
-                    "morsel_join_combine_work_ms": None,
-                    "morsel_join_finalize_work_ms": None,
-                    "morsel_sort_finalize_work_ms": None,
-                    "morsel_topn_finalize_work_ms": None,
-                    "morsel_peak_ready_depth": None,
-                    "morsel_peak_output_depth": None,
-                    "morsel_pipelines": None,
-                    "operator_compute_ms": None,
-                }
+    try:
+        con.execute(f"SET threads = {threads}")
+        if memory_limit_bytes is not None:
+            con.execute(f"SET memory_limit = '{memory_limit_bytes}B'")
+        if spill_dir is not None:
+            spill_dir.mkdir(parents=True, exist_ok=True)
+            temp_dir_path = Path(
+                tempfile.mkdtemp(prefix="morsel_tpch_duckdb_", dir=str(spill_dir))
             )
-        )
-        return
+            escaped_tmp = temp_dir_path.as_posix().replace("'", "''")
+            con.execute(f"SET temp_directory = '{escaped_tmp}'")
+        # Load Parquet extension and initialize Arrow bridge before starting the clock so
+        # one-time extension loading does not skew query timing vs statically linked DataFusion.
+        con.execute("LOAD parquet")
+        for _ in con.sql("SELECT 1").to_arrow_reader(batch_size=BATCH_SIZE):
+            pass
 
-    if operation == "profile":
-        with tempfile.TemporaryDirectory() as tmp:
-            profile_path = Path(tmp) / "duckdb_profile.json"
-            escaped = profile_path.as_posix().replace("'", "''")
-            con.execute("PRAGMA enable_profiling = 'json'")
-            con.execute(f"PRAGMA profiling_output = '{escaped}'")
-            rows = con.execute(sql).fetchall()
+        for table in tables:
+            glob = (data_dir / table / "part-*.parquet").as_posix().replace("'", "''")
+            con.execute(f"CREATE VIEW {table} AS SELECT * FROM read_parquet('{glob}')")
+
+        if operation == "query":
+            tbl = con.sql(sql).to_arrow_table()
+            with pa_ipc.new_stream(sys.stdout.buffer, tbl.schema) as writer:
+                writer.write_table(tbl)
+            return
+
+        if operation == "measure":
+            start = time.perf_counter()
+            cpu_start = time.process_time()
+            reader = con.sql(sql).to_arrow_reader(batch_size=BATCH_SIZE)
+            output_rows = 0
+            output_batches = 0
+            first_output_seconds = None
+            first_8192_seconds = None
+            for batch in reader:
+                if batch.num_rows:
+                    before = output_rows
+                    output_rows += batch.num_rows
+                    output_batches += 1
+                    reached_8192 = before < BATCH_SIZE and output_rows >= BATCH_SIZE
+                    if output_batches == 1 or reached_8192:
+                        elapsed = time.perf_counter() - start
+                        if output_batches == 1:
+                            first_output_seconds = elapsed
+                        if reached_8192:
+                            first_8192_seconds = elapsed
+            seconds = time.perf_counter() - start
+            exec_cpu_seconds = time.process_time() - cpu_start
+            plan_rows = con.execute(f"EXPLAIN {sql}").fetchall()
+            plan = "\n".join(str(r[1]) for r in plan_rows)
+            print(
+                json.dumps(
+                    {
+                        "duckdb_version": duckdb.__version__,
+                        "output_rows": output_rows,
+                        "output_batches": output_batches,
+                        "register_seconds": None,
+                        "plan_seconds": None,
+                        "exec_seconds": None,
+                        "exec_cpu_seconds": exec_cpu_seconds,
+                        "first_output_seconds": first_output_seconds,
+                        "first_8192_seconds": first_8192_seconds,
+                        "seconds": seconds,
+                        "plan": plan,
+                        "parquet_morsels_claimed": None,
+                        "count_finalizations": None,
+                        "group_count_finalizations": None,
+                        "aggregate_finalizations": None,
+                        "join_build_finalizations": None,
+                        "join_empty_build_short_circuits": None,
+                        "join_null_aware_short_circuits": None,
+                        "join_dynamic_filters_pushed": None,
+                        "join_dynamic_filter_short_circuits": None,
+                        "adaptive_row_filter_rgs": None,
+                        "adaptive_bulk_decode_rgs": None,
+                        "adaptive_fast_path_bulk_rgs": None,
+                        "adaptive_mode_switches": None,
+                        "sort_finalizations": None,
+                        "topn_finalizations": None,
+                        "bytes_scanned": None,
+                        "memory_limit_bytes": memory_limit_bytes,
+                        "spill_count": None,
+                        "spilled_bytes": None,
+                        "spilled_rows": None,
+                        "worker_claims": None,
+                        "worker_completions": None,
+                        "morsel_decode_work_ms": None,
+                        "morsel_process_work_ms": None,
+                        "morsel_ready_wait_ms": None,
+                        "morsel_output_wait_ms": None,
+                        "morsel_pending_io_ms": None,
+                        "morsel_join_combine_work_ms": None,
+                        "morsel_join_finalize_work_ms": None,
+                        "morsel_sort_finalize_work_ms": None,
+                        "morsel_topn_finalize_work_ms": None,
+                        "morsel_peak_ready_depth": None,
+                        "morsel_peak_output_depth": None,
+                        "morsel_pipelines": None,
+                        "operator_compute_ms": None,
+                    }
+                )
+            )
+            return
+
+        if operation == "profile":
+            with tempfile.TemporaryDirectory() as tmp:
+                profile_path = Path(tmp) / "duckdb_profile.json"
+                escaped = profile_path.as_posix().replace("'", "''")
+                con.execute("PRAGMA enable_profiling = 'json'")
+                con.execute(f"PRAGMA profiling_output = '{escaped}'")
+                rows = con.execute(sql).fetchall()
+                con.close()
+                prof = json.loads(profile_path.read_text())
+            operator_timing_ms: dict[str, float] = {}
+            _sum_duckdb_operator_timings(prof.get("operator", []), operator_timing_ms)
+            total_operator_ms = sum(operator_timing_ms.values())
+            print(
+                json.dumps(
+                    {
+                        "duckdb_version": duckdb.__version__,
+                        "output_rows": len(rows),
+                        "bytes_read": prof.get("io", {}).get("total_bytes_read"),
+                        "total_operator_ms": total_operator_ms,
+                        "operator_timing_ms": dict(sorted(operator_timing_ms.items())),
+                    }
+                )
+            )
+            return
+
+        raise ValueError(f"unknown _duckdb-exec operation: {operation}")
+    finally:
+        try:
             con.close()
-            prof = json.loads(profile_path.read_text())
-        operator_timing_ms: dict[str, float] = {}
-        _sum_duckdb_operator_timings(prof.get("operator", []), operator_timing_ms)
-        total_operator_ms = sum(operator_timing_ms.values())
-        print(
-            json.dumps(
-                {
-                    "duckdb_version": duckdb.__version__,
-                    "output_rows": len(rows),
-                    "bytes_read": prof.get("io", {}).get("total_bytes_read"),
-                    "total_operator_ms": total_operator_ms,
-                    "operator_timing_ms": dict(sorted(operator_timing_ms.items())),
-                }
-            )
-        )
-        return
-
-    raise ValueError(f"unknown _duckdb-exec operation: {operation}")
+        except Exception:
+            pass
+        if temp_dir_path is not None:
+            shutil.rmtree(temp_dir_path, ignore_errors=True)
 
 
 def _values_equal(expected, actual) -> bool:
@@ -1313,7 +1595,12 @@ def _normalize_col_name(name: str) -> str:
 
 
 def compare_tables(
-    oracle: pa.Table, actual: pa.Table, ordered: bool, case_name: str, arm_name: str
+    oracle: pa.Table,
+    actual: pa.Table,
+    ordered: bool,
+    case_name: str,
+    arm_name: str,
+    order_by_cols: tuple[str, ...] = (),
 ):
     oracle_names = [_normalize_col_name(n) for n in oracle.schema.names]
     actual_names = [_normalize_col_name(n) for n in actual.schema.names]
@@ -1337,6 +1624,32 @@ def compare_tables(
         # Sort both sides by exact comparable keys for multiset equality.
         oracle_rows.sort(key=_sort_key)
         actual_rows.sort(key=_sort_key)
+    elif order_by_cols:
+        key_indices = [
+            oracle_names.index(_normalize_col_name(c)) for c in order_by_cols
+        ]
+        # Verify exact ORDER BY key sequence first, then canonicalize within tie runs.
+        for row_idx, (exp_row, act_row) in enumerate(zip(oracle_rows, actual_rows)):
+            for col_idx in key_indices:
+                if not _values_equal(exp_row[col_idx], act_row[col_idx]):
+                    col_name = oracle_names[col_idx]
+                    raise ValueError(
+                        f"{arm_name}/{case_name}: ORDER BY mismatch at row {row_idx}, "
+                        f"col '{col_name}': expected {exp_row[col_idx]!r}, got {act_row[col_idx]!r}"
+                    )
+        start = 0
+        n_rows = len(oracle_rows)
+        while start < n_rows:
+            end = start + 1
+            while end < n_rows and all(
+                _values_equal(oracle_rows[start][k], oracle_rows[end][k])
+                for k in key_indices
+            ):
+                end += 1
+            if end - start > 1:
+                oracle_rows[start:end] = sorted(oracle_rows[start:end], key=_sort_key)
+                actual_rows[start:end] = sorted(actual_rows[start:end], key=_sort_key)
+            start = end
 
     for row_idx, (exp_row, act_row) in enumerate(zip(oracle_rows, actual_rows)):
         for col_idx, (exp_val, act_val) in enumerate(zip(exp_row, act_row)):
@@ -1479,15 +1792,35 @@ def make_runner(
     threads: int,
     timeout: int,
     clickhouse_bin: Path | None = None,
+    memory_limit_bytes: int | None = None,
+    spill_dir: Path | None = None,
 ):
     if arm.engine == "duckdb":
-        return DuckDbRunner(data_dir, threads, timeout)
+        return DuckDbRunner(
+            data_dir,
+            threads,
+            timeout,
+            memory_limit_bytes=memory_limit_bytes,
+            spill_dir=spill_dir,
+        )
     if arm.engine == "clickhouse":
         return ClickHouseRunner(
-            find_clickhouse_bin(clickhouse_bin), data_dir, threads, timeout
+            find_clickhouse_bin(clickhouse_bin),
+            data_dir,
+            threads,
+            timeout,
+            memory_limit_bytes=memory_limit_bytes,
+            spill_dir=spill_dir,
         )
     return DataFusionRunner(
-        runner_bin, data_dir, threads, timeout, arm.mode, arm.profile
+        runner_bin,
+        data_dir,
+        threads,
+        timeout,
+        arm.mode,
+        arm.profile,
+        memory_limit_bytes=memory_limit_bytes,
+        spill_dir=spill_dir,
     )
 
 
@@ -1508,11 +1841,19 @@ def verify_suite(
     morsel_arms: tuple[str, ...] = DEFAULT_MORSEL_ARMS,
     roadmap_arms: tuple[str, ...] = DEFAULT_ROADMAP_ARMS,
     clickhouse_bin: Path | None = None,
+    memory_limit_bytes: int | None = None,
+    spill_dir: Path | None = None,
 ) -> dict:
     summary = dataset_summary(data_dir)
     scale_factor = infer_scale_factor(summary)
     table_rgs = {name: info["row_groups"] for name, info in summary["tables"].items()}
-    duckdb_oracle = DuckDbRunner(data_dir, threads, timeout)
+    duckdb_oracle = DuckDbRunner(
+        data_dir,
+        threads,
+        timeout,
+        memory_limit_bytes=memory_limit_bytes,
+        spill_dir=spill_dir,
+    )
 
     verified = {}
     morsel_rejections = {}
@@ -1534,11 +1875,18 @@ def verify_suite(
                 threads,
                 timeout,
                 clickhouse_bin=clickhouse_bin,
+                memory_limit_bytes=memory_limit_bytes,
+                spill_dir=spill_dir,
             )
             if arm.engine != "duckdb":
                 actual_table = runner.query(workload)
                 compare_tables(
-                    oracle_table, actual_table, workload.ordered, qname, arm_name
+                    oracle_table,
+                    actual_table,
+                    workload.ordered,
+                    qname,
+                    arm_name,
+                    order_by_cols=workload.order_by_cols,
                 )
             sample = runner.measure(workload)
             if arm.engine == "clickhouse":
@@ -1627,6 +1975,8 @@ def run_bench(args):
         morsel_arms=morsel_arms,
         roadmap_arms=roadmap_arms,
         clickhouse_bin=args.clickhouse_bin,
+        memory_limit_bytes=args.memory_limit,
+        spill_dir=args.spill_dir,
     )
 
     # Check runner build revision on every DataFusion evidence record.
@@ -1656,6 +2006,7 @@ def run_bench(args):
             else None
         ),
         "threads": args.threads,
+        "memory_limit_bytes": args.memory_limit,
         "batch_size": BATCH_SIZE,
         "cache_regime": args.cache,
         "page_size": mmap.PAGESIZE,
@@ -1689,6 +2040,8 @@ def run_bench(args):
                 args.threads,
                 args.timeout,
                 clickhouse_bin=args.clickhouse_bin,
+                memory_limit_bytes=args.memory_limit,
+                spill_dir=args.spill_dir,
             )
             for arm_name in arm_names
         }
@@ -2190,6 +2543,13 @@ def positive_float(value: str) -> float:
     return num
 
 
+def memory_limit_arg(value: str) -> int:
+    try:
+        return parse_memory_limit(value)
+    except ValueError as err:
+        raise argparse.ArgumentTypeError(str(err)) from err
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="TPC-H Parquet benchmark suite (Stock DataFusion vs Morsel vs DuckDB vs ClickHouse)"
@@ -2207,6 +2567,12 @@ def main():
         default=DEFAULT_ROW_GROUP_SIZE,
         help="Parquet row group size",
     )
+    gen.add_argument(
+        "--chunks",
+        type=positive_int,
+        default=None,
+        help="DuckDB dbgen chunk count (auto-scales for SF > 5 to bound peak RAM)",
+    )
 
     info = sub.add_parser("info", help="Summarize an existing TPC-H Parquet dataset")
     info.add_argument("path", type=Path)
@@ -2222,6 +2588,18 @@ def main():
     )
     ver.add_argument("--threads", type=positive_int, default=4)
     ver.add_argument("--timeout", type=positive_int, default=120)
+    ver.add_argument(
+        "--memory-limit",
+        type=memory_limit_arg,
+        default=None,
+        help="Per-process engine memory limit (e.g. 4G, 4GiB, 512M, or raw bytes)",
+    )
+    ver.add_argument(
+        "--spill-dir",
+        type=Path,
+        default=None,
+        help="Directory for out-of-core spill/temp files",
+    )
     ver.add_argument(
         "--queries",
         nargs="+",
@@ -2242,6 +2620,18 @@ def main():
     )
     bench.add_argument("--threads", type=positive_int, default=8)
     bench.add_argument("--timeout", type=positive_int, default=120)
+    bench.add_argument(
+        "--memory-limit",
+        type=memory_limit_arg,
+        default=None,
+        help="Per-process engine memory limit (e.g. 4G, 4GiB, 512M, or raw bytes)",
+    )
+    bench.add_argument(
+        "--spill-dir",
+        type=Path,
+        default=None,
+        help="Directory for out-of-core spill/temp files",
+    )
     bench.add_argument(
         "--cache",
         choices=("warm", "cold", "none"),
@@ -2290,15 +2680,23 @@ def main():
     dk.add_argument("data_dir", type=Path)
     dk.add_argument("tables_csv")
     dk.add_argument("sql")
+    dk.add_argument("--memory-limit-bytes", type=positive_int, default=None)
+    dk.add_argument("--spill-dir", type=Path, default=None)
 
     args = parser.parse_args()
     if args.command == "generate":
-        summary = generate(args.path, args.sf, args.row_group_size)
+        resolved_chunks = (
+            _default_generate_chunks(args.sf) if args.chunks is None else args.chunks
+        )
+        summary = generate(
+            args.path, args.sf, args.row_group_size, chunks=resolved_chunks
+        )
         print(
             json.dumps(
                 {
                     "sf": args.sf,
                     "row_group_size": args.row_group_size,
+                    "chunks": resolved_chunks,
                     "duckdb_version": duckdb.__version__,
                     "pyarrow_version": pa.__version__,
                     "tables": summary,
@@ -2326,6 +2724,8 @@ def main():
             morsel_arms=morsel_arms,
             roadmap_arms=roadmap_arms,
             clickhouse_bin=args.clickhouse_bin,
+            memory_limit_bytes=args.memory_limit,
+            spill_dir=args.spill_dir,
         )
         print(json.dumps(report, indent=2))
         return
@@ -2354,7 +2754,15 @@ def main():
         return
     if args.command == "_duckdb-exec":
         tables = [t.strip() for t in args.tables_csv.split(",") if t.strip()]
-        _duckdb_exec(args.operation, args.threads, args.data_dir, tables, args.sql)
+        _duckdb_exec(
+            args.operation,
+            args.threads,
+            args.data_dir,
+            tables,
+            args.sql,
+            memory_limit_bytes=args.memory_limit_bytes,
+            spill_dir=args.spill_dir,
+        )
         return
 
 
