@@ -52,7 +52,7 @@ deterministic SF=1 Parquet (`--row-group-size 131072`).
 
 ```bash
 harness.py bench /home/bits/.cache/morsel-tpcds/tpcds_sf1 \
-  --runner /tmp/morsel_258_runner_after --revision 079445160 \
+  --runner /tmp/morsel_258_runner_final --revision b2053081e \
   --threads 8 --timeout 120 --cache warm --warmups 0 --repeats 1 \
   --arms stock_default morsel_pushdown
 ```
@@ -101,10 +101,25 @@ guard + vectorized `lexsort_to_indices(..., Some(K))` fallback) on `store_sales`
 | `poor_unpart_dense_rank_all_ties_11_7M` (`DENSE_RANK() OVER (ORDER BY inv_warehouse_sk * 0) <= 1`, 11.75M rows) | poorly predicted | 540.6 | 545.9 | 0.99x | 0.99x |
 | `rollup_item_ticket_256MB` (`ROLLUP(ss_item_sk, ss_ticket_number)`, 256 MiB `FairSpillPool`, 0 spills) | bounded fair pool | 133.6 | 121.0 | **1.10x** | **1.11x** |
 | `rollup_item_ticket_512MB` (`ROLLUP(ss_item_sk, ss_ticket_number)`, 512 MiB `FairSpillPool`, 0 spills) | bounded fair pool | 124.0 | 117.4 | **1.06x** | **1.06x** |
-| `q67_192MB` (TPC-DS `q67`, 192 MiB `FairSpillPool`) | bounded fair pool | 733.3 | 509.6 | **1.44x** | **1.45x** |
-| `q67_384MB` (TPC-DS `q67`, 384 MiB `FairSpillPool`) | bounded fair pool | 738.6 | 623.4 | **1.18x** | **1.19x** |
+| `q67_192MB` (TPC-DS `q67`, 192 MiB `GreedyMemoryPool`) | bounded pool | 733.3 | 509.6 | **1.44x** | **1.45x** |
+| `q67_384MB` (TPC-DS `q67`, 384 MiB `GreedyMemoryPool`) | bounded pool | 738.6 | 623.4 | **1.18x** | **1.19x** |
 | `ctrl_window_no_fusion` (window with `OR` filter, no Top-N fusion) | untouched control | 167.5 | 156.1 | 1.07x | 1.08x |
 | `ctrl_plain_groupby` (plain `GROUP BY`, no `ROLLUP`) | untouched control | 34.7 | 33.5 | 1.04x | 1.06x |
+
+#### Bounded-Pool `q67` Matrix (`FairSpillPool` & `GreedyMemoryPool`, 112 / 128 / 144 MiB)
+
+Paired interleaved `base` (`16f1a1f1e`) vs. `after` (`b2053081e`) and equivalent
+`GROUPING SETS` form on SF=1 `q67` (8 workers, 1 warmup + 5 repeats, medians in
+ms):
+
+| Pool / Limit | Base ms (Spills / MB) | After ms (Spills / MB) | `GROUPING SETS` ms | Speedup vs Base | Exec Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `Greedy` 112 MiB | 646.6 (10 / 82.1 MB) | 516.5 (151 / 161.8 MB) | 198.0 | **1.25x** | **1.26x** |
+| `Greedy` 128 MiB | 658.2 (10 / 82.1 MB) | 467.3 (148 / 158.9 MB) | 194.6 | **1.41x** | **1.42x** |
+| `Greedy` 144 MiB | 664.6 (10 / 82.1 MB) | 411.1 (148 / 106.8 MB) | 193.2 | **1.62x** | **1.64x** |
+| `Fair` 112 MiB | 1079.5 (74 / 170.9 MB) | 281.4 (83 / 79.7 MB) | 331.4 | **3.84x** | **4.00x** |
+| `Fair` 128 MiB | 1044.9 (74 / 168.9 MB) | 278.6 (82 / 79.7 MB) | 292.2 | **3.75x** | **3.91x** |
+| `Fair` 144 MiB | 1049.6 (74 / 170.4 MB) | 279.1 (83 / 79.7 MB) | 283.4 | **3.76x** | **3.92x** |
 
 ### 2. All 12 Plan-Changed TPC-DS SF=1 Queries (`top_n=` and/or `rollup_levels=(hierarchical)`)
 
