@@ -1671,13 +1671,12 @@ impl WindowState {
 
                 // Compact dead evicted rows before checking memory ceiling so
                 // streaming Top-K stays tiny in RAM.
-                if local.stored_rows > local.live_rows.saturating_mul(4).max(4_096)
-                    || local.kept_batches.len() >= 32
+                if (local.stored_rows > local.live_rows.saturating_mul(4).max(4_096)
+                    || local.kept_batches.len() >= 32)
+                    && let Err(err) = local.compact_in_place(&self.inner.input_schema)
                 {
-                    if let Err(err) = local.compact_in_place(&self.inner.input_schema) {
-                        self.local_top_n = Some(local);
-                        return Err(err);
-                    }
+                    self.local_top_n = Some(local);
+                    return Err(err);
                 }
 
                 let need = self
@@ -1772,36 +1771,36 @@ impl FinalizedWindow {
             return Ok(());
         }
 
-        if let Some(mut local) = local_top_n.take() {
-            if !local.is_empty() && !tx.is_closed() {
-                if let Some(batch) = local.drain_to_batch(&inner.input_schema)? {
-                    let num_rows = batch.num_rows();
-                    if inner.radix_bits == 0 {
-                        store.push_permuted_batch(
-                            batch,
-                            &[(0, num_rows)],
-                            0,
-                            &input_reservation,
-                            spill.as_ref(),
-                            &tx,
-                        )?;
-                    } else {
-                        let mut hashes = Vec::new();
-                        inner.hash_partition_keys(&batch, &mut hashes)?;
-                        let (perm, ranges) =
-                            radix_permute_indices(&hashes, inner.shift, inner.radix_bits);
-                        let permuted = take_record_batch(&batch, &perm)?;
-                        drop(batch);
-                        store.push_permuted_batch(
-                            permuted,
-                            &ranges,
-                            0,
-                            &input_reservation,
-                            spill.as_ref(),
-                            &tx,
-                        )?;
-                    }
-                }
+        if let Some(mut local) = local_top_n.take()
+            && !local.is_empty()
+            && !tx.is_closed()
+            && let Some(batch) = local.drain_to_batch(&inner.input_schema)?
+        {
+            let num_rows = batch.num_rows();
+            if inner.radix_bits == 0 {
+                store.push_permuted_batch(
+                    batch,
+                    &[(0, num_rows)],
+                    0,
+                    &input_reservation,
+                    spill.as_ref(),
+                    &tx,
+                )?;
+            } else {
+                let mut hashes = Vec::new();
+                inner.hash_partition_keys(&batch, &mut hashes)?;
+                let (perm, ranges) =
+                    radix_permute_indices(&hashes, inner.shift, inner.radix_bits);
+                let permuted = take_record_batch(&batch, &perm)?;
+                drop(batch);
+                store.push_permuted_batch(
+                    permuted,
+                    &ranges,
+                    0,
+                    &input_reservation,
+                    spill.as_ref(),
+                    &tx,
+                )?;
             }
         }
 
@@ -2337,7 +2336,6 @@ async fn emit_built_top_n_groups(
         groups,
         total_in,
         kept_rows,
-        ..
     } = built;
 
     #[cfg(test)]
@@ -2824,7 +2822,7 @@ fn finalize_spilled_partition<'a>(
                     drop(part_res);
                     return Ok(());
                 }
-                let chunk_target = batch_size.max(1).min(4_096);
+                let chunk_target = batch_size.clamp(1, 4_096);
                 match build_top_n_groups(
                     inner,
                     &part_batches,

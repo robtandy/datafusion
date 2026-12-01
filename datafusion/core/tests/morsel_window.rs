@@ -1391,7 +1391,7 @@ async fn morsel_window_top_n_reduced_memory_and_tight_spill_parity() -> Result<(
             ps.push(p);
             os.push(o);
             ids.push(id);
-            pads.push(format!("{:0120}", id));
+            pads.push(format!("{id:0120}"));
             id += 1;
         }
         parts[chunk % 4].push(RecordBatch::try_new(
