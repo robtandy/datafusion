@@ -19,12 +19,14 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import signal
 import stat
 import statistics
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.request
 
@@ -998,7 +1000,7 @@ def cache_pages(files: list[Path]) -> dict[str, int] | None:
                 != 0
             ):
                 raise OSError(ctypes.get_errno(), "mincore failed", str(path))
-            resident += sum(p & 1 for p in status)
+            resident += int((np.frombuffer(status, dtype=np.uint8) & 1).sum())
             total += pages
     return {"resident": resident, "total": total}
 
@@ -1044,6 +1046,191 @@ def require_cold_cache(files: list[Path]) -> dict[str, int]:
     return pages
 
 
+# Fork-exec launcher executed under `python -S` (~6 MiB RSS) so Linux
+# `exec_mmap()` copies the tiny launcher's hiwater_rss instead of the parent
+# harness's lifetime peak RSS (which CPython >=3.10's vfork/posix_spawn inherits).
+# On Linux, PR_SET_PDEATHSIG(SIGKILL) is installed on both the launcher and its
+# forked engine child so neither survives as an orphan if the harness is killed.
+_RUSAGE_LAUNCHER = (
+    "import os, signal, sys\n"
+    "def _arm_pdeathsig(expected_ppid):\n"
+    "    if sys.platform != 'linux':\n"
+    "        return\n"
+    "    import ctypes\n"
+    "    prctl = ctypes.CDLL(None).prctl\n"
+    "    prctl.argtypes = [\n"
+    "        ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong,\n"
+    "        ctypes.c_ulong, ctypes.c_ulong,\n"
+    "    ]\n"
+    "    prctl.restype = ctypes.c_int\n"
+    "    prctl(1, signal.SIGKILL, 0, 0, 0)\n"
+    "    if os.getppid() != expected_ppid:\n"
+    "        os._exit(128 + signal.SIGKILL)\n"
+    "fd = int(sys.argv[1])\n"
+    "harness_pid = int(sys.argv[2])\n"
+    "cmd = sys.argv[3:]\n"
+    "_arm_pdeathsig(harness_pid)\n"
+    "launcher_pid = os.getpid()\n"
+    "pid = os.fork()\n"
+    "if pid == 0:\n"
+    "    _arm_pdeathsig(launcher_pid)\n"
+    "    os.close(fd)\n"
+    "    try:\n"
+    "        os.execvp(cmd[0], cmd)\n"
+    "    except OSError as err:\n"
+    "        os.write(2, f'execvp failed for {cmd[0]!r}: {err}\\n'.encode())\n"
+    "        os._exit(127)\n"
+    "_, status, ru = os.wait4(pid, 0)\n"
+    "rc = os.waitstatus_to_exitcode(status)\n"
+    "unit = 1 if sys.platform == 'darwin' else 1024\n"
+    "msg = f'{int(ru.ru_maxrss * unit)} {ru.ru_utime + ru.ru_stime:.9f} {rc}\\n'.encode()\n"
+    "view = memoryview(msg)\n"
+    "while view:\n"
+    "    view = view[os.write(fd, view):]\n"
+    "os.close(fd)\n"
+    "os._exit(rc if rc >= 0 else 128 - rc)\n"
+)
+
+
+def _kill_process_group(pid: int) -> None:
+    try:
+        if hasattr(os, "killpg"):
+            os.killpg(pid, signal.SIGKILL)
+        else:
+            os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def _run_subprocess_rusage(
+    cmd: list[str], *, timeout: int | float
+) -> tuple[subprocess.CompletedProcess, int | None, float | None]:
+    """Run a child command via a minimal fork/wait4 launcher for accurate peak RSS & CPU."""
+    if not (hasattr(os, "wait4") and hasattr(os, "fork") and hasattr(os, "pipe")):
+        res = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+        )
+        return res, None, None
+
+    r_fd, w_fd = os.pipe()
+    try:
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-S",
+                "-c",
+                _RUSAGE_LAUNCHER,
+                str(w_fd),
+                str(os.getpid()),
+                *cmd,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            pass_fds=(w_fd,),
+            start_new_session=True,
+        )
+    except BaseException:
+        os.close(r_fd)
+        os.close(w_fd)
+        raise
+
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+    ru_chunks: list[bytes] = []
+    started_threads: list[threading.Thread] = []
+    w_closed = False
+    ru_stream = None
+    timed_out = False
+
+    def _drain(stream, dst: list[bytes]):
+        try:
+            dst.append(stream.read())
+        finally:
+            stream.close()
+
+    try:
+        os.close(w_fd)
+        w_closed = True
+        assert proc.stdout is not None and proc.stderr is not None
+        ru_stream = os.fdopen(r_fd, "rb")
+        t_out = threading.Thread(
+            target=_drain, args=(proc.stdout, out_chunks), daemon=True
+        )
+        t_err = threading.Thread(
+            target=_drain, args=(proc.stderr, err_chunks), daemon=True
+        )
+        t_ru = threading.Thread(target=_drain, args=(ru_stream, ru_chunks), daemon=True)
+        for thread in (t_out, t_err, t_ru):
+            thread.start()
+            started_threads.append(thread)
+
+        deadline = time.monotonic() + timeout
+        while t_out.is_alive() or t_err.is_alive() or t_ru.is_alive():
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                timed_out = True
+                break
+            for thread in (t_out, t_err, t_ru):
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    timed_out = True
+                    break
+                if thread.is_alive():
+                    thread.join(min(0.02, rem))
+
+        if not timed_out:
+            rem = deadline - time.monotonic()
+            try:
+                proc.wait(timeout=max(0.0, rem))
+            except subprocess.TimeoutExpired:
+                timed_out = True
+
+        if timed_out:
+            _kill_process_group(proc.pid)
+            for thread in started_threads:
+                thread.join(timeout=5)
+            proc.wait()
+    except BaseException:
+        _kill_process_group(proc.pid)
+        if not w_closed:
+            os.close(w_fd)
+        if ru_stream is None:
+            os.close(r_fd)
+        for thread in started_threads:
+            thread.join(timeout=5)
+        proc.wait()
+        raise
+
+    if timed_out:
+        raise subprocess.TimeoutExpired(
+            cmd,
+            timeout,
+            output=b"".join(out_chunks),
+            stderr=b"".join(err_chunks),
+        )
+
+    peak_rss_bytes: int | None = None
+    proc_cpu: float | None = None
+    rc = proc.returncode if proc.returncode is not None else 0
+    raw_ru = b"".join(ru_chunks).decode(errors="replace").strip()
+    if raw_ru:
+        parts = raw_ru.split()
+        if len(parts) == 3:
+            peak_rss_bytes = int(parts[0])
+            proc_cpu = float(parts[1])
+            rc = int(parts[2])
+    return (
+        subprocess.CompletedProcess(
+            cmd, rc, b"".join(out_chunks), b"".join(err_chunks)
+        ),
+        peak_rss_bytes,
+        proc_cpu,
+    )
+
+
 class DataFusionRunner:
     def __init__(
         self,
@@ -1061,38 +1248,52 @@ class DataFusionRunner:
         self.mode = mode
         self.profile = profile
 
-    def _run(self, operation: str, spec: QuerySpec) -> bytes:
-        result = subprocess.run(
-            [
-                str(self.binary),
-                operation,
-                self.mode,
-                self.profile,
-                str(self.threads),
-                str(self.data_path),
-                spec.sql,
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=self.timeout,
-        )
+    def _run(
+        self, operation: str, spec: QuerySpec, *, with_rusage: bool = False
+    ) -> tuple[bytes, int | None, float | None]:
+        cmd = [
+            str(self.binary),
+            operation,
+            self.mode,
+            self.profile,
+            str(self.threads),
+            str(self.data_path),
+            spec.sql,
+        ]
+        if with_rusage:
+            result, peak_rss, proc_cpu = _run_subprocess_rusage(
+                cmd, timeout=self.timeout
+            )
+        else:
+            result = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=self.timeout,
+            )
+            peak_rss = proc_cpu = None
         if result.returncode != 0:
             raise RuntimeError(
                 f"clickbench_runner {operation} ({self.mode}/{self.profile}) failed on "
                 f"{spec.name} (rc={result.returncode}): "
                 f"{result.stderr.decode(errors='replace').strip()}"
             )
-        return result.stdout
+        return result.stdout, peak_rss, proc_cpu
 
     def query(self, spec: QuerySpec) -> pa.Table:
-        raw = self._run("query", spec)
+        raw, _, _ = self._run("query", spec)
         return pa_ipc.open_stream(raw).read_all()
 
     def measure(self, spec: QuerySpec) -> dict:
-        return json.loads(self._run("measure", spec))
+        raw, peak_rss, proc_cpu = self._run("measure", spec, with_rusage=True)
+        out = json.loads(raw)
+        out["peak_rss_bytes"] = peak_rss
+        out["process_cpu_seconds"] = proc_cpu
+        return out
 
     def plan(self, spec: QuerySpec) -> dict:
-        return json.loads(self._run("plan", spec))
+        raw, _, _ = self._run("plan", spec)
+        return json.loads(raw)
 
 
 class DuckDbRunner:
@@ -1102,37 +1303,50 @@ class DuckDbRunner:
         self.timeout = timeout
         self.script = Path(__file__).resolve()
 
-    def _run(self, operation: str, spec: QuerySpec) -> bytes:
+    def _run(
+        self, operation: str, spec: QuerySpec, *, with_rusage: bool = False
+    ) -> tuple[bytes, int | None, float | None]:
         sql = adapt_sql_for_duckdb(spec.name, spec.sql)
-        result = subprocess.run(
-            [
-                sys.executable,
-                "-B",
-                str(self.script),
-                "_duckdb-exec",
-                operation,
-                str(self.threads),
-                str(self.data_path),
-                sql,
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=self.timeout,
-        )
+        cmd = [
+            sys.executable,
+            "-B",
+            str(self.script),
+            "_duckdb-exec",
+            operation,
+            str(self.threads),
+            str(self.data_path),
+            sql,
+        ]
+        if with_rusage:
+            result, peak_rss, proc_cpu = _run_subprocess_rusage(
+                cmd, timeout=self.timeout
+            )
+        else:
+            result = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=self.timeout,
+            )
+            peak_rss = proc_cpu = None
         if result.returncode != 0:
             raise RuntimeError(
                 f"duckdb {operation} failed on {spec.name} "
                 f"(rc={result.returncode}): "
                 f"{result.stderr.decode(errors='replace').strip()}"
             )
-        return result.stdout
+        return result.stdout, peak_rss, proc_cpu
 
     def query(self, spec: QuerySpec) -> pa.Table:
-        raw = self._run("query", spec)
+        raw, _, _ = self._run("query", spec)
         return pa_ipc.open_stream(raw).read_all()
 
     def measure(self, spec: QuerySpec) -> dict:
-        return json.loads(self._run("measure", spec))
+        raw, peak_rss, proc_cpu = self._run("measure", spec, with_rusage=True)
+        out = json.loads(raw)
+        out["peak_rss_bytes"] = peak_rss
+        out["process_cpu_seconds"] = proc_cpu
+        return out
 
 
 def _parquet_glob(data_path: Path) -> str:
@@ -1231,8 +1445,8 @@ class ClickHouseRunner:
         )
 
     def _exec(
-        self, spec: QuerySpec, fmt: str, timed: bool
-    ) -> subprocess.CompletedProcess:
+        self, spec: QuerySpec, fmt: str, timed: bool, *, with_rusage: bool = False
+    ) -> tuple[subprocess.CompletedProcess, int | None, float | None]:
         adapted = adapt_sql_for_clickhouse(spec.name, spec.sql)
         full_sql = f"{self._view_ddl()};\n{adapted}"
         cmd = [
@@ -1245,28 +1459,36 @@ class ClickHouseRunner:
         if timed:
             cmd.append("--time")
         cmd.extend(["-q", full_sql])
-        result = subprocess.run(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=self.timeout,
-        )
+        if with_rusage:
+            result, peak_rss, proc_cpu = _run_subprocess_rusage(
+                cmd, timeout=self.timeout
+            )
+        else:
+            result = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=self.timeout,
+            )
+            peak_rss = proc_cpu = None
         if result.returncode != 0:
             raise RuntimeError(
                 f"clickhouse local failed on {spec.name} (rc={result.returncode}): "
                 f"{result.stderr.decode(errors='replace').strip()}"
             )
-        return result
+        return result, peak_rss, proc_cpu
 
     def query(self, spec: QuerySpec) -> pa.Table:
-        res = self._exec(spec, fmt="ArrowStream", timed=False)
+        res, _, _ = self._exec(spec, fmt="ArrowStream", timed=False)
         if not res.stdout:
             return pa.table({})
         return pa_ipc.open_stream(res.stdout).read_all()
 
     def measure(self, spec: QuerySpec) -> dict:
         wall_start = time.perf_counter()
-        res = self._exec(spec, fmt="ArrowStream", timed=True)
+        res, peak_rss, proc_cpu = self._exec(
+            spec, fmt="ArrowStream", timed=True, with_rusage=True
+        )
         wall_seconds = time.perf_counter() - wall_start
         stderr_text = res.stderr.decode(errors="replace")
         stmt_times = _parse_clickhouse_times(stderr_text)
@@ -1298,6 +1520,8 @@ class ClickHouseRunner:
             "first_output_seconds": None,
             "seconds": register_seconds + exec_seconds,
             "process_wall_seconds": wall_seconds,
+            "peak_rss_bytes": peak_rss,
+            "process_cpu_seconds": proc_cpu,
         }
 
 

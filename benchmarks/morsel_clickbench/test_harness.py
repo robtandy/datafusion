@@ -10,8 +10,11 @@ import json
 import os
 from pathlib import Path
 import platform
+import signal
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 
 import pyarrow as pa
@@ -32,6 +35,7 @@ from harness import (
     DuckDbOracle,
     DuckDbRunner,
     QuerySpec,
+    _run_subprocess_rusage,
     adapt_sql_for_clickhouse,
     adapt_sql_for_duckdb,
     categorize_morsel_rejection,
@@ -506,6 +510,151 @@ class ClickBenchUnitTests(unittest.TestCase):
         self.assertNotIn("LIMIT", strip_order_limit(QUERIES["q38"].sql))
         self.assertNotIn("OFFSET", strip_order_limit(QUERIES["q38"].sql))
 
+    def test_run_subprocess_rusage_reports_rss_and_cpu(self):
+        if not (hasattr(os, "wait4") and hasattr(os, "fork")):
+            self.skipTest("requires POSIX wait4 and fork")
+
+        # 1. Inflating the parent's RSS must NOT bleed into a trivial child's peak_rss_bytes
+        # (regression for Linux vfork/exec_mmap inheriting parent hiwater_rss).
+        harness_dir = str(Path(__file__).resolve().parent)
+        trivial_cmd = (
+            ["/bin/true"]
+            if Path("/bin/true").is_file()
+            else [sys.executable, "-S", "-c", ""]
+        )
+        parent_probe = (
+            "import json, sys\n"
+            f"sys.path.insert(0, {harness_dir!r})\n"
+            "import harness\n"
+            "buf = bytearray(128 * 1024 * 1024)\n"
+            "buf[::4096] = bytes(len(buf[::4096]))\n"
+            f"res, rss, cpu = harness._run_subprocess_rusage({trivial_cmd!r}, timeout=15)\n"
+            "assert res.returncode == 0, res\n"
+            "print(json.dumps({'rss': rss, 'cpu': cpu, 'keep': buf[0]}))\n"
+        )
+        probe = subprocess.run(
+            [sys.executable, "-B", "-c", parent_probe],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+        payload = json.loads(probe.stdout)
+        self.assertIsNotNone(payload["rss"])
+        self.assertGreater(payload["rss"], 0)
+        self.assertLess(payload["rss"], 32 * 1024 * 1024)
+        self.assertIsNotNone(payload["cpu"])
+        self.assertGreaterEqual(payload["cpu"], 0.0)
+
+        # 2. A child touching 64 MiB must report peak_rss_bytes >= 64 MiB.
+        alloc_bytes = 64 * 1024 * 1024
+        res, peak_rss, proc_cpu = _run_subprocess_rusage(
+            [
+                sys.executable,
+                "-S",
+                "-c",
+                f"b = bytearray({alloc_bytes}); b[::4096] = bytes(len(b[::4096])); print('ok')",
+            ],
+            timeout=15,
+        )
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual(res.stdout.strip(), b"ok")
+        self.assertIsNotNone(peak_rss)
+        self.assertGreaterEqual(peak_rss, alloc_bytes)
+        self.assertIsNotNone(proc_cpu)
+        self.assertGreaterEqual(proc_cpu, 0.0)
+
+    def test_run_subprocess_rusage_timeout_does_not_raise_child_process_error(self):
+        if not (hasattr(os, "wait4") and hasattr(os, "fork")):
+            self.skipTest("requires POSIX wait4 and fork")
+        # Background grandchild keeps stdout open after shell prints "hi"; must raise
+        # TimeoutExpired cleanly (never ChildProcessError from premature reaping).
+        with self.assertRaises(subprocess.TimeoutExpired):
+            _run_subprocess_rusage(["/bin/sh", "-c", "sleep 5 & echo hi"], timeout=0.5)
+
+    @unittest.skipUnless(platform.system() == "Linux", "requires Linux /proc & prctl")
+    def test_run_subprocess_rusage_cleans_up_child_on_sigterm_and_sigint(self):
+        proc_root = Path("/proc")
+        if not proc_root.is_dir():
+            self.skipTest("requires /proc")
+        harness_dir = str(Path(__file__).resolve().parent)
+
+        def _find_sleep_pids(dur: str) -> list[int]:
+            needle = f"sleep\x00{dur}\x00".encode()
+            found: list[int] = []
+            for entry in proc_root.iterdir():
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    cmdline = (entry / "cmdline").read_bytes()
+                except OSError:
+                    continue
+                if cmdline == needle or cmdline.endswith(b"/" + needle):
+                    found.append(int(entry.name))
+            return found
+
+        for idx, (sig, install_sigint) in enumerate(
+            [(signal.SIGTERM, False), (signal.SIGINT, True)]
+        ):
+            unique_dur = f"29{idx}.{os.getpid() % 10000:04d}"
+            sigint_setup = (
+                "signal.signal(signal.SIGINT, signal.default_int_handler)\n"
+                if install_sigint
+                else ""
+            )
+            probe_code = (
+                "import signal, sys\n"
+                f"sys.path.insert(0, {harness_dir!r})\n"
+                "import harness\n"
+                f"{sigint_setup}"
+                f"harness._run_subprocess_rusage(['sleep', {unique_dur!r}], timeout=300)\n"
+            )
+            probe = subprocess.Popen(
+                [sys.executable, "-B", "-c", probe_code],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            try:
+                spawn_deadline = time.monotonic() + 5.0
+                child_pids: list[int] = []
+                while time.monotonic() < spawn_deadline:
+                    child_pids = _find_sleep_pids(unique_dur)
+                    if child_pids:
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(
+                    child_pids,
+                    f"sleep {unique_dur} child did not appear for {sig.name} test",
+                )
+
+                probe.send_signal(sig)
+                probe.wait(timeout=5.0)
+
+                gone_deadline = time.monotonic() + 2.0
+                remaining = _find_sleep_pids(unique_dur)
+                while remaining and time.monotonic() < gone_deadline:
+                    time.sleep(0.05)
+                    remaining = _find_sleep_pids(unique_dur)
+                self.assertEqual(
+                    remaining,
+                    [],
+                    f"orphaned sleep {unique_dur} child(ren) survived {sig.name}: {remaining}",
+                )
+            finally:
+                if probe.poll() is None:
+                    probe.kill()
+                    probe.wait(timeout=5.0)
+                if probe.stdout is not None:
+                    probe.stdout.close()
+                if probe.stderr is not None:
+                    probe.stderr.close()
+                for leaked in _find_sleep_pids(unique_dur):
+                    try:
+                        os.kill(leaked, signal.SIGKILL)
+                    except OSError:
+                        pass
+
     def test_rejection_grouping(self):
         rejections = {
             "q4": "morsel_mode=required: unsupported DISTINCT aggregate",
@@ -818,18 +967,25 @@ class ClickBenchEndToEndSmokeTests(unittest.TestCase):
         ch_res = ch.measure(spec)
         self.assertEqual(ch_res["output_rows"], m_res["output_rows"])
         self.assertGreaterEqual(ch_res["seconds"], 0.0)
+        if hasattr(os, "wait4"):
+            for measured in (m_res, s_res, ch_res):
+                self.assertGreater(measured["peak_rss_bytes"], 0)
+                self.assertGreaterEqual(measured["process_cpu_seconds"], 0.0)
 
-        # Confirm morsel_mode=required explicitly rejects an unsupported window query.
-        window_spec = QuerySpec(
-            "q_window_neg",
+        # Confirm morsel_mode=required explicitly rejects an unsupported aggregate query.
+        unsupported_spec = QuerySpec(
+            "q_array_agg_neg",
             999,
-            'SELECT ROW_NUMBER() OVER (ORDER BY "EventTime") AS rn FROM hits LIMIT 5',
+            'SELECT ARRAY_AGG("EventTime") FROM hits',
             "exact",
         )
-        rej = morsel.plan(window_spec)
+        rej = morsel.plan(unsupported_spec)
         self.assertFalse(rej["admitted"])
         self.assertTrue(rej["error"])
-        self.assertEqual(categorize_morsel_rejection(rej["error"]), "Window operator")
+        self.assertEqual(
+            categorize_morsel_rejection(rej["error"]),
+            "Unsupported aggregate expression / mode",
+        )
 
 
 if __name__ == "__main__":
