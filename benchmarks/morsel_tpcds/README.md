@@ -17,8 +17,10 @@ identical deterministic SF=1 Parquet files (#231). It lives strictly under
 production crates.
 
 See [sf1_99q_4way_scorecard.md](sf1_99q_4way_scorecard.md) for the full
-**99 / 99** SF=1 4-way warm-cache scorecard (`#249`); the initial **62 / 99**
-`#231` baseline report is preserved intact below.
+**99 / 99** SF=1 4-way warm-cache scorecard (`#249`), and
+[sf10_99q_4way_scorecard.md](sf10_99q_4way_scorecard.md) for the post-Wave-7
+**10× SF=10 (~191.5M rows, 8c & 16c)** 99/99 4-way scorecard (`#262`); the
+initial **62 / 99** `#231` baseline report is preserved intact below.
 
 ## Dataset Generation and Layout
 
