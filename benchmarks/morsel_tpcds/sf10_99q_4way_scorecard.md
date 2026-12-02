@@ -232,10 +232,12 @@ At 10× data scale (9.79× total rows, 10.02× Parquet bytes, and 14 previously
 degenerate SF=1 queries now returning full non-empty results), fixed
 register+plan overhead (`~3.0 s` across 99 queries) amortizes sharply while
 execution work scales cleanly: `morsel_pushdown` scales **`4.96×` GM / `6.53×`
-Sum** (vs. `stock_default`'s `5.59×` GM / `9.11×` Sum — widening Morsel's lead
-over `stock_default` from `1.90×` Sum at SF=1 to **`2.66×` Sum at SF=10** — and
-widening Morsel's lead over `stock_pushdown` from `0.79×` GM / `0.70×` Sum to
-**`0.80×` GM / `0.73×` Sum** on `60.1 s` vs. `81.8 s`).
+Sum** vs. `stock_default`'s `5.59×` GM / `9.11×` Sum — widening Morsel's lead
+over `stock_default` from `1.90×` Sum at SF=1 to **`2.66×` Sum at SF=10** —
+while Morsel's lead over `stock_pushdown` narrows slightly from `0.79×` GM /
+`0.70×` Sum at SF=1 to **`0.80×` GM / `0.73×` Sum** at SF=10 (`60.1 s` vs.
+`81.8 s`), as `stock_pushdown` scales `4.95×` GM / `6.21×` Sum vs. Morsel's
+`4.96×` GM / `6.53×` Sum.
 
 ## Environment, Deterministic SF=10 Dataset Layout, and Reproduction Commands
 
@@ -257,9 +259,9 @@ widening Morsel's lead over `stock_pushdown` from `0.79×` GM / `0.70×` Sum to
   `vmstat -y 1 3` (`98–100%` idle, `si=0`, `so=0`).
 - **Peak generation memory:**
   `harness.py generate ~/.cache/morsel-tpcds-sf10 --sf 10 --row-group-size 131072`
-  uses a temporary disk-backed DuckDB database
-  - streaming row-group-sized Arrow-to-Parquet shard writer, keeping peak RSS
-    (`VmHWM`) at **`7.06 GiB`** (11.6% of 61 GiB RAM).
+  uses a temporary disk-backed DuckDB database and streaming row-group-sized
+  Arrow-to-Parquet shard writer, keeping peak RSS (`VmHWM`) at **`7.06 GiB`**
+  (11.6% of 61 GiB RAM).
 
 ### Deterministic SF=10 Dataset Layout (`--sf 10 --row-group-size 131072`)
 
@@ -293,44 +295,88 @@ widening Morsel's lead over `stock_pushdown` from `0.79×` GM / `0.70×` Sum to
 
 ### Reproduction Commands
 
+Self-contained reproduction from the repository root on a Linux `aarch64` host
+with `uv`, `taskset`, and the pinned Rust toolchain (existing cached ClickHouse
+binaries and `~/.cache/morsel-tpcds-sf10` Parquet directories can be reused in
+place):
+
 ```bash
 set -euo pipefail
 b=benchmarks/morsel_tpcds
 work="$HOME/.cache/morsel-tpcds-262"
 sf10="$HOME/.cache/morsel-tpcds-sf10"
-ch_bin="$HOME/.cache/clickhouse/clickhouse"
-revision=$(git rev-parse HEAD)
-py="$work/venv/bin/python"
-runner="$work/morsel_tpcds_runner"
+mkdir -p "$work"
+revision="285c7a5030d8a5aa8795cefb1c88c964c92523b7"
 
-# 1. Generate deterministic SF=10 Parquet (peak RSS ~7.06 GiB).
+# 1. Reuse an existing ClickHouse static binary or install outside Git.
+ch_bin="$HOME/.local/bin/clickhouse"
+if [ ! -x "$ch_bin" ] && [ -x "$HOME/.cache/clickhouse/clickhouse" ]; then
+  ch_bin="$HOME/.cache/clickhouse/clickhouse"
+fi
+if [ ! -x "$ch_bin" ]; then
+  mkdir -p "$HOME/.local/bin"
+  (cd "$HOME/.local/bin" && curl -fsSL https://clickhouse.com/ | sh)
+  ch_bin="$HOME/.local/bin/clickhouse"
+fi
+
+# 2. Build detached release-nonlto runner at the pinned revision (zero workspace edits).
+git worktree add --detach "$work/pinned" "$revision"
+mkdir -p "$work/pinned/datafusion/core/examples"
+cp "$b/tpcds_runner.rs" \
+  "$work/pinned/datafusion/core/examples/morsel_tpcds_runner.rs"
+(
+  cd "$work/pinned"
+  MORSEL_BENCH_REVISION="$revision" CARGO_TARGET_DIR="$work/target" \
+    RUSTC_WRAPPER=sccache \
+    cargo build --locked --profile release-nonlto -j 10 \
+      -p datafusion --features math_expressions \
+      --example morsel_tpcds_runner
+)
+runner="$work/target/release-nonlto/examples/morsel_tpcds_runner"
+
+# 3. Create the pinned Python environment.
+uv venv --python 3.12.10 "$work/venv"
+uv pip install --python "$work/venv/bin/python" -r "$b/requirements.txt"
+py="$work/venv/bin/python"
+
+# 4. Run the fast deterministic --sf 0.01 unittest suite.
+MORSEL_TPCDS_RUNNER="$runner" MORSEL_BENCH_REVISION="$revision" \
+  CLICKHOUSE_BIN="$ch_bin" \
+  "$py" -B -m unittest discover -s "$b" -v
+
+# 5. Generate deterministic SF=10 Parquet (peak RSS ~7.06 GiB).
 "$py" -B "$b/harness.py" generate "$sf10" --sf 10 --row-group-size 131072
 
-# 2. Verify 99/99 admission, strict Stock parity, DuckDB parity, and ClickHouse compat.
+# 6. Verify 99/99 admission, strict Stock parity, DuckDB parity, and ClickHouse compat.
 taskset -c 0-7 "$py" -B "$b/harness.py" verify "$sf10" \
   --runner "$runner" --clickhouse-bin "$ch_bin" --threads 8 --timeout 300
 
-# 3. Quiet-host SF=10 8-core 4-way warm-cache benchmark (1 warmup + 3 repeats).
+# 7. Quiet-host SF=10 8-core 4-way warm-cache benchmark (1 warmup + 3 repeats).
 vmstat -y 1 3
 taskset -c 0-7 "$py" -B "$b/harness.py" bench "$sf10" \
   --runner "$runner" --revision "$revision" --clickhouse-bin "$ch_bin" \
   --threads 8 --timeout 300 --cache warm --warmups 1 --repeats 3 \
   > "$work/sf10_99q_8c_warm.jsonl"
+vmstat -y 1 3
 
-# 4. Quiet-host SF=10 16-core 4-way warm-cache benchmark (1 warmup + 3 repeats).
+# 8. Quiet-host SF=10 16-core 4-way warm-cache benchmark (1 warmup + 3 repeats).
 vmstat -y 1 3
 "$py" -B "$b/harness.py" bench "$sf10" \
   --runner "$runner" --revision "$revision" --clickhouse-bin "$ch_bin" \
   --threads 16 --timeout 300 --cache warm --warmups 1 --repeats 3 \
   > "$work/sf10_99q_16c_warm.jsonl"
+vmstat -y 1 3
 
-# 5. Post-Wave-7 SF=1 8-core delta check on the same host.
+# 9. Post-Wave-7 SF=1 8-core delta check on the same host.
 "$py" -B "$b/harness.py" generate "$work/tpcds_sf1" --sf 1 --row-group-size 131072
 taskset -c 0-7 "$py" -B "$b/harness.py" bench "$work/tpcds_sf1" \
   --runner "$runner" --revision "$revision" --threads 8 --timeout 120 \
   --cache warm --warmups 1 --repeats 3 \
   --arms stock_default,stock_pushdown,morsel_pushdown,duckdb_default \
   > "$work/sf1_99q_8c_postwave7_warm.jsonl"
+
+# 10. Clean up temporary detached worktree.
+git worktree remove --force "$work/pinned"
 ```
 
 ## Standout Morsel Wins & Scaling Highlights (SF=10)
@@ -644,26 +690,56 @@ the net `+8,460.9 ms` 95-query non-degenerate `morsel_pushdown − duckdb_defaul
 sum gap because Morsel beats DuckDB by `−3,960 ms` on `q23`, `−955 ms` on `q88`,
 `−415 ms` on `q74`, `−389 ms` on `q67`, etc.):
 
-| Query | 8c Morsel | 8c DuckDB |   8c Gap |       16c Morsel / DuckDB | 8c CPU ms | `decode` ms | `process` ms | `unattr` ms | `bytes_scanned` | Primary Bottleneck (Plan & `#138` Verified)                                                                                             |
-| ----- | --------: | --------: | -------: | ------------------------: | --------: | ----------: | -----------: | ----------: | --------------: | --------------------------------------------------------------------------------------------------------------------------------------- |
-| `q04` |   3,335.3 |   1,795.1 | +1,540.1 | 2,284.0 / 1,165.2 (1.96×) |    23,427 |       8,971 |       10,604 |       3,780 |      2,050.8 MB | `web_sales` CSE shared (`cse_2`), but `ss`/`cs` unmerged (differing projections & `>0` filter); `2,051 MB` scanned + 8-key wide agg     |
-| `q28` |   2,318.3 |   1,176.2 | +1,142.1 |   1,286.1 / 654.8 (1.96×) |    17,984 |      15,951 |        1,477 |         557 |      1,079.5 MB | 6× unshared `store_sales` bucket scans (`15.95 s` decode on `1,080 MB`; scales `1.80×` to 16c)                                          |
-| `q93` |   1,295.7 |     368.9 |   +926.8 |     730.1 / 217.7 (3.35×) |     9,860 |       2,504 |        6,998 |         327 |        371.4 MB | `store_sales LEFT JOIN store_returns` not simplified to `INNER` via `reason` (`2.88M` unfiltered build + `28.8M` probe)                 |
-| `q72` |   1,719.6 |     825.3 |   +894.3 |   1,596.0 / 573.5 (2.78×) |    12,810 |       3,885 |        8,303 |         582 |        469.1 MB | 133.1M `inventory` probes unfiltered 14.4M `catalog_sales` build before `d_year`/`cd`/`hd` filters (`1.08×` 8c→16c, CPU `12.8→22.4 s`)  |
-| `q78` |   2,024.4 |   1,347.4 |   +677.0 |   1,288.4 / 834.5 (1.54×) |    14,184 |       5,881 |        6,268 |       1,962 |        812.2 MB | 3-fact outer join + wide-key aggregate (`5.88 s` decode + `6.27 s` process; still `3.14×` faster than `stock_pushdown`)                 |
-| `q47` |   1,097.5 |     478.0 |   +619.5 |     688.3 / 318.1 (2.16×) |     7,695 |       3,713 |        2,538 |       1,411 |        248.9 MB | 3 Window stages (`1.41 s` unattributed CPU) + 2× unshared `store_sales` scan (`2.30×` vs. DuckDB, `1.62×` faster than `stock_pushdown`) |
-| `q29` |     851.2 |     280.4 |   +570.8 |     602.0 / 178.5 (3.37×) |     5,270 |       3,685 |          417 |       1,067 |        498.1 MB | 3-fact join builds unfiltered `store_returns` + `catalog_sales` and probes `store_sales` before selective `date_dim` filters            |
-| `q09` |   1,840.4 |   1,319.7 |   +520.7 |   1,034.6 / 770.7 (1.34×) |    13,722 |      11,925 |          762 |       1,035 |      1,310.0 MB | 15× unshared `store_sales` bucket scans (`11.93 s` decode on `1,310 MB`; scales `1.78×` to 16c)                                         |
-| `q11` |   1,476.1 |     973.7 |   +502.4 |     934.3 / 653.0 (1.43×) |    10,104 |       4,592 |        4,022 |       1,450 |        819.7 MB | 2-way UNION CTE (`store_sales` + `web_sales`) unmerged across differing projections (`820 MB` scanned)                                  |
-| `q51` |   1,940.8 |   1,459.9 |   +480.9 |   1,153.9 / 810.4 (1.42×) |    13,531 |       1,737 |        2,092 |       9,690 |        127.5 MB | 3 running-frame Window stages (`9.69 s` unattributed CPU = `71.6%` of total CPU on `128 MB` scanned)                                    |
-| `q22` |   1,025.9 |     547.7 |   +478.2 |     588.0 / 319.9 (1.84×) |     7,713 |         420 |        6,609 |         681 |         44.3 MB | 5-set `ROLLUP` over 4 string keys (`6.61 s` process on `44.3 MB`; `3.91×` faster than `stock_pushdown`, `1.74×` 8c→16c)                 |
-| `q24` |   1,309.2 |     875.3 |   +433.9 |     880.6 / 559.9 (1.57×) |     8,802 |       6,561 |        1,357 |         756 |        741.8 MB | 2-statement multi-way `store_sales`/`store_returns` join (`6.56 s` decode on `742 MB`; `1.21×` faster than `stock_pushdown`)            |
-| `q25` |     645.8 |     257.9 |   +387.9 |     416.5 / 181.8 (2.29×) |     4,247 |       3,703 |          141 |         383 |        532.0 MB | 3-fact join builds unfiltered `store_returns` + `catalog_sales` before selective `date_dim` (`d_moy=4`) filter                          |
-| `q17` |     592.6 |     213.3 |   +379.2 |     420.0 / 173.6 (2.42×) |     3,840 |       3,368 |           81 |         369 |        467.5 MB | 3-fact join builds unfiltered `store_returns` + `catalog_sales` before `1998Q1` `date_dim` filter (`3.37 s` decode)                     |
-| `q57` |     657.9 |     325.9 |   +332.0 |     423.1 / 206.5 (2.05×) |     4,310 |       1,277 |        1,719 |       1,276 |        124.3 MB | 3 Window stages (`1.28 s` unattributed CPU) + 2× unshared `catalog_sales` scan (`1.58×` faster than `stock_pushdown`)                   |
-| `q77` |     771.8 |     473.2 |   +298.7 |     512.6 / 305.3 (1.68×) |     5,368 |       5,042 |           36 |         290 |        580.6 MB | 6-branch `UNION` + `ROLLUP` over 3 sales/returns pairs (`5.04 s` decode on `581 MB`)                                                    |
-| `q49` |     951.0 |     664.4 |   +286.5 |     609.1 / 405.6 (1.50×) |     6,565 |       6,089 |           73 |         400 |        813.5 MB | 3-channel sales/returns `UNION` + `RANK() <= 10` (`6.09 s` decode on `814 MB`; `215 ms` `ready_wait`)                                   |
-| `q97` |     756.2 |     488.7 |   +267.5 |     490.1 / 293.1 (1.67×) |     4,667 |       1,628 |        2,055 |         960 |        265.5 MB | Full outer join of two distinct `(customer, item)` aggregates (`2.06 s` process + `0.96 s` unattributed CPU)                            |
+| Query | 8c Morsel | 8c DuckDB |   8c Gap |       16c Morsel / DuckDB | 8c CPU ms | `decode` ms | `process` ms | `unattr` ms | `bytes_scanned` | Primary Bottleneck (Plan & `#138` Verified)                                                                                                                                                             |
+| ----- | --------: | --------: | -------: | ------------------------: | --------: | ----------: | -----------: | ----------: | --------------: | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `q04` |   3,335.3 |   1,795.1 | +1,540.1 | 2,284.0 / 1,165.2 (1.96×) |    23,427 |       8,971 |       10,604 |       3,780 |      2,050.8 MB | `web_sales` CSE shared (`cse_2`), but `ss`/`cs` unmerged (differing projections & `>0` filter); `2,051 MB` scanned + 8-key wide agg                                                                     |
+| `q28` |   2,318.3 |   1,176.2 | +1,142.1 |   1,286.1 / 654.8 (1.96×) |    17,984 |      15,951 |        1,477 |         557 |      1,079.5 MB | 6× unshared `store_sales` bucket scans (`15.95 s` decode on `1,080 MB`; scales `1.80×` to 16c)                                                                                                          |
+| `q93` |   1,295.7 |     368.9 |   +926.8 |     730.1 / 217.7 (3.35×) |     9,860 |       2,504 |        6,998 |         327 |        371.4 MB | `store_sales LEFT JOIN store_returns` not simplified to `INNER` via `reason` (`2.88M` unfiltered build + `28.8M` probe)                                                                                 |
+| `q72` |   1,719.6 |     825.3 |   +894.3 |   1,596.0 / 573.5 (2.78×) |    12,810 |       3,885 |        8,303 |         582 |        469.1 MB | 133.1M `inventory` probes unfiltered 14.4M `catalog_sales` build before `d_year`/`cd`/`hd` filters; bimodal at 8c (`1.67–1.72 s` fast vs. `2.65 s` slow; `1.08×` 8c→16c is a mode flip, see note below) |
+| `q78` |   2,024.4 |   1,347.4 |   +677.0 |   1,288.4 / 834.5 (1.54×) |    14,184 |       5,881 |        6,268 |       1,962 |        812.2 MB | 3-fact outer join + wide-key aggregate (`5.88 s` decode + `6.27 s` process; still `3.14×` faster than `stock_pushdown`)                                                                                 |
+| `q47` |   1,097.5 |     478.0 |   +619.5 |     688.3 / 318.1 (2.16×) |     7,695 |       3,713 |        2,538 |       1,411 |        248.9 MB | 3 Window stages (`1.41 s` unattributed CPU) + 2× unshared `store_sales` scan (`2.30×` vs. DuckDB, `1.62×` faster than `stock_pushdown`)                                                                 |
+| `q29` |     851.2 |     280.4 |   +570.8 |     602.0 / 178.5 (3.37×) |     5,270 |       3,685 |          417 |       1,067 |        498.1 MB | 3-fact join builds unfiltered `store_returns` + `catalog_sales` and probes `store_sales` before selective `date_dim` filters                                                                            |
+| `q09` |   1,840.4 |   1,319.7 |   +520.7 |   1,034.6 / 770.7 (1.34×) |    13,722 |      11,925 |          762 |       1,035 |      1,310.0 MB | 15× unshared `store_sales` bucket scans (`11.93 s` decode on `1,310 MB`; scales `1.78×` to 16c)                                                                                                         |
+| `q11` |   1,476.1 |     973.7 |   +502.4 |     934.3 / 653.0 (1.43×) |    10,104 |       4,592 |        4,022 |       1,450 |        819.7 MB | 2-way UNION CTE (`store_sales` + `web_sales`) unmerged across differing projections (`820 MB` scanned)                                                                                                  |
+| `q51` |   1,940.8 |   1,459.9 |   +480.9 |   1,153.9 / 810.4 (1.42×) |    13,531 |       1,737 |        2,092 |       9,690 |        127.5 MB | 3 running-frame Window stages (`9.69 s` unattributed CPU = `71.6%` of total CPU on `128 MB` scanned)                                                                                                    |
+| `q22` |   1,025.9 |     547.7 |   +478.2 |     588.0 / 319.9 (1.84×) |     7,713 |         420 |        6,609 |         681 |         44.3 MB | 5-set `ROLLUP` over 4 string keys (`6.61 s` process on `44.3 MB`; `3.91×` faster than `stock_pushdown`, `1.74×` 8c→16c)                                                                                 |
+| `q24` |   1,309.2 |     875.3 |   +433.9 |     880.6 / 559.9 (1.57×) |     8,802 |       6,561 |        1,357 |         756 |        741.8 MB | 2-statement multi-way `store_sales`/`store_returns` join (`6.56 s` decode on `742 MB`; `1.21×` faster than `stock_pushdown`)                                                                            |
+| `q25` |     645.8 |     257.9 |   +387.9 |     416.5 / 181.8 (2.29×) |     4,247 |       3,703 |          141 |         383 |        532.0 MB | 3-fact join builds unfiltered `store_returns` + `catalog_sales` before selective `date_dim` (`d_moy=4`) filter                                                                                          |
+| `q17` |     592.6 |     213.3 |   +379.2 |     420.0 / 173.6 (2.42×) |     3,840 |       3,368 |           81 |         369 |        467.5 MB | 3-fact join builds unfiltered `store_returns` + `catalog_sales` before `1998Q1` `date_dim` filter (`3.37 s` decode)                                                                                     |
+| `q57` |     657.9 |     325.9 |   +332.0 |     423.1 / 206.5 (2.05×) |     4,310 |       1,277 |        1,719 |       1,276 |        124.3 MB | 3 Window stages (`1.28 s` unattributed CPU) + 2× unshared `catalog_sales` scan (`1.58×` faster than `stock_pushdown`)                                                                                   |
+| `q77` |     771.8 |     473.2 |   +298.7 |     512.6 / 305.3 (1.68×) |     5,368 |       5,042 |           36 |         290 |        580.6 MB | 6-branch `UNION` + `ROLLUP` over 3 sales/returns pairs (`5.04 s` decode on `581 MB`)                                                                                                                    |
+| `q49` |     951.0 |     664.4 |   +286.5 |     609.1 / 405.6 (1.50×) |     6,565 |       6,089 |           73 |         400 |        813.5 MB | 3-channel sales/returns `UNION` + `RANK() <= 10` (`6.09 s` decode on `814 MB`; `215 ms` `ready_wait`)                                                                                                   |
+| `q97` |     756.2 |     488.7 |   +267.5 |     490.1 / 293.1 (1.67×) |     4,667 |       1,628 |        2,055 |         960 |        265.5 MB | Full outer join of two distinct `(customer, item)` aggregates (`2.06 s` process + `0.96 s` unattributed CPU)                                                                                            |
+
+#### `q72` Bimodal Execution Note (Raw Scorecard Trials & 5-Repeat Check)
+
+With the exact same plan and `469.1 MB` `bytes_scanned`, `q72`
+`morsel_pushdown` is bimodal at 8 threads — landing either in a **fast mode**
+(`~1.67–1.74 s`, `~12.4–12.9 s` CPU, `~8.1–8.3 s` `process_work_ms`, lower
+`adaptive_row_filter_rgs`) or a **slow mode** (`~2.65–3.05 s`, `~20.1–23.4 s`
+CPU, `~15.1–17.9 s` `process_work_ms`, higher `adaptive_row_filter_rgs`),
+whereas all 16-thread trials ran in the `~20.2–22.4 s` CPU slow mode (and
+`stock_pushdown` stayed rock-steady across every repeat):
+
+| Run (SF=10 `q72`)     | Cores | Arm               | Raw Trial Wall Times (ms)                             | Median (ms) | CPU Range (s)                        | `process_work_ms` Range                | `adaptive_row_filter_rgs`      |
+| --------------------- | ----: | ----------------- | ----------------------------------------------------- | ----------: | ------------------------------------ | -------------------------------------- | ------------------------------ |
+| Scorecard (3 reps)    |    8c | `morsel_pushdown` | `1,668.3`, `1,719.6`, `2,645.0`                       | **1,719.6** | `12.36`, `12.81`, `20.14`            | `8,244`, `8,303`, `15,591`             | `60`, `154`, `240`             |
+| Scorecard (3 reps)    |    8c | `stock_pushdown`  | `2,456.2`, `2,397.8`, `2,444.4`                       |     2,444.4 | `16.91–16.92`                        | —                                      | `0`                            |
+| Scorecard (3 reps)    |   16c | `morsel_pushdown` | `1,714.1`, `1,520.1`, `1,596.0`                       | **1,596.0** | `22.23`, `20.97`, `22.37`            | `17,245`, `16,317`, `16,857`           | `815`, `319`, `578`            |
+| Scorecard (3 reps)    |   16c | `stock_pushdown`  | `1,456.3`, `1,431.0`, `1,444.0`                       |     1,444.0 | `17.24–17.54`                        | —                                      | `0`                            |
+| Dedicated 5-rep check |    8c | `morsel_pushdown` | `3,046.2`, `1,743.1`, `2,662.7`, `2,759.4`, `2,650.9` | **2,662.7** | `12.94` (fast); `20.28–23.36` (slow) | `8,106` (fast); `15,148–17,860` (slow) | `252` (fast); `275–686` (slow) |
+| Dedicated 5-rep check |    8c | `stock_pushdown`  | `2,373.7`, `2,379.9`, `2,331.5`, `2,334.4`, `2,327.2` |     2,334.4 | `16.78–17.15`                        | —                                      | `0`                            |
+| Dedicated 5-rep check |   16c | `morsel_pushdown` | `1,538.7`, `1,508.4`, `1,497.3`, `1,456.4`, `1,585.9` | **1,508.4** | `20.24–21.30`                        | `15,898–16,541`                        | `231–593`                      |
+| Dedicated 5-rep check |   16c | `stock_pushdown`  | `1,452.8`, `1,397.3`, `1,487.4`, `1,445.0`, `1,428.1` |     1,445.0 | `17.21–17.37`                        | —                                      | `0`                            |
+
+Consequently, both `q72`'s **`0.70×` vs. `stock_pushdown`** ratio at 8c
+(`0.70×` in fast mode vs. `1.08–1.14×` in slow mode, matching 16c's
+`1.04–1.11×`) and its **`1.08×` 8c→16c scaling** figure in Table 2 depend on
+which mode a run hits: the `1.08×` reflects a **mode flip** (8c median in the
+`~12.8 s` CPU fast mode vs. 16c consistently in the `~21–22 s` CPU slow mode),
+whereas within the slow mode 8c→16c scales **`1.66×`** in the scorecard run
+(`2,645.0 → 1,596.0 ms`) and **`1.77×`** in the 5-repeat rerun (`2,662.7 →
+1,508.4 ms`).
 
 ### Ranked Post-Wave-7 Engineering Priorities (SF=10 Findings)
 
@@ -671,13 +747,18 @@ sum gap because Morsel beats DuckDB by `−3,960 ms` on `q23`, `−955 ms` on `q
    `q72`, `q29`, `q25`, `q17` — `+3,159.0 ms` vs. DuckDB at 8c):** At SF=10,
    multi-fact join order becomes the single clearest opportunity: `q72` probes
    133.1M `inventory` rows into an unfiltered 14.4M-row `catalog_sales` build
-   table (causing a 16-core memory-bandwidth wall: `1.08×` scaling while CPU
-   climbs `12.81 → 22.37 s`); `q93` builds all 2.88M `store_returns` rows and
-   probes 28.8M `store_sales` rows before applying the single-row `reason`
-   filter; and `q29`/`q25`/`q17` build unfiltered `store_returns` and
-   `catalog_sales` before probing `date_dim`. Filtering fact tables through
-   selective dimension joins first (plus `LEFT`→`INNER` reduction when a
-   downstream filter rejects NULLs) cuts build sizes `20–100×`.
+   table before applying the selective `d_year`, `cd_marital_status`, and
+   `hd_buy_potential` filters (leaving even its fast mode `2.08×` behind DuckDB
+   and exposing bimodal probe-side `process_work_ms` / `adaptive_row_filter_rgs`
+   sensitivity across `12–13 s` vs. `20–23 s` CPU modes, where the `1.08×`
+   8c→16c headline is a mode flip rather than a scaling wall); `q93` builds all
+   2.88M `store_returns` rows and probes 28.8M `store_sales` rows before
+   applying the single-row `reason` filter; and `q29`/`q25`/`q17` build
+   unfiltered `store_returns` and `catalog_sales` before probing `date_dim`.
+   Filtering fact tables through selective dimension joins first (plus
+   `LEFT`→`INNER` reduction when a downstream filter rejects NULLs, and
+   stabilizing adaptive row-filter mode selection on `q72`) cuts build sizes
+   `20–100×`.
 2. **Generalized CTE / Multi-Branch Scan Sharing Across Differing Projections &
    Bucket Predicates (`q04`, `q28`, `q09`, `q11` — `+3,705.3 ms` vs. DuckDB at
    8c):** Wave 7A shared `web_sales` on `q04` (`Stage cse_2`), but `store_sales`
