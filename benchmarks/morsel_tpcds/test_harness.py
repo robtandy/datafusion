@@ -6,12 +6,14 @@ from decimal import Decimal
 import json
 import os
 from pathlib import Path
+import platform
 import subprocess
 import sys
 import tempfile
 import unittest
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 
 import harness
 
@@ -438,6 +440,33 @@ class EndToEndSmokeTests(unittest.TestCase):
             self.assertEqual([f.name for f in files_a], [f.name for f in files_b])
             for fa, fb in zip(files_a, files_b):
                 self.assertEqual(fa.read_bytes(), fb.read_bytes(), f"{table}/{fa.name}")
+
+    def test_streaming_multi_row_group_shards_and_mincore(self):
+        small_rg = 2048
+        rg_dir = Path(self.tmp.name) / "tpcds_sf001_rg2048"
+        harness.generate(rg_dir, sf=0.01, row_group_size=small_rg)
+        summary_default = harness.dataset_summary(self.data_dir)
+        summary_small = harness.dataset_summary(rg_dir)
+        self.assertEqual(summary_small["total_rows"], summary_default["total_rows"])
+        self.assertEqual(summary_small["total_files"], summary_default["total_files"])
+        self.assertGreater(
+            summary_small["total_row_groups"], summary_default["total_row_groups"]
+        )
+        # Verify streaming writer respects exact row_group_size on non-tail row groups.
+        inv_files = harness.table_files(rg_dir, "inventory")
+        for f in inv_files:
+            meta = pq.read_metadata(f)
+            for idx in range(meta.num_row_groups - 1):
+                self.assertEqual(meta.row_group(idx).num_rows, small_rg)
+            if meta.num_row_groups > 0:
+                self.assertLessEqual(
+                    meta.row_group(meta.num_row_groups - 1).num_rows, small_rg
+                )
+        if platform.system() == "Linux":
+            harness.warm_files(inv_files)
+            pages = harness.require_warm_cache(inv_files)
+            self.assertGreater(pages["total"], 0)
+            self.assertEqual(pages["resident"], pages["total"])
 
     def test_duckdb_single_multi_and_q90_smoke(self):
         dk = harness.DuckDbRunner(self.data_dir, threads=2, timeout=30)
