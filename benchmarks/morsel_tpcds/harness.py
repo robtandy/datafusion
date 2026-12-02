@@ -21,6 +21,7 @@ import tempfile
 import time
 
 import duckdb
+import numpy as np
 import pyarrow as pa
 import pyarrow.ipc as pa_ipc
 import pyarrow.parquet as pq
@@ -74,9 +75,11 @@ CLICKHOUSE_SQL_FLAGS: tuple[str, ...] = (
 
 # Queries where DataFusion's PostgreSQL-style integer division (`INT / INT` truncates)
 # legitimately differs from DuckDB's float division (`INT / INT` returns DOUBLE).
-# On these queries we strictly verify `morsel_pushdown == stock_default` and
-# `stock_pushdown == stock_default` while documenting the cross-engine division rule.
-DATAFUSION_INT_DIV_QUERIES: frozenset[str] = frozenset({"q21", "q78", "q83"})
+# `q34` (`hd_dep_count / hd_vehicle_count > 1.2`) returns 0 rows at SF=1 but surfaces
+# at SF=10+ once `store.s_county` matches rows. On these queries we strictly verify
+# `morsel_pushdown == stock_default` and `stock_pushdown == stock_default` while
+# documenting the cross-engine division rule.
+DATAFUSION_INT_DIV_QUERIES: frozenset[str] = frozenset({"q21", "q34", "q78", "q83"})
 
 _BENCHMARK_RUN_RE = re.compile(r"^run\s+(\S+)\s*$", re.MULTILINE)
 _BENCHMARK_NAME_RE = re.compile(r"^name\s+(\S+)\s*$", re.MULTILINE)
@@ -554,15 +557,16 @@ def _write_ordered_table_shards(
     written_bytes = 0
 
     shard_idx = 0
-    shard_batches: list[pa.RecordBatch] = []
     shard_rows = 0
+    rg_batches: list[pa.RecordBatch] = []
+    rg_rows = 0
     row_pos = 0
+    active_file: Path | None = None
+    active_writer: pq.ParquetWriter | None = None
 
-    def flush_shard(idx: int, batches: list[pa.RecordBatch]):
-        nonlocal written_files, written_rgs, written_bytes
-        shard = pa.Table.from_batches(batches, schema=schema)
+    def open_shard(idx: int) -> tuple[Path, pq.ParquetWriter]:
         out_file = table_dir / f"part-{idx:06d}.parquet"
-        with pq.ParquetWriter(
+        writer = pq.ParquetWriter(
             out_file,
             schema,
             compression="zstd",
@@ -571,30 +575,47 @@ def _write_ordered_table_shards(
             write_statistics=True,
             version="2.6",
             data_page_version="1.0",
-        ) as writer:
-            writer.write_table(shard, row_group_size=row_group_size)
-        meta = pq.read_metadata(out_file)
-        written_files += 1
-        written_rgs += meta.num_row_groups
-        written_bytes += out_file.stat().st_size
+        )
+        return out_file, writer
 
-    for batch in reader:
-        if batch.num_rows == 0:
-            continue
-        offset = 0
-        while offset < batch.num_rows:
-            lo, hi = bounds[shard_idx]
-            need = (hi - lo) - shard_rows
-            take = min(need, batch.num_rows - offset)
-            shard_batches.append(batch.slice(offset, take))
-            shard_rows += take
-            offset += take
-            row_pos += take
-            if shard_rows == hi - lo:
-                flush_shard(shard_idx, shard_batches)
-                shard_batches = []
-                shard_rows = 0
-                shard_idx += 1
+    try:
+        for batch in reader:
+            if batch.num_rows == 0:
+                continue
+            offset = 0
+            while offset < batch.num_rows:
+                lo, hi = bounds[shard_idx]
+                if active_writer is None:
+                    active_file, active_writer = open_shard(shard_idx)
+                shard_remaining = (hi - lo) - shard_rows
+                rg_remaining = row_group_size - rg_rows
+                take = min(shard_remaining, rg_remaining, batch.num_rows - offset)
+                rg_batches.append(batch.slice(offset, take))
+                rg_rows += take
+                shard_rows += take
+                offset += take
+                row_pos += take
+
+                shard_done = shard_rows == hi - lo
+                if rg_rows == row_group_size or shard_done:
+                    chunk = pa.Table.from_batches(rg_batches, schema=schema)
+                    active_writer.write_table(chunk, row_group_size=row_group_size)
+                    rg_batches = []
+                    rg_rows = 0
+                if shard_done:
+                    active_writer.close()
+                    active_writer = None
+                    assert active_file is not None
+                    meta = pq.read_metadata(active_file)
+                    written_files += 1
+                    written_rgs += meta.num_row_groups
+                    written_bytes += active_file.stat().st_size
+                    active_file = None
+                    shard_rows = 0
+                    shard_idx += 1
+    finally:
+        if active_writer is not None:
+            active_writer.close()
 
     if row_pos != total_rows or shard_idx != len(bounds):
         raise RuntimeError(
@@ -613,19 +634,26 @@ def generate(path: Path, sf: float, row_group_size: int = DEFAULT_ROW_GROUP_SIZE
     if path.exists():
         raise FileExistsError(f"output directory already exists: {path}")
     path.mkdir(parents=True)
-    con = duckdb.connect(":memory:")
-    con.execute("SET threads = 1")
-    con.execute(f"CALL dsdgen(sf={sf})")
+    with tempfile.TemporaryDirectory(prefix=".tpcds-gen-", dir=path.parent) as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        db_target = str(tmp_path / "tpcds.duckdb") if sf >= 5.0 else ":memory:"
+        con = duckdb.connect(db_target)
+        try:
+            spill_dir = (tmp_path / "spill").as_posix().replace("'", "''")
+            con.execute(f"SET temp_directory = '{spill_dir}'")
+            con.execute("SET threads = 1")
+            con.execute(f"CALL dsdgen(sf={sf})")
 
-    summary = {}
-    for table, (pk_cols, nfiles) in TPCDS_TABLES.items():
-        table_dir = path / table
-        table_dir.mkdir()
-        summary[table] = _write_ordered_table_shards(
-            con, table, pk_cols, nfiles, table_dir, row_group_size
-        )
-        con.execute(f"DROP TABLE {table}")
-    con.close()
+            summary = {}
+            for table, (pk_cols, nfiles) in TPCDS_TABLES.items():
+                table_dir = path / table
+                table_dir.mkdir()
+                summary[table] = _write_ordered_table_shards(
+                    con, table, pk_cols, nfiles, table_dir, row_group_size
+                )
+                con.execute(f"DROP TABLE {table}")
+        finally:
+            con.close()
     return summary
 
 
@@ -681,16 +709,19 @@ def cache_pages(files: list[Path]) -> dict[str, int] | None:
                 != 0
             ):
                 raise OSError(ctypes.get_errno(), "mincore failed", str(path))
-            resident += sum(p & 1 for p in status)
+            resident += int((np.frombuffer(status, dtype=np.uint8) & 1).sum())
             total += pages
     return {"resident": resident, "total": total}
 
 
 def warm_files(files: list[Path]):
+    # Read each file twice so Linux promotes its pages to the active file LRU
+    # list and avoids reclaiming unread Parquet columns during heavy hash aggs.
     for path in files:
-        with path.open("rb") as file:
-            while file.read(1 << 20):
-                pass
+        for _ in range(2):
+            with path.open("rb") as file:
+                while file.read(1 << 20):
+                    pass
 
 
 def require_warm_cache(files: list[Path]) -> dict[str, int]:
