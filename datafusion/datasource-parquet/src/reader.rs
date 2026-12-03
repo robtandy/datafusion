@@ -46,7 +46,7 @@ use std::sync::Arc;
 /// such as pre-cached metadata, I/O coalescing, etc.
 ///
 /// See [`DefaultParquetFileReaderFactory`] for a simple implementation.
-pub trait ParquetFileReaderFactory: Debug + Send + Sync + 'static {
+pub trait ParquetFileReaderFactory: Debug + Send + Sync + Any {
     /// Provides an `AsyncFileReader` for reading data from a parquet file specified
     ///
     /// # Notes
@@ -68,6 +68,15 @@ pub trait ParquetFileReaderFactory: Debug + Send + Sync + 'static {
         metadata_size_hint: Option<usize>,
         metrics: ParquetMetricSet,
     ) -> datafusion_common::Result<Box<dyn AsyncFileReader + Send>>;
+
+    /// Optional [`ObjectStore`] backing direct parallel byte-range reads and
+    /// multi-row-group prefetching for buffered morsel execution.
+    ///
+    /// Returns `None` by default so custom factories with side effects or
+    /// non-`ObjectStore` transports keep exclusive control through `create_reader`.
+    fn direct_object_store(&self) -> Option<Arc<dyn ObjectStore>> {
+        None
+    }
 }
 
 /// Default implementation of [`ParquetFileReaderFactory`]
@@ -89,6 +98,10 @@ impl DefaultParquetFileReaderFactory {
 }
 
 impl ParquetFileReaderFactory for DefaultParquetFileReaderFactory {
+    fn direct_object_store(&self) -> Option<Arc<dyn ObjectStore>> {
+        Some(Arc::clone(&self.store))
+    }
+
     fn create_reader(
         &self,
         _partition_index: usize,
@@ -164,6 +177,10 @@ pub struct ParquetFileReader {
 }
 
 impl ParquetFileReaderFactory for CachedParquetFileReaderFactory {
+    fn direct_object_store(&self) -> Option<Arc<dyn ObjectStore>> {
+        Some(Arc::clone(&self.store))
+    }
+
     fn create_reader(
         &self,
         _partition_index: usize,

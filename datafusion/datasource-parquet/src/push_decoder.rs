@@ -47,7 +47,7 @@ use parquet::DecodeResult;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::metrics::ArrowReaderMetrics;
 use parquet::arrow::arrow_reader::{
-    ArrowReaderMetadata, ParquetRecordBatchReader, RowSelectionPolicy,
+    ArrowReaderMetadata, ParquetRecordBatchReader, RowFilter, RowSelectionPolicy,
 };
 use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::arrow::push_decoder::{ParquetPushDecoder, ParquetPushDecoderBuilder};
@@ -61,6 +61,11 @@ use datafusion_pruning::{PruningPredicate, PruningPredicateBuilder};
 
 use crate::access_plan::PreparedAccessPlan;
 use crate::decoder_projection::DecoderProjection;
+use crate::metrics::ParquetFileMetrics;
+use crate::row_filter::{
+    PrebuiltRowFilterCandidate, prebuild_row_filter_candidates_with_grouping,
+    row_filter_from_prebuilt, row_filter_from_prebuilt_with_order,
+};
 use crate::row_group_filter::RowGroupPruningStatistics;
 
 /// Shared options applied to the [`ParquetPushDecoderBuilder`] for a file
@@ -109,6 +114,8 @@ impl DecoderBuilderConfig<'_> {
 #[derive(Debug, Clone)]
 pub(crate) struct RgPlanEntry {
     pub(crate) rg_index: usize,
+    pub(crate) bytes: u64,
+    pub(crate) fully_matched: bool,
 }
 
 /// Runtime row-group pruner driven by a dynamic predicate (e.g. the
@@ -277,6 +284,124 @@ pub(crate) struct PushDecoderStreamState {
     pub(crate) row_group_pruner: Option<RowGroupPruner>,
     /// Count of row groups skipped at runtime by [`Self::row_group_pruner`].
     pub(crate) row_groups_pruned_dynamic: Count,
+}
+
+/// A reusable, `Arc`-shared list of prebuilt row-filter candidates.
+///
+/// Wrapping the `Arc<Vec<_>>` keeps the "prebuilt candidates" concept behind
+/// a named type and makes cloning it into stream state cheap.
+#[derive(Clone)]
+pub(crate) struct PrebuiltRowFilterCandidateList {
+    inner: Arc<Vec<PrebuiltRowFilterCandidate>>,
+}
+
+impl PrebuiltRowFilterCandidateList {
+    fn new(candidates: Vec<PrebuiltRowFilterCandidate>) -> Self {
+        Self {
+            inner: Arc::new(candidates),
+        }
+    }
+
+    fn as_slice(&self) -> &[PrebuiltRowFilterCandidate] {
+        &self.inner
+    }
+}
+
+/// Cache that lets [`PushDecoderStreamState`] rebuild the parquet
+/// [`RowFilter`] mid-scan: it keeps the prebuilt candidate list alongside the
+/// stream so a non-fully-matched row group can be re-wrapped into a fresh
+/// [`RowFilter`] without redoing the tree walks and column resolution the
+/// initial build did.
+pub(crate) struct RowFilterContext {
+    /// Prebuilt candidates: expression already column-reassigned, projection
+    /// mask already resolved. Shared across the file's row groups.
+    pub(crate) prebuilt: PrebuiltRowFilterCandidateList,
+    pub(crate) reorder_predicates: bool,
+    pub(crate) file_metrics: ParquetFileMetrics,
+    #[allow(dead_code)]
+    pub(crate) max_predicate_cache_size: Option<usize>,
+}
+
+impl RowFilterContext {
+    /// Precompute the candidate list from the raw predicate + file schema +
+    /// metadata. Returns `None` when the predicate has no push-downable
+    /// conjuncts (mirrors the file-open path behaviour).
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn try_new(
+        predicate: &Arc<dyn PhysicalExpr>,
+        physical_file_schema: &SchemaRef,
+        file_metadata: &Arc<ParquetMetaData>,
+        reorder_predicates: bool,
+        file_metrics: ParquetFileMetrics,
+        max_predicate_cache_size: Option<usize>,
+        group_same_column: bool,
+        surviving_row_groups: Option<&[usize]>,
+        conjunct_analyzer: Option<&crate::opener::ConjunctAnalyzer>,
+        skip_redundant_conjunct: Option<&crate::opener::RowFilterSkipPredicate>,
+    ) -> Option<Self> {
+        match prebuild_row_filter_candidates_with_grouping(
+            predicate,
+            physical_file_schema,
+            file_metadata.as_ref(),
+            group_same_column,
+            surviving_row_groups,
+            conjunct_analyzer,
+            skip_redundant_conjunct,
+        ) {
+            Ok(Some(prebuilt)) => Some(Self {
+                prebuilt: PrebuiltRowFilterCandidateList::new(prebuilt),
+                reorder_predicates,
+                file_metrics,
+                max_predicate_cache_size,
+            }),
+            Ok(None) => None,
+            Err(e) => {
+                debug!("Ignoring error prebuilding row filter candidates: {e}");
+                None
+            }
+        }
+    }
+
+    /// Whether any pushed-down predicate reads this Parquet leaf column.
+    pub(crate) fn reads_leaf(&self, leaf_idx: usize) -> bool {
+        self.prebuilt
+            .as_slice()
+            .iter()
+            .any(|candidate| candidate.reads_leaf(leaf_idx))
+    }
+
+    /// Number of conjunct predicates in the [`RowFilter`] built by this context.
+    pub(crate) fn num_predicates(&self) -> usize {
+        self.prebuilt.as_slice().len()
+    }
+
+    /// Prebuilt candidates for adaptive ordering on the native buffered morsel path.
+    pub(crate) fn candidates(&self) -> &[PrebuiltRowFilterCandidate] {
+        self.prebuilt.as_slice()
+    }
+
+    /// Build a fresh [`RowFilter`] for the next non-fully-matched run using
+    /// the cached candidates. Cheap: no tree walks, only counter allocation
+    /// and (optionally) a sort by `required_bytes`.
+    ///
+    /// Infallible by construction: [`Self::try_new`] only produces a context
+    /// when the prebuilt candidate list is non-empty.
+    pub(crate) fn build_row_filter(&self) -> RowFilter {
+        row_filter_from_prebuilt(
+            self.prebuilt.as_slice(),
+            self.reorder_predicates,
+            &self.file_metrics,
+        )
+    }
+
+    /// Build a fresh [`RowFilter`] using an explicit candidate `permutation`.
+    pub(crate) fn build_row_filter_with_order(&self, permutation: &[usize]) -> RowFilter {
+        row_filter_from_prebuilt_with_order(
+            self.prebuilt.as_slice(),
+            permutation,
+            &self.file_metrics,
+        )
+    }
 }
 
 impl PushDecoderStreamState {
@@ -685,7 +810,11 @@ mod metric_tests {
     fn advance_rg_plan_to_pops_up_to_target() {
         let mut plan: VecDeque<RgPlanEntry> = [0usize, 1, 2, 3]
             .into_iter()
-            .map(|rg_index| RgPlanEntry { rg_index })
+            .map(|rg_index| RgPlanEntry {
+                rg_index,
+                bytes: 0,
+                fully_matched: false,
+            })
             .collect();
         PushDecoderStreamState::advance_rg_plan_to(&mut plan, 2).unwrap();
         assert_eq!(
@@ -699,7 +828,11 @@ mod metric_tests {
     fn advance_rg_plan_to_errors_when_target_absent() {
         let mut plan: VecDeque<RgPlanEntry> = [0usize, 1, 2]
             .into_iter()
-            .map(|rg_index| RgPlanEntry { rg_index })
+            .map(|rg_index| RgPlanEntry {
+                rg_index,
+                bytes: 0,
+                fully_matched: false,
+            })
             .collect();
         let err = PushDecoderStreamState::advance_rg_plan_to(&mut plan, 5)
             .expect_err("a target absent from the plan must be an internal error");

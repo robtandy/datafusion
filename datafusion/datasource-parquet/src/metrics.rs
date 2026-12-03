@@ -278,6 +278,72 @@ impl ParquetMetricSet {
     }
 }
 
+pub(crate) type ParquetFileMetrics = ParquetMetricSet;
+
+#[derive(Debug)]
+pub(crate) struct ByteProgress {
+    remaining: usize,
+    bytes_processed: Count,
+}
+
+impl ByteProgress {
+    pub(crate) fn new(total: u64, bytes_processed: Count) -> Self {
+        Self {
+            remaining: usize::try_from(total).unwrap_or(usize::MAX),
+            bytes_processed,
+        }
+    }
+
+    pub(crate) fn credit(&mut self, bytes: u64) {
+        let bytes = usize::try_from(bytes)
+            .unwrap_or(usize::MAX)
+            .min(self.remaining);
+        self.remaining -= bytes;
+        self.bytes_processed.add(bytes);
+    }
+}
+
+impl Drop for ByteProgress {
+    fn drop(&mut self) {
+        let remaining = self.remaining;
+        self.remaining = 0;
+        self.bytes_processed.add(remaining);
+    }
+}
+
+pub(crate) struct RowFilterSkippedFullyMatchedMetric {
+    metrics: ExecutionPlanMetricsSet,
+    partition: usize,
+    filename: String,
+    count: Option<Count>,
+}
+
+impl RowFilterSkippedFullyMatchedMetric {
+    pub(crate) fn new(
+        metrics: &ExecutionPlanMetricsSet,
+        partition: usize,
+        filename: &str,
+    ) -> Self {
+        Self {
+            metrics: metrics.clone(),
+            partition,
+            filename: filename.to_string(),
+            count: None,
+        }
+    }
+
+    pub(crate) fn add_one(&mut self) {
+        let count = self.count.get_or_insert_with(|| {
+            MetricBuilder::new(&self.metrics)
+                .with_new_label("filename", self.filename.clone())
+                .with_type(MetricType::Summary)
+                .with_category(MetricCategory::Rows)
+                .counter("row_filter_skipped_fully_matched", self.partition)
+        });
+        count.add(1);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

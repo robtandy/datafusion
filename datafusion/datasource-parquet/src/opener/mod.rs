@@ -17,25 +17,39 @@
 
 //! [`ParquetMorselizer`] state machines for opening Parquet files
 
+mod buffered;
+pub(crate) use buffered::PrefetchModeController;
 mod early_stop;
 mod encryption;
 
+pub(crate) use self::buffered::SplitContext;
+pub use self::buffered::{
+    AdaptiveRowFilterConfig, AdaptiveRowFilterContext, AdaptiveRowFilterMode,
+    ConjunctAnalyzer, ParquetSplitConfig, RgFilterMode, RgProbeHandle,
+    RowFilterSkipPredicate, capture_rg_handle,
+};
+use self::buffered::{
+    BufferedReaders, FilteredBufferedReadersConfig, PlainBufferedReaders,
+};
 use self::early_stop::EarlyStoppingStream;
 #[cfg(feature = "parquet_encryption")]
 use self::encryption::EncryptionContext;
 use crate::access_plan::PreparedAccessPlan;
 use crate::decoder_projection::DecoderProjection;
+use crate::metrics::{ByteProgress, RowFilterSkippedFullyMatchedMetric};
 use crate::page_filter::PagePruningAccessPlanFilter;
 use crate::push_decoder::{
-    DecoderBuilderConfig, PushDecoderStreamState, RgPlanEntry, RowGroupPruner,
+    DecoderBuilderConfig, PushDecoderStreamState, RgPlanEntry, RowFilterContext,
+    RowGroupPruner,
 };
-use crate::row_filter::RowFilterGenerator;
+use crate::row_filter::build_row_filter;
 use crate::row_group_filter::RowGroupAccessPlanFilter;
 use crate::{
     BloomFilterStatistics, Int96Coercer, ParquetAccessPlan, ParquetFileReaderFactory,
-    ParquetMetricSet, ParquetRowSelection, ParquetVirtualColumn,
+    ParquetMetricSet, ParquetRowSelection, ParquetVirtualColumn, RowGroupAccess,
     apply_file_schema_type_coercions,
 };
+use datafusion_physical_plan::metrics::MetricBuilder;
 use arrow::array::RecordBatch;
 use arrow::datatypes::DataType;
 use datafusion_datasource::morsel::{Morsel, MorselPlan, MorselPlanner, Morselizer};
@@ -71,6 +85,7 @@ use datafusion_common::config::EncryptionFactoryOptions;
 use datafusion_execution::parquet_encryption::EncryptionFactory;
 use futures::{FutureExt, StreamExt, future::BoxFuture, stream::BoxStream};
 use log::debug;
+use object_store::ObjectStore;
 use parquet::arrow::ParquetRecordBatchStreamBuilder;
 use parquet::arrow::arrow_reader::metrics::ArrowReaderMetrics;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
@@ -301,6 +316,11 @@ pub(super) struct ParquetMorselizer {
     /// Per-scan virtual-column state (validation already performed). `None`
     /// when no virtual columns are requested — the common path.
     pub(crate) virtual_state: Option<Arc<VirtualColumnsState>>,
+    pub(super) buffered: bool,
+    pub(super) direct_store: Option<Arc<dyn ObjectStore>>,
+    pub(super) split_context: Option<Arc<SplitContext>>,
+    pub(super) adaptive_context: Option<Arc<AdaptiveRowFilterContext>>,
+    pub(super) prefetch_controller: Option<Arc<PrefetchModeController>>,
 }
 
 impl fmt::Debug for ParquetMorselizer {
@@ -389,12 +409,12 @@ enum ParquetOpenState {
     LoadBloomFilters(BoxFuture<'static, Result<BloomFiltersLoadedParquetOpen>>),
     /// Pruning with preloaded Bloom Filters
     PruneWithBloomFilters(Box<BloomFiltersLoadedParquetOpen>),
-    /// Builds the final reader stream
-    ///
-    /// TODO: split state as this currently does both I/O and CPU work.
+    /// Initialize the decoder for the selected row groups.
     BuildStream(Box<RowGroupsPrunedParquetOpen>),
-    /// Terminal state: the final opened stream is ready to return.
+    /// Stock scan: drive data I/O while polling the file stream.
     Ready(BoxStream<'static, Result<RecordBatch>>),
+    /// Native scan: drive data I/O in pending planners before publishing readers.
+    Buffered(Box<BufferedReaders>),
     /// Terminal state: reading complete
     Done,
 }
@@ -414,6 +434,7 @@ impl fmt::Debug for ParquetOpenState {
             ParquetOpenState::PruneWithBloomFilters(_) => "PruneWithBloomFilters",
             ParquetOpenState::BuildStream(_) => "BuildStream",
             ParquetOpenState::Ready(_) => "Ready",
+            ParquetOpenState::Buffered(_) => "Buffered",
             ParquetOpenState::Done => "Done",
         };
         f.write_str(state)
@@ -426,16 +447,22 @@ struct PreparedParquetOpen {
     file_range: Option<datafusion_datasource::FileRange>,
     extensions: datafusion_datasource::FileExtensions,
     file_name: String,
+    metrics: ExecutionPlanMetricsSet,
     metric_set: ParquetMetricSet,
     file_pruner: Option<FilePruner>,
     metadata_size_hint: Option<usize>,
     parquet_file_reader_factory: Arc<dyn ParquetFileReaderFactory>,
+    direct_store: Option<Arc<dyn ObjectStore>>,
+    split_context: Option<Arc<SplitContext>>,
+    adaptive_context: Option<Arc<AdaptiveRowFilterContext>>,
+    prefetch_controller: Option<Arc<PrefetchModeController>>,
     async_file_reader: Box<dyn AsyncFileReader>,
     batch_size: usize,
     logical_file_schema: SchemaRef,
     physical_file_schema: SchemaRef,
     output_schema: SchemaRef,
     projection: ProjectionExprs,
+    bulk_projection: Option<(ProjectionExprs, SchemaRef)>,
     predicate: Option<Arc<dyn PhysicalExpr>>,
     /// Per-scan virtual-column state, Arc-cloned from [`ParquetMorselizer`] so
     /// each file shares validated fields, precomputed null replacements, and
@@ -444,6 +471,7 @@ struct PreparedParquetOpen {
     virtual_state: Option<Arc<VirtualColumnsState>>,
     reorder_predicates: bool,
     pushdown_filters: bool,
+    group_row_filter_conjuncts: bool,
     force_filter_selections: bool,
     enable_page_index: bool,
     enable_bloom_filter: bool,
@@ -486,6 +514,93 @@ struct FiltersPreparedParquetOpen {
 struct RowGroupsPrunedParquetOpen {
     prepared: FiltersPreparedParquetOpen,
     row_groups: RowGroupAccessPlanFilter,
+    /// Built lazily for external-selection index checks and reused by the stream.
+    decoder_read_plans: Option<DecoderReadPlans>,
+}
+
+/// Per-file projection and filter plans shared by index loading and decoding.
+struct DecoderReadPlans {
+    projection: DecoderProjection,
+    bulk_projection: Option<DecoderProjection>,
+    row_filter_context: Option<RowFilterContext>,
+}
+
+impl DecoderReadPlans {
+    fn try_new(
+        prepared: &PreparedParquetOpen,
+        metadata: &ArrowReaderMetadata,
+        surviving_row_groups: &[usize],
+    ) -> Result<Self> {
+        // Build the decoder projection (mask + per-batch transform) in a
+        // single call. Encapsulating it behind `DecoderProjection` keeps the
+        // opener's orchestration body focused on filter / decoder / stream
+        // wiring. The file-column projection excludes virtual columns and
+        // respects nested field projections.
+        let projection = DecoderProjection::try_new(
+            &prepared.projection,
+            &prepared.physical_file_schema,
+            metadata.parquet_schema(),
+            &prepared.output_schema,
+            prepared.virtual_state.as_deref(),
+        )?;
+        let bulk_projection = prepared
+            .bulk_projection
+            .as_ref()
+            .map(|(bulk_proj, bulk_schema)| {
+                DecoderProjection::try_new(
+                    bulk_proj,
+                    &prepared.physical_file_schema,
+                    metadata.parquet_schema(),
+                    bulk_schema,
+                    prepared.virtual_state.as_deref(),
+                )
+            })
+            .transpose()?;
+        let pushdown_predicate = prepared
+            .pushdown_filters
+            .then_some(prepared.predicate.as_ref())
+            .flatten();
+        // Precompute the candidate list once per file. Both the initial
+        // `RowFilter` and any per-RG rebuilds (via
+        // `RowFilterContext::build_row_filter`) reuse it, so tree walks
+        // (`reassign_expr_columns`) and column resolution only run once —
+        // not once per row group.
+        let row_filter_context = pushdown_predicate.and_then(|predicate| {
+            RowFilterContext::try_new(
+                predicate,
+                &prepared.physical_file_schema,
+                metadata.metadata(),
+                prepared.reorder_predicates,
+                prepared.metric_set.clone(),
+                prepared.max_predicate_cache_size,
+                prepared.group_row_filter_conjuncts,
+                (prepared.group_row_filter_conjuncts
+                    && prepared.enable_row_group_stats_pruning)
+                    .then_some(surviving_row_groups),
+                prepared
+                    .adaptive_context
+                    .as_ref()
+                    .and_then(|ctx| ctx.analyzer()),
+                prepared
+                    .adaptive_context
+                    .as_ref()
+                    .and_then(|ctx| ctx.skip_row_filter_conjunct()),
+            )
+        });
+        Ok(Self {
+            projection,
+            bulk_projection,
+            row_filter_context,
+        })
+    }
+
+    fn reads_leaf(&self, leaf_idx: usize) -> bool {
+        self.projection.projection_mask().leaf_included(leaf_idx)
+            || self
+                .row_filter_context
+                .as_ref()
+                .is_some_and(|context| context.reads_leaf(leaf_idx))
+    }
 }
 
 /// State of [`ParquetOpenState`]
@@ -506,7 +621,7 @@ impl ParquetOpenState {
     /// driver loop can poll their inner futures separately.
     ///
     /// Implements state machine described in [`ParquetOpenState`]
-    fn transition(self) -> Result<ParquetOpenState> {
+    fn transition(self, buffered: bool) -> Result<ParquetOpenState> {
         match self {
             ParquetOpenState::Start {
                 prepared,
@@ -552,8 +667,11 @@ impl ParquetOpenState {
                 )))
             }
             ParquetOpenState::PruneWithStatistics(prepared) => {
-                let prepared_row_groups = (*prepared).prune_row_groups()?;
-                if prepared_row_groups.should_load_page_index() {
+                let mut prepared_row_groups = (*prepared).prune_row_groups()?;
+                if prepared_row_groups.row_groups.is_fully_pruned() {
+                    return Ok(ParquetOpenState::Done);
+                }
+                if prepared_row_groups.should_load_page_index_for_mode(buffered)? {
                     Ok(ParquetOpenState::LoadPageIndex(
                         prepared_row_groups.load_page_index().boxed(),
                     ))
@@ -578,13 +696,17 @@ impl ParquetOpenState {
             ParquetOpenState::LoadBloomFilters(future) => {
                 Ok(ParquetOpenState::LoadBloomFilters(future))
             }
-            ParquetOpenState::PruneWithBloomFilters(loaded) => Ok(
-                ParquetOpenState::BuildStream(Box::new(loaded.prune_bloom_filters())),
-            ),
-            ParquetOpenState::BuildStream(prepared) => {
-                Ok(ParquetOpenState::Ready(prepared.build_stream()?))
+            ParquetOpenState::PruneWithBloomFilters(loaded) => {
+                let pruned = loaded.prune_bloom_filters();
+                if pruned.row_groups.is_fully_pruned() {
+                    return Ok(ParquetOpenState::Done);
+                }
+                Ok(ParquetOpenState::BuildStream(Box::new(pruned)))
             }
-            ParquetOpenState::Ready(stream) => Ok(ParquetOpenState::Ready(stream)),
+            ParquetOpenState::BuildStream(prepared) => prepared.build_output(buffered),
+            ready @ (ParquetOpenState::Ready(_) | ParquetOpenState::Buffered(_)) => {
+                Ok(ready)
+            }
             ParquetOpenState::Done => {
                 panic!("ParquetOpenFuture polled after completion");
             }
@@ -620,6 +742,7 @@ impl Morsel for ParquetStreamMorsel {
 struct ParquetMorselPlanner {
     /// Ready to perform CPU-only planning work.
     state: ParquetOpenState,
+    buffered: bool,
 }
 
 impl fmt::Debug for ParquetMorselPlanner {
@@ -642,7 +765,10 @@ impl ParquetMorselPlanner {
         let state = ParquetOpenState::Start {
             prepared: Box::new(prepared),
         };
-        Ok(Self { state })
+        Ok(Self {
+            state,
+            buffered: morselizer.buffered,
+        })
     }
 
     /// Schedule an I/O future that resolves to the next planner to run.
@@ -654,13 +780,16 @@ impl ParquetMorselPlanner {
     /// 3. returns a [`MorselPlan`] containing the boxed future for the caller
     ///    to poll
     ///
-    fn schedule_io<F>(future: F) -> MorselPlan
+    fn schedule_io<F>(buffered: bool, future: F) -> MorselPlan
     where
         F: Future<Output = Result<ParquetOpenState>> + Send + 'static,
     {
         let io_future = async move {
             let next_state = future.await?;
-            Ok(Box::new(ParquetMorselPlanner { state: next_state }) as _)
+            Ok(Box::new(ParquetMorselPlanner {
+                state: next_state,
+                buffered,
+            }) as _)
         };
         MorselPlan::new().with_pending_planner(io_future)
     }
@@ -672,29 +801,30 @@ impl MorselPlanner for ParquetMorselPlanner {
             return Ok(None);
         }
 
-        let state = self.state.transition()?;
+        let buffered = self.buffered;
+        let state = self.state.transition(buffered)?;
 
         match state {
             #[cfg(feature = "parquet_encryption")]
             ParquetOpenState::LoadEncryption(future) => {
-                Ok(Some(Self::schedule_io(async move {
+                Ok(Some(Self::schedule_io(buffered, async move {
                     Ok(ParquetOpenState::PruneFile(future.await?))
                 })))
             }
             ParquetOpenState::LoadMetadata(future) => {
-                Ok(Some(Self::schedule_io(async move {
+                Ok(Some(Self::schedule_io(buffered, async move {
                     Ok(ParquetOpenState::PrepareFilters(Box::new(future.await?)))
                 })))
             }
             ParquetOpenState::LoadPageIndex(future) => {
-                Ok(Some(Self::schedule_io(async move {
+                Ok(Some(Self::schedule_io(buffered, async move {
                     Ok(ParquetOpenState::LoadBloomFilters(
                         future.await?.load_bloom_filters().boxed(),
                     ))
                 })))
             }
             ParquetOpenState::LoadBloomFilters(future) => {
-                Ok(Some(Self::schedule_io(async move {
+                Ok(Some(Self::schedule_io(buffered, async move {
                     Ok(ParquetOpenState::PruneWithBloomFilters(Box::new(
                         future.await?,
                     )))
@@ -705,11 +835,14 @@ impl MorselPlanner for ParquetMorselPlanner {
                     vec![Box::new(ParquetStreamMorsel::new(stream))];
                 Ok(Some(MorselPlan::new().with_morsels(morsels)))
             }
+            ParquetOpenState::Buffered(readers) => readers.plan(),
             ParquetOpenState::Done => Ok(None),
-            cpu_state => Ok(Some(
-                MorselPlan::new()
-                    .with_planners(vec![Box::new(Self { state: cpu_state })]),
-            )),
+            cpu_state => Ok(Some(MorselPlan::new().with_planners(vec![Box::new(
+                Self {
+                    state: cpu_state,
+                    buffered,
+                },
+            )]))),
         }
     }
 }
@@ -789,11 +922,21 @@ impl ParquetMorselizer {
         ));
 
         let mut projection = self.projection.clone();
+        let mut bulk_projection = self
+            .adaptive_context
+            .as_ref()
+            .and_then(|ctx| ctx.bulk_projection().cloned());
         let mut predicate = self.predicate.clone();
         if !literal_columns.is_empty() {
             projection = projection.try_map_exprs(|expr| {
                 replace_columns_with_literals(Arc::clone(&expr), &literal_columns)
             })?;
+            if let Some((bulk_proj, bulk_schema)) = bulk_projection {
+                let rewritten = bulk_proj.try_map_exprs(|expr| {
+                    replace_columns_with_literals(Arc::clone(&expr), &literal_columns)
+                })?;
+                bulk_projection = Some((rewritten, bulk_schema));
+            }
             predicate = predicate
                 .map(|p| replace_columns_with_literals(p, &literal_columns))
                 .transpose()?;
@@ -801,6 +944,10 @@ impl ParquetMorselizer {
 
         // Replace any `input_file_name()` UDFs in the projection with a literal for this file.
         projection = rewrite_input_file_name_in_projection(projection, &file_name)?;
+        if let Some((bulk_proj, bulk_schema)) = bulk_projection {
+            let rewritten = rewrite_input_file_name_in_projection(bulk_proj, &file_name)?;
+            bulk_projection = Some((rewritten, bulk_schema));
+        }
 
         let predicate_creation_errors = metric_set.predicate_creation_errors.clone();
 
@@ -824,20 +971,27 @@ impl ParquetMorselizer {
             file_range,
             extensions,
             file_name,
+            metrics: self.metrics.clone(),
             metric_set,
             file_pruner,
             metadata_size_hint,
             parquet_file_reader_factory: Arc::clone(&self.parquet_file_reader_factory),
+            direct_store: self.direct_store.as_ref().map(Arc::clone),
+            split_context: self.split_context.as_ref().map(Arc::clone),
+            adaptive_context: self.adaptive_context.as_ref().map(Arc::clone),
+            prefetch_controller: self.prefetch_controller.as_ref().map(Arc::clone),
             async_file_reader,
             batch_size: self.batch_size,
             logical_file_schema: Arc::clone(&logical_file_schema),
             physical_file_schema: logical_file_schema,
             output_schema,
             projection,
+            bulk_projection,
             predicate,
             virtual_state: self.virtual_state.as_ref().map(Arc::clone),
             reorder_predicates: self.reorder_filters,
             pushdown_filters: self.pushdown_filters,
+            group_row_filter_conjuncts: self.buffered,
             force_filter_selections: self.force_filter_selections,
             enable_page_index: self.enable_page_index,
             enable_bloom_filter: self.enable_bloom_filter,
@@ -1040,6 +1194,11 @@ impl MetadataLoadedParquetOpen {
             prepared.projection = prepared
                 .projection
                 .try_map_exprs(|p| simplifier.simplify(rewriter.rewrite(p)?))?;
+            if let Some((bulk_proj, bulk_schema)) = prepared.bulk_projection.take() {
+                let rewritten = bulk_proj
+                    .try_map_exprs(|p| simplifier.simplify(rewriter.rewrite(p)?))?;
+                prepared.bulk_projection = Some((rewritten, bulk_schema));
+            }
         }
         prepared.physical_file_schema = Arc::clone(&physical_file_schema);
 
@@ -1137,6 +1296,7 @@ impl FiltersPreparedParquetOpen {
         Ok(RowGroupsPrunedParquetOpen {
             prepared: self,
             row_groups,
+            decoder_read_plans: None,
         })
     }
 }
@@ -1151,18 +1311,115 @@ impl RowGroupsPrunedParquetOpen {
     /// 1. There is at least one row group that may have filtered rows
     ///    (if it is fully matched we know no rows will be filtered)
     ///
+    #[cfg(test)]
+    fn should_load_page_index(&mut self) -> Result<bool> {
+        self.should_load_page_index_for_mode(false)
+    }
+
     /// 2. There is a page index for at least one predicate column (some
     ///    parquet writers do not write the page index).
-    fn should_load_page_index(&self) -> bool {
-        let Some(page_pruning_predicate) = self.prepared.page_pruning_predicate.as_ref()
-        else {
-            return false;
-        };
+    fn should_load_page_index_for_mode(&mut self, buffered: bool) -> Result<bool> {
+        if !self.prepared.loaded.prepared.enable_page_index {
+            return Ok(false);
+        }
         let row_groups = &self.row_groups;
+        let parquet_metadata = self.prepared.loaded.reader_metadata.metadata();
+        // External row selections need offset indexes to skip pages without
+        // decoding them. They do not require column statistics or a predicate.
+        let mut selected_row_groups = row_groups
+            .row_group_indexes()
+            .filter(|&idx| {
+                let RowGroupAccess::Selection(selection) =
+                    &row_groups.access_plan().inner()[idx]
+                else {
+                    return false;
+                };
+                // Runs alternate between selected and skipped rows, so two runs
+                // suffice.
+                selection.iter().nth(1).is_some()
+            })
+            .peekable();
+        if selected_row_groups.peek().is_some() {
+            // Resolve the actual decoder and row-filter projections once. Keep
+            // both plans for build_stream instead of constructing a separate
+            // combined projection solely for this index check.
+            let read_plans = match &self.decoder_read_plans {
+                Some(plans) => plans,
+                None => {
+                    let surviving: Vec<usize> =
+                        self.row_groups.row_group_indexes().collect();
+                    self.decoder_read_plans.insert(DecoderReadPlans::try_new(
+                        &self.prepared.loaded.prepared,
+                        &self.prepared.loaded.reader_metadata,
+                        &surviving,
+                    )?)
+                }
+            };
+            // Partial indexes are supported: only a column read from a row group
+            // with a partial selection needs an offset index to benefit.
+            if selected_row_groups.any(|idx| {
+                parquet_metadata
+                    .row_group(idx)
+                    .columns()
+                    .iter()
+                    .enumerate()
+                    .any(|(leaf_idx, column)| {
+                        read_plans.reads_leaf(leaf_idx)
+                            && column.offset_index_offset().is_some()
+                    })
+            }) {
+                return Ok(true);
+            }
+        }
+        // A row-reversing scan under a limit reads only the tail of the first
+        // row group it reaches when that row group's output is known up
+        // front (see `PreparedAccessPlan::select_tail_for_limit`). The
+        // offset index lets the decoder skip the pages ahead of that tail
+        // instead of fetching the whole column chunk. `row_groups` is still
+        // in file order here (the reversal happens when the stream is
+        // built), so the row group a reversed scan reaches first is the
+        // last one.
+        let _prepared = &self.prepared.loaded.prepared;
+        // Intra-row-group splitting in the native buffered morselizer needs
+        // Offset Indexes for large candidate groups even when no predicate
+        // requires page statistics.
+        if let Some(split_ctx) = self.prepared.loaded.prepared.split_context.as_ref()
+            && split_ctx.is_enabled()
+        {
+            let has_large_rg = row_groups.row_group_indexes().any(|idx| {
+                usize::try_from(parquet_metadata.row_group(idx).num_rows()).is_ok_and(
+                    |n| {
+                        n >= split_ctx.config.min_row_group_rows
+                            && n > split_ctx.config.target_slice_rows
+                    },
+                )
+            });
+            if has_large_rg {
+                let read_plans = match &self.decoder_read_plans {
+                    Some(plans) => plans,
+                    None => {
+                        let surviving: Vec<usize> =
+                            self.row_groups.row_group_indexes().collect();
+                        self.decoder_read_plans.insert(DecoderReadPlans::try_new(
+                            &self.prepared.loaded.prepared,
+                            &self.prepared.loaded.reader_metadata,
+                            &surviving,
+                        )?)
+                    }
+                };
+                if split_ctx.has_index_load_candidate(
+                    parquet_metadata,
+                    row_groups.row_group_indexes(),
+                    |leaf_idx| read_plans.reads_leaf(leaf_idx),
+                ) {
+                    return Ok(true);
+                }
+            }
+        }
         let fully_matched = row_groups.is_fully_matched();
-        // if all row groups are fully matched, nothing can be pruned
+        // if all row groups are fully matched, nothing can be pruned or filtered
         if row_groups.row_group_indexes().all(|idx| fully_matched[idx]) {
-            return false;
+            return Ok(false);
         }
 
         // Check the file's footer metadata to see if a page index was written
@@ -1170,24 +1427,104 @@ impl RowGroupsPrunedParquetOpen {
         //
         // Note: offsets are recorded in the footer, so we can determine if a
         // page index exists before attempting to read it.
-        let parquet_metadata = self.prepared.loaded.reader_metadata.metadata();
-        let arrow_schema = &self.prepared.loaded.prepared.physical_file_schema;
-        let parquet_schema = parquet_metadata.file_metadata().schema_descr();
-        page_pruning_predicate.predicate_column_names().any(|name| {
-            let Some((leaf_idx, _)) = parquet_column(parquet_schema, arrow_schema, name)
-            else {
-                return false;
+        if let Some(page_pruning_predicate) =
+            self.prepared.page_pruning_predicate.as_ref()
+        {
+            let arrow_schema = &self.prepared.loaded.prepared.physical_file_schema;
+            let parquet_schema = parquet_metadata.file_metadata().schema_descr();
+            let has_pred_page_index =
+                page_pruning_predicate.predicate_column_names().any(|name| {
+                    let Some((leaf_idx, _)) =
+                        parquet_column(parquet_schema, arrow_schema, name)
+                    else {
+                        return false;
+                    };
+                    row_groups.row_group_indexes().any(|rg_idx| {
+                        let column = parquet_metadata.row_group(rg_idx).column(leaf_idx);
+                        column.column_index_offset().is_some()
+                            && column.offset_index_offset().is_some()
+                    })
+                });
+            if has_pred_page_index {
+                return Ok(true);
+            }
+        }
+
+        // Native buffered RowFilter scans (`buffered == true`) benefit from
+        // Offset Indexes even when the predicate has no min/max page-pruning
+        // form (e.g. `LIKE`, modulo, UDFs): Phase 2 uses the loaded Offset
+        // Index to fetch only the data pages overlapping the post-RowFilter
+        // `RowSelection` instead of full column chunks. Stock `FileStream`
+        // (`buffered == false`) stays unchanged.
+        if buffered
+            && self.prepared.loaded.prepared.pushdown_filters
+            && self.prepared.loaded.prepared.predicate.is_some()
+            && !self
+                .prepared
+                .loaded
+                .prepared
+                .adaptive_context
+                .as_ref()
+                .is_some_and(|ctx| ctx.is_force_bulk())
+        {
+            let read_plans = match &self.decoder_read_plans {
+                Some(plans) => plans,
+                None => {
+                    let surviving: Vec<usize> =
+                        self.row_groups.row_group_indexes().collect();
+                    self.decoder_read_plans.insert(DecoderReadPlans::try_new(
+                        &self.prepared.loaded.prepared,
+                        &self.prepared.loaded.reader_metadata,
+                        &surviving,
+                    )?)
+                }
             };
-            row_groups.row_group_indexes().any(|rg_idx| {
-                let column = parquet_metadata.row_group(rg_idx).column(leaf_idx);
-                column.column_index_offset().is_some()
-                    && column.offset_index_offset().is_some()
-            })
-        })
+            if let Some(rf_ctx) = read_plans.row_filter_context.as_ref() {
+                let proj_mask = read_plans.projection.projection_mask();
+                let num_leaves = parquet_metadata
+                    .file_metadata()
+                    .schema_descr()
+                    .num_columns();
+                let has_skippable_leaf = |leaf_idx: usize| {
+                    if rf_ctx.num_predicates() >= 2 {
+                        read_plans.reads_leaf(leaf_idx)
+                    } else {
+                        proj_mask.leaf_included(leaf_idx) && !rf_ctx.reads_leaf(leaf_idx)
+                    }
+                };
+                let fully_matched = self.row_groups.is_fully_matched();
+                let has_offset_index = self
+                    .row_groups
+                    .row_group_indexes()
+                    .filter(|&rg_idx| !fully_matched[rg_idx])
+                    .any(|rg_idx| {
+                        let rg = parquet_metadata.row_group(rg_idx);
+                        (0..num_leaves).any(|leaf_idx| {
+                            has_skippable_leaf(leaf_idx)
+                                && rg.column(leaf_idx).offset_index_offset().is_some()
+                        })
+                    });
+                if has_offset_index {
+                    return Ok(true);
+                }
+            }
+        }
+
+        Ok(false)
     }
 
     /// Load the page index if pruning requires it and metadata did not include it.
     async fn load_page_index(mut self) -> Result<Self> {
+        // Keep stock `FileStream` (`split_context == None`) unchanged; only
+        // buffered split-candidate loads skip Column Index on fully matched RGs.
+        let skip_col_index_for_split_only =
+            self.prepared.loaded.prepared.split_context.is_some()
+                && self
+                    .row_groups
+                    .row_group_indexes()
+                    .all(|idx| self.row_groups.is_fully_matched()[idx]);
+        let _need_column_index = self.prepared.page_pruning_predicate.is_some()
+            && !skip_col_index_for_split_only;
         self.prepared.loaded.reader_metadata = load_page_index(
             self.prepared.loaded.reader_metadata.clone(),
             &mut self.prepared.loaded.prepared.async_file_reader,
@@ -1324,11 +1661,12 @@ impl BloomFiltersLoadedParquetOpen {
 }
 
 impl RowGroupsPrunedParquetOpen {
-    /// Build the final parquet stream once all pruning work is complete.
-    fn build_stream(self) -> Result<BoxStream<'static, Result<RecordBatch>>> {
+    /// Build the common decoder after pruning, then choose how to drive it.
+    fn build_output(self, buffered: bool) -> Result<ParquetOpenState> {
         let RowGroupsPrunedParquetOpen {
             prepared,
             mut row_groups,
+            decoder_read_plans,
         } = self;
         let FiltersPreparedParquetOpen {
             loaded,
@@ -1413,38 +1751,177 @@ impl RowGroupsPrunedParquetOpen {
 
         let arrow_reader_metrics = ArrowReaderMetrics::enabled();
 
-        // Build the decoder projection (mask + per-batch transform) in a
-        // single call. Encapsulating it behind `DecoderProjection` keeps the
-        // opener's orchestration body focused on filter / decoder / stream
-        // wiring.
-        let decoder_projection = DecoderProjection::try_new(
-            &prepared.projection,
-            &prepared.physical_file_schema,
-            reader_metadata.parquet_schema(),
-            &prepared.output_schema,
-            prepared.virtual_state.as_deref(),
-        )?;
+        // Reuse plans built for the external-selection index check. Other
+        // scans defer this work until the stream is built.
+        let DecoderReadPlans {
+            projection: decoder_projection,
+            bulk_projection: bulk_decoder_projection,
+            row_filter_context: precomputed_context,
+        } = match decoder_read_plans {
+            Some(plans) => plans,
+            None => {
+                let surviving = access_plan.row_group_indexes();
+                DecoderReadPlans::try_new(&prepared, &reader_metadata, &surviving)?
+            }
+        };
+
+        let rg_metadata = reader_metadata.metadata().row_groups();
+        let build_buffered_row_group_pruner =
+            |reader_meta: &ArrowReaderMetadata| match &prepared.predicate {
+                Some(predicate)
+                    if prepared.enable_row_group_stats_pruning
+                        && matches!(
+                            DynamicFilterTracking::classify(predicate),
+                            DynamicFilterTracking::Watching(_)
+                        ) =>
+                {
+                    Some(RowGroupPruner::new(
+                        Arc::clone(predicate),
+                        Arc::clone(&prepared.physical_file_schema),
+                        Arc::clone(reader_meta.metadata()),
+                        prepared.metric_set.predicate_creation_errors.clone(),
+                        prepared.metric_set.predicate_evaluation_errors.clone(),
+                        prepared.max_in_list_size,
+                    ))
+                }
+                _ => None,
+            };
+
+        if buffered {
+            let fully_matched_flags = access_plan.fully_matched().to_vec();
+            let row_group_accesses = access_plan.inner().to_vec();
+            let prepared_access_plan = prepare_access_plan(access_plan)?;
+            let row_group_bytes = |rg: &RowGroupMetaData| -> u64 {
+                u64::try_from(rg.compressed_size()).unwrap_or(0)
+            };
+            let buffered_rgs: Vec<(buffered::RowGroupSelection, RgPlanEntry)> =
+                prepared_access_plan
+                    .row_group_indexes
+                    .iter()
+                    .copied()
+                    .map(|rg_index| {
+                        let row_sel = match &row_group_accesses[rg_index] {
+                            RowGroupAccess::Selection(sel) => Some(sel.clone()),
+                            _ => None,
+                        };
+                        let sel = buffered::RowGroupSelection::new(rg_index, row_sel);
+                        let entry = RgPlanEntry {
+                            rg_index,
+                            bytes: row_group_bytes(&rg_metadata[rg_index]),
+                            fully_matched: fully_matched_flags
+                                .get(rg_index)
+                                .copied()
+                                .unwrap_or(false),
+                        };
+                        (sel, entry)
+                    })
+                    .collect();
+
+            let row_group_pruner = build_buffered_row_group_pruner(&reader_metadata);
+            let row_groups_pruned_dynamic = prepared
+                .metric_set
+                .row_groups_pruned_dynamic_filter
+                .clone();
+            let row_filter_skipped_fully_matched = RowFilterSkippedFullyMatchedMetric::new(
+                &prepared.metrics,
+                prepared.partition_index,
+                &prepared.file_name,
+            );
+            let byte_progress = ByteProgress::new(
+                prepared.partitioned_file.object_meta.size,
+                prepared.metric_set.bytes_scanned.clone(),
+            );
+            let baseline = (*prepared.metric_set.baseline_metrics()).clone();
+
+            if let Some(row_filter_context) = precomputed_context {
+                MetricBuilder::new(&prepared.metrics)
+                    .counter("row_filter_predicates", prepared.partition_index)
+                    .add(row_filter_context.num_predicates());
+                return Ok(ParquetOpenState::Buffered(Box::new(
+                    BufferedReaders::filtered(FilteredBufferedReadersConfig {
+                        pending: buffered_rgs.into_iter().collect(),
+                        reader_metadata,
+                        projection: Arc::new(decoder_projection),
+                        bulk_projection: bulk_decoder_projection.map(Arc::new),
+                        row_filter_context,
+                        row_filter_skipped_fully_matched,
+                        batch_size: prepared.batch_size,
+                        force_filter_selections: prepared.force_filter_selections,
+                        enable_page_index: prepared.enable_page_index,
+                        max_predicate_cache_size: prepared.max_predicate_cache_size,
+                        arrow_reader_metrics,
+                        file_metrics: prepared.metric_set,
+                        file_name: prepared.file_name.into(),
+                        file_location: prepared.partitioned_file.object_meta.location,
+                        file_size: prepared.partitioned_file.object_meta.size,
+                        baseline,
+                        byte_progress,
+                        async_file_reader: prepared.async_file_reader,
+                        direct_store: prepared.direct_store,
+                        split_context: prepared.split_context,
+                        adaptive_context: prepared.adaptive_context,
+                        prefetch_controller: prepared.prefetch_controller,
+                        row_group_pruner,
+                        row_groups_pruned_dynamic,
+                    }),
+                )));
+            }
+
+            let decoder_config = DecoderBuilderConfig {
+                projection_mask: decoder_projection.projection_mask(),
+                batch_size: prepared.batch_size,
+                arrow_reader_metrics: &arrow_reader_metrics,
+                force_filter_selections: prepared.force_filter_selections,
+                decoder_limit: prepared.limit,
+            };
+            let decoder = decoder_config
+                .build(prepared_access_plan, reader_metadata.clone())
+                .build()?;
+            let (rg_selections, rg_plan): (VecDeque<_>, VecDeque<_>) =
+                buffered_rgs.into_iter().unzip();
+            let mut reader = prepared.async_file_reader;
+            if let Some(store) = prepared.direct_store {
+                let surviving_rgs: Vec<usize> =
+                    rg_plan.iter().map(|entry| entry.rg_index).collect();
+                let proj_mask = decoder_projection.projection_mask();
+                if let Some(prefetcher) = buffered::WorkUnitPrefetcher::try_new(
+                    store,
+                    prepared.partitioned_file.object_meta.location,
+                    reader_metadata.metadata(),
+                    &surviving_rgs,
+                    |leaf_idx| proj_mask.leaf_included(leaf_idx),
+                    |leaf_idx| proj_mask.leaf_included(leaf_idx),
+                    None,
+                ) {
+                    reader = Box::new(buffered::PrefetchingAsyncFileReader {
+                        inner: reader,
+                        prefetcher,
+                        file_metrics: prepared.metric_set.clone(),
+                    });
+                }
+            }
+            return Ok(ParquetOpenState::Buffered(Box::new(
+                BufferedReaders::Plain(Box::new(PlainBufferedReaders {
+                    decoder,
+                    reader,
+                    projection: Arc::new(decoder_projection),
+                    file_name: prepared.file_name.into(),
+                    baseline,
+                    rg_plan,
+                    rg_selections,
+                    byte_progress,
+                    ranges: None,
+                    row_group_pruner,
+                    row_groups_pruned_dynamic,
+                })),
+            )));
+        }
 
         let (decoder, rg_plan, has_row_selection) = {
             let pushdown_predicate = prepared
                 .pushdown_filters
                 .then_some(prepared.predicate.as_ref())
                 .flatten();
-            let mut row_filter_generator = RowFilterGenerator::new(
-                pushdown_predicate,
-                &prepared.physical_file_schema,
-                file_metadata.as_ref(),
-                prepared.reorder_predicates,
-                &prepared.metric_set,
-            );
-
-            // Build the prepared access plan first — `prepare_access_plan` may
-            // call `reorder_by_statistics` (for `sort_order_for_reorder`) and
-            // `reverse` (for `reverse_row_groups`), both of which mutate
-            // `row_group_indexes` to the physical scan order the decoder will
-            // actually read. We MUST build our `rg_plan` from this reordered
-            // list, otherwise our per-RG pruner check would consult the
-            // metadata of a different RG than the decoder is about to yield.
             let decoder_config = DecoderBuilderConfig {
                 projection_mask: decoder_projection.projection_mask(),
                 batch_size: prepared.batch_size,
@@ -1454,28 +1931,30 @@ impl RowGroupsPrunedParquetOpen {
             };
 
             let prepared_access_plan = prepare_access_plan(access_plan)?;
-            // #24355: a row selection (from page-index pruning, or an externally
-            // supplied `ParquetRowSelection`) is carried by the decoder as one
-            // flat selection over the concatenation of the remaining row groups.
-            // The runtime pruner's `into_builder().with_row_groups(...)` rebuild
-            // drops row groups without slicing that selection to match, so record
-            // whether a selection is present and disable runtime pruning below
-            // when it is (mirroring `reorder_by_statistics`, which also bails when
-            // a row selection is present). The proper fix that keeps pruning
-            // under a live selection is tracked in
-            // https://github.com/apache/arrow-rs/issues/10624 /
-            // https://github.com/apache/datafusion/issues/24358.
             let has_row_selection = prepared_access_plan.row_selection.is_some();
             let rg_plan: VecDeque<RgPlanEntry> = prepared_access_plan
                 .row_group_indexes
                 .iter()
                 .copied()
-                .map(|rg_index| RgPlanEntry { rg_index })
+                .map(|rg_index| RgPlanEntry {
+                    rg_index,
+                    bytes: u64::try_from(rg_metadata[rg_index].compressed_size())
+                        .unwrap_or(0),
+                    fully_matched: false,
+                })
                 .collect();
 
             let mut builder =
                 decoder_config.build(prepared_access_plan, reader_metadata.clone());
-            if let Some(row_filter) = row_filter_generator.next_filter() {
+            if let Some(pred) = pushdown_predicate
+                && let Some(row_filter) = build_row_filter(
+                    pred,
+                    &prepared.physical_file_schema,
+                    file_metadata.as_ref(),
+                    prepared.reorder_predicates,
+                    &prepared.metric_set,
+                )?
+            {
                 builder = builder.with_row_filter(row_filter);
                 if let Some(max_predicate_cache_size) = prepared.max_predicate_cache_size
                 {
@@ -1486,7 +1965,6 @@ impl RowGroupsPrunedParquetOpen {
 
             (builder.build()?, rg_plan, has_row_selection)
         };
-
         let predicate_cache_inner_records =
             prepared.metric_set.predicate_cache_inner_records.clone();
         let predicate_cache_records = prepared.metric_set.predicate_cache_records.clone();
@@ -1555,14 +2033,16 @@ impl RowGroupsPrunedParquetOpen {
         // per-batch re-checking would only add overhead.
         match prepared.file_pruner {
             Some(file_pruner) if file_pruner.is_watching() => {
-                Ok(EarlyStoppingStream::new(
-                    stream,
-                    file_pruner,
-                    files_ranges_pruned_statistics,
-                )
-                .boxed())
+                Ok(ParquetOpenState::Ready(
+                    EarlyStoppingStream::new(
+                        stream,
+                        file_pruner,
+                        files_ranges_pruned_statistics,
+                    )
+                    .boxed(),
+                ))
             }
-            _ => Ok(stream),
+            _ => Ok(ParquetOpenState::Ready(stream)),
         }
     }
 }
@@ -1982,13 +2462,14 @@ mod test {
         let morselizer = ParquetMorselizerBuilder::new()
             .with_store(store)
             .with_schema(Arc::clone(&arrow_schema))
+            .with_enable_page_index(true)
             .build();
         let file = PartitionedFile::new("test.parquet".to_string(), 100);
         let prepared = morselizer.prepare_open_file(file).unwrap();
         let options = ArrowReaderOptions::new();
         let reader_metadata =
             ArrowReaderMetadata::try_new(Arc::new(metadata), options.clone()).unwrap();
-        let open = RowGroupsPrunedParquetOpen {
+        let mut open = RowGroupsPrunedParquetOpen {
             prepared: FiltersPreparedParquetOpen {
                 loaded: MetadataLoadedParquetOpen {
                     prepared,
@@ -1999,8 +2480,9 @@ mod test {
                 page_pruning_predicate,
             },
             row_groups: RowGroupAccessPlanFilter::new(plan),
+            decoder_read_plans: None,
         };
-        open.should_load_page_index()
+        open.should_load_page_index().unwrap()
     }
 
     impl ParquetMorselizerBuilder {
@@ -2223,6 +2705,11 @@ mod test {
                 reverse_row_groups: self.reverse_row_groups,
                 sort_order_for_reorder: None,
                 virtual_state,
+                buffered: false,
+                direct_store: None,
+                split_context: None,
+                adaptive_context: None,
+                prefetch_controller: None,
             })
         }
     }
@@ -3313,6 +3800,142 @@ mod test {
             None,
             ParquetAccessPlan::new_all(2),
         ));
+    }
+
+    #[test]
+    fn should_load_page_index_for_split_candidate_without_predicate() {
+        let metadata = page_index_metadata(&[("a", true), ("b", false)], 1);
+        let arrow_schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Int32, false),
+        ]));
+        let check = |projection: &[usize], enable_page_index: bool, min_rows: usize| {
+            let split_ctx = Arc::new(SplitContext::new(
+                ParquetSplitConfig {
+                    enabled: true,
+                    min_row_group_rows: min_rows,
+                    target_slice_rows: 4,
+                    ..Default::default()
+                },
+                None,
+                ExecutionPlanMetricsSet::new(),
+            ));
+            let mut morselizer = ParquetMorselizerBuilder::new()
+                .with_store(Arc::new(InMemory::new()))
+                .with_schema(Arc::clone(&arrow_schema))
+                .with_projection_indices(projection)
+                .with_enable_page_index(enable_page_index)
+                .build();
+            morselizer.buffered = true;
+            morselizer.split_context = Some(split_ctx);
+            let file = PartitionedFile::new("test.parquet".to_string(), 1024);
+            let mut prepared = morselizer.prepare_open_file(file).unwrap();
+            prepared.physical_file_schema = Arc::clone(&arrow_schema);
+            let options = ArrowReaderOptions::new();
+            let reader_metadata =
+                ArrowReaderMetadata::try_new(Arc::new(metadata.clone()), options.clone())
+                    .unwrap();
+            let mut open = RowGroupsPrunedParquetOpen {
+                prepared: FiltersPreparedParquetOpen {
+                    loaded: MetadataLoadedParquetOpen {
+                        prepared,
+                        reader_metadata,
+                        options,
+                    },
+                    pruning_predicate: None,
+                    page_pruning_predicate: None,
+                },
+                row_groups: RowGroupAccessPlanFilter::new(ParquetAccessPlan::new_all(1)),
+                decoder_read_plans: None,
+            };
+            open.should_load_page_index().unwrap()
+        };
+
+        // 10 rows >= min_rows(8), projected col "a" has offset index -> loads!
+        assert!(check(&[0], true, 8));
+        // Below threshold (10 < 100) -> does not load!
+        assert!(!check(&[0], true, 100));
+        // enable_page_index=false -> respects disabled setting!
+        assert!(!check(&[0], false, 8));
+        // Projected col "b" lacks offset index -> does not load!
+        assert!(!check(&[0, 1], true, 8));
+        // 0-column metadata-only scan -> does not load!
+        assert!(!check(&[], true, 8));
+    }
+
+    #[test]
+    fn should_load_page_index_for_buffered_row_filter_without_page_pruning_predicate() {
+        let metadata_with_offset = page_index_metadata(&[("a", false), ("b", true)], 1);
+        let metadata_no_offset = page_index_metadata(&[("a", false), ("b", false)], 1);
+        let arrow_schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Int32, false),
+        ]));
+        let predicate =
+            logical2physical(&(col("a") % lit(10i32)).eq(lit(3i32)), &arrow_schema);
+
+        let check = |metadata: &ParquetMetaData,
+                     buffered: bool,
+                     pushdown: bool,
+                     force_bulk: bool| {
+            let mut morselizer = ParquetMorselizerBuilder::new()
+                .with_store(Arc::new(InMemory::new()))
+                .with_schema(Arc::clone(&arrow_schema))
+                .with_projection_indices(&[0, 1])
+                .with_pushdown_filters(pushdown)
+                .with_enable_page_index(true)
+                .with_predicate(Arc::clone(&predicate))
+                .build();
+            morselizer.buffered = buffered;
+            if force_bulk {
+                let metrics = ExecutionPlanMetricsSet::new();
+                morselizer.adaptive_context =
+                    Some(Arc::new(AdaptiveRowFilterContext::new(
+                        AdaptiveRowFilterConfig {
+                            mode: AdaptiveRowFilterMode::ForceBulk,
+                            ..Default::default()
+                        },
+                        1,
+                        false,
+                        None,
+                        None,
+                        &metrics,
+                    )));
+            }
+            let file = PartitionedFile::new("test.parquet".to_string(), 1024);
+            let mut prepared = morselizer.prepare_open_file(file).unwrap();
+            prepared.physical_file_schema = Arc::clone(&arrow_schema);
+            let options = ArrowReaderOptions::new();
+            let reader_metadata =
+                ArrowReaderMetadata::try_new(Arc::new(metadata.clone()), options.clone())
+                    .unwrap();
+            let mut open = RowGroupsPrunedParquetOpen {
+                prepared: FiltersPreparedParquetOpen {
+                    loaded: MetadataLoadedParquetOpen {
+                        prepared,
+                        reader_metadata,
+                        options,
+                    },
+                    pruning_predicate: None,
+                    page_pruning_predicate: None,
+                },
+                row_groups: RowGroupAccessPlanFilter::new(ParquetAccessPlan::new_all(1)),
+                decoder_read_plans: None,
+            };
+            open.should_load_page_index_for_mode(buffered).unwrap()
+        };
+
+        // Buffered RowFilter with non-predicate offset index loads offset index even when
+        // page_pruning_predicate is None.
+        assert!(check(&metadata_with_offset, true, true, false));
+        // Stock FileStream (`buffered = false`) stays unchanged.
+        assert!(!check(&metadata_with_offset, false, true, false));
+        // Disabled pushdown_filters does not load.
+        assert!(!check(&metadata_with_offset, true, false, false));
+        // ForceBulk adaptive mode does not load offset index solely for RowFilter.
+        assert!(!check(&metadata_with_offset, true, true, true));
+        // Files without offset index (e.g. ClickBench hits) skip cleanly.
+        assert!(!check(&metadata_no_offset, true, true, false));
     }
 
     #[test]

@@ -453,6 +453,19 @@ impl From<&HashMap<String, String>> for FieldMetadata {
     }
 }
 
+/// Merge metadata maps across union inputs (first input wins on key collision).
+pub fn merge_metadata_for_union<'a>(
+    metadatas: impl IntoIterator<Item = &'a std::collections::HashMap<String, String>>,
+) -> std::collections::HashMap<String, String> {
+    let mut merged = std::collections::HashMap::new();
+    for metadata in metadatas {
+        for (k, v) in metadata {
+            merged.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+    }
+    merged
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

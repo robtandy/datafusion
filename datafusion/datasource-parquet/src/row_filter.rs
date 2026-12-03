@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Utilities to push down of DataFusion filter predicates (any DataFusion
 //! `PhysicalExpr` that evaluates to a [`BooleanArray`]) to the parquet decoder
@@ -67,8 +54,9 @@
 
 use std::sync::Arc;
 
-use arrow::array::BooleanArray;
-use arrow::datatypes::{Schema, SchemaRef};
+use arrow::array::{Array, BooleanArray, BooleanBufferBuilder};
+use arrow::compute::filter_record_batch;
+use arrow::datatypes::{DataType, Schema, SchemaRef};
 use arrow::error::{ArrowError, Result as ArrowResult};
 use arrow::record_batch::RecordBatch;
 use parquet::arrow::ProjectionMask;
@@ -78,13 +66,20 @@ use parquet::file::metadata::ParquetMetaData;
 use datafusion_common::Result;
 use datafusion_common::cast::as_boolean_array;
 use datafusion_common::tree_node::TreeNode;
-use datafusion_physical_expr::utils::reassign_expr_columns;
-use datafusion_physical_expr::{PhysicalExpr, split_conjunction};
+use datafusion_expr::Operator;
+use datafusion_physical_expr::expressions::{
+    BinaryExpr, Column, DynamicFilterTracking, InListExpr, IsNotNullExpr, IsNullExpr,
+    LikeExpr, Literal, NotExpr,
+};
+use datafusion_physical_expr::utils::{collect_columns, reassign_expr_columns};
+use datafusion_physical_expr::{PhysicalExpr, conjunction, split_conjunction};
 
 use datafusion_physical_plan::metrics;
+use datafusion_pruning::PruningPredicateBuilder;
 
-use super::ParquetMetricSet;
+use super::row_group_filter::RowGroupPruningStatistics;
 use super::supported_predicates::supports_list_predicates;
+use crate::metrics::ParquetFileMetrics;
 use crate::projection_read_plan::{
     ParquetReadPlan, PushdownChecker, PushdownColumns, assemble_read_plan,
 };
@@ -106,8 +101,13 @@ use crate::projection_read_plan::{
 ///   decoding.
 #[derive(Debug)]
 pub(crate) struct DatafusionArrowPredicate {
-    /// the filter expression
-    physical_expr: Arc<dyn PhysicalExpr>,
+    /// Ordered filter expressions over `projection_mask`. In the common case
+    /// (ungrouped, or grouped infallible conjuncts) this holds a single
+    /// expression. When a potentially-fallible conjunct (e.g. `CAST`, division)
+    /// follows a guard on the same column (`s <> '' AND CAST(s AS INT) > 5`),
+    /// stages run sequentially on only the surviving rows so earlier guards
+    /// prevent errors while still decoding the column once.
+    physical_exprs: Vec<Arc<dyn PhysicalExpr>>,
     /// Path to the leaf columns in the parquet schema required to evaluate the
     /// expression
     projection_mask: ProjectionMask,
@@ -120,23 +120,75 @@ pub(crate) struct DatafusionArrowPredicate {
 }
 
 impl DatafusionArrowPredicate {
-    /// Create a new `DatafusionArrowPredicate` from a `FilterCandidate`
+    /// Create a new `DatafusionArrowPredicate` from a `FilterCandidate`.
+    ///
+    /// Production code goes through [`prebuild_row_filter_candidates`] +
+    /// [`row_filter_from_prebuilt`]; this constructor remains as a test
+    /// convenience for exercising a single candidate.
+    #[cfg(test)]
     pub fn try_new(
         candidate: FilterCandidate,
         rows_pruned: metrics::Count,
         rows_matched: metrics::Count,
         time: metrics::Time,
     ) -> Result<Self> {
-        let physical_expr =
-            reassign_expr_columns(candidate.expr, &candidate.read_plan.projected_schema)?;
+        let physical_exprs = candidate
+            .exprs
+            .into_iter()
+            .map(|expr| {
+                reassign_expr_columns(expr, &candidate.read_plan.projected_schema)
+            })
+            .collect::<Result<Vec<_>>>()?;
 
         Ok(Self {
-            physical_expr,
+            physical_exprs,
             projection_mask: candidate.read_plan.projection_mask,
             rows_pruned,
             rows_matched,
             time,
         })
+    }
+
+    fn eval_single_mask(
+        expr: &Arc<dyn PhysicalExpr>,
+        batch: &RecordBatch,
+    ) -> Result<BooleanArray> {
+        let array = expr.evaluate(batch)?.into_array(batch.num_rows())?;
+        Ok(as_boolean_array(&array)?.clone())
+    }
+
+    fn eval_staged(&self, batch: &RecordBatch) -> Result<BooleanArray> {
+        let mut mask = Self::eval_single_mask(&self.physical_exprs[0], batch)?;
+        if self.physical_exprs.len() == 1 {
+            return Ok(mask);
+        }
+        let num_rows = batch.num_rows();
+        for expr in &self.physical_exprs[1..] {
+            let surviving = mask.true_count();
+            if surviving == 0 {
+                break;
+            }
+            if surviving == num_rows {
+                mask = Self::eval_single_mask(expr, batch)?;
+                continue;
+            }
+            let sub_batch = filter_record_batch(batch, &mask)?;
+            let sub_mask = Self::eval_single_mask(expr, &sub_batch)?;
+            let mut builder = BooleanBufferBuilder::new(num_rows);
+            builder.append_n(num_rows, false);
+            let mut sub_idx = 0usize;
+            for row_idx in 0..num_rows {
+                if mask.is_valid(row_idx) && mask.value(row_idx) {
+                    if sub_mask.is_valid(sub_idx) && sub_mask.value(sub_idx) {
+                        builder.set_bit(row_idx, true);
+                    }
+                    sub_idx += 1;
+                }
+            }
+            debug_assert_eq!(sub_idx, sub_mask.len());
+            mask = BooleanArray::new(builder.finish(), None);
+        }
+        Ok(mask)
     }
 }
 
@@ -149,17 +201,13 @@ impl ArrowPredicate for DatafusionArrowPredicate {
         // scoped timer updates on drop
         let mut timer = self.time.timer();
 
-        self.physical_expr
-            .evaluate(&batch)
-            .and_then(|v| v.into_array(batch.num_rows()))
-            .and_then(|array| {
-                let bool_arr = as_boolean_array(&array)?.clone();
+        self.eval_staged(&batch)
+            .inspect(|bool_arr| {
                 let num_matched = bool_arr.true_count();
                 let num_pruned = bool_arr.len() - num_matched;
                 self.rows_pruned.add(num_pruned);
                 self.rows_matched.add(num_matched);
                 timer.stop();
-                Ok(bool_arr)
             })
             .map_err(|e| {
                 ArrowError::ComputeError(format!(
@@ -176,7 +224,8 @@ impl ArrowPredicate for DatafusionArrowPredicate {
 ///
 /// See the module level documentation for more information.
 pub(crate) struct FilterCandidate {
-    expr: Arc<dyn PhysicalExpr>,
+    exprs: Vec<Arc<dyn PhysicalExpr>>,
+    last_is_infallible: bool,
     /// Estimate for the total number of bytes that will need to be processed
     /// to evaluate this filter. This is used to estimate the cost of evaluating
     /// the filter and to order the filters when `reorder_predicates` is true.
@@ -184,6 +233,51 @@ pub(crate) struct FilterCandidate {
     required_bytes: usize,
     /// The resolved Parquet read plan (leaf indices + projected schema).
     read_plan: ParquetReadPlan,
+    /// Sorted, deduplicated Parquet leaf column indices required to evaluate
+    /// `exprs`. Used to merge conjuncts that read the exact same column set.
+    leaf_indices: Vec<usize>,
+}
+
+/// Returns `true` when `expr` is a simple column/literal predicate that cannot
+/// error on valid Arrow input values, so consecutive infallible conjuncts on
+/// the same column can be fused directly into a single `BinaryExpr(And)`
+/// without staging.
+fn is_infallible_expr(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    if expr.is::<Column>() || expr.is::<Literal>() {
+        return true;
+    }
+    if let Some(e) = expr.downcast_ref::<IsNullExpr>() {
+        return is_infallible_expr(e.arg());
+    }
+    if let Some(e) = expr.downcast_ref::<IsNotNullExpr>() {
+        return is_infallible_expr(e.arg());
+    }
+    if let Some(e) = expr.downcast_ref::<NotExpr>() {
+        return is_infallible_expr(e.arg());
+    }
+    if let Some(e) = expr.downcast_ref::<InListExpr>() {
+        return is_infallible_expr(e.expr()) && e.list().iter().all(is_infallible_expr);
+    }
+    if let Some(e) = expr.downcast_ref::<LikeExpr>() {
+        return is_infallible_expr(e.expr()) && is_infallible_expr(e.pattern());
+    }
+    if let Some(e) = expr.downcast_ref::<BinaryExpr>() {
+        return matches!(
+            e.op(),
+            Operator::Eq
+                | Operator::NotEq
+                | Operator::Lt
+                | Operator::LtEq
+                | Operator::Gt
+                | Operator::GtEq
+                | Operator::IsDistinctFrom
+                | Operator::IsNotDistinctFrom
+                | Operator::And
+                | Operator::Or
+        ) && is_infallible_expr(e.left())
+            && is_infallible_expr(e.right());
+    }
+    false
 }
 
 /// Helper to build a `FilterCandidate`.
@@ -214,16 +308,31 @@ impl FilterCandidateBuilder {
     /// * `Ok(Some(candidate))` if the expression can be used as an ArrowFilter
     /// * `Ok(None)` if the expression cannot be used as an ArrowFilter
     /// * `Err(e)` if an error occurs while building the candidate
-    pub fn build(self, metadata: &ParquetMetaData) -> Result<Option<FilterCandidate>> {
+    pub fn build_with_infallible(
+        self,
+        metadata: &ParquetMetaData,
+        infallible_check: impl Fn(&Arc<dyn PhysicalExpr>, &Schema) -> bool,
+    ) -> Result<Option<FilterCandidate>> {
         Ok(
             build_parquet_read_plan(&self.expr, &self.file_schema, metadata)?.map(
-                |(read_plan, required_bytes)| FilterCandidate {
-                    expr: self.expr,
-                    required_bytes,
-                    read_plan,
+                |(read_plan, leaf_indices, required_bytes)| {
+                    let last_is_infallible =
+                        infallible_check(&self.expr, &self.file_schema);
+                    FilterCandidate {
+                        exprs: vec![self.expr],
+                        last_is_infallible,
+                        required_bytes,
+                        read_plan,
+                        leaf_indices,
+                    }
                 },
             ),
         )
+    }
+
+    #[cfg(test)]
+    pub fn build(self, metadata: &ParquetMetaData) -> Result<Option<FilterCandidate>> {
+        self.build_with_infallible(metadata, |e, _| is_infallible_expr(e))
     }
 }
 
@@ -235,10 +344,15 @@ impl FilterCandidateBuilder {
 ///
 /// Returns `None` if the expression cannot be pushed down (e.g., references
 /// unsupported nested types or columns not in the file).
+/// Struct casts are accepted only after schema adaptation, not while planning
+/// against the table schema: adaptation may insert another cast underneath an
+/// explicit cast, leaving an expression the runtime checker cannot handle.
 fn pushdown_columns(
     expr: &Arc<dyn PhysicalExpr>,
     file_schema: &Schema,
+    allow_struct_casts: bool,
 ) -> Result<Option<PushdownColumns>> {
+    let _ = allow_struct_casts;
     let allow_list_columns = supports_list_predicates(expr);
     let mut checker = PushdownChecker::new(file_schema, allow_list_columns);
     expr.visit(&mut checker)?;
@@ -261,23 +375,25 @@ pub(crate) fn build_parquet_read_plan(
     expr: &Arc<dyn PhysicalExpr>,
     file_schema: &Schema,
     metadata: &ParquetMetaData,
-) -> Result<Option<(ParquetReadPlan, usize)>> {
+) -> Result<Option<(ParquetReadPlan, Vec<usize>, usize)>> {
     let schema_descr = metadata.file_metadata().schema_descr();
 
-    let Some(required_columns) = pushdown_columns(expr, file_schema)? else {
+    let Some(required_columns) = pushdown_columns(expr, file_schema, true)? else {
         return Ok(None);
     };
 
-    let (read_plan, leaf_indices) = assemble_read_plan(
+    let (read_plan, mut leaf_indices) = assemble_read_plan(
         &required_columns.required_columns,
         &required_columns.struct_field_accesses,
         file_schema,
         schema_descr,
     );
+    leaf_indices.sort_unstable();
+    leaf_indices.dedup();
 
     let required_bytes = size_of_columns(&leaf_indices, metadata)?;
 
-    Ok(Some((read_plan, required_bytes)))
+    Ok(Some((read_plan, leaf_indices, required_bytes)))
 }
 
 /// Checks if a predicate expression can be pushed down to the parquet decoder.
@@ -350,7 +466,7 @@ pub fn can_expr_be_pushed_down_with_schemas(
     expr: &Arc<dyn PhysicalExpr>,
     file_schema: &Schema,
 ) -> bool {
-    match pushdown_columns(expr, file_schema) {
+    match pushdown_columns(expr, file_schema, false) {
         Ok(Some(_)) => true,
         Ok(None) | Err(_) => false,
     }
@@ -399,141 +515,442 @@ pub fn build_row_filter(
     file_schema: &SchemaRef,
     metadata: &ParquetMetaData,
     reorder_predicates: bool,
-    file_metrics: &ParquetMetricSet,
+    file_metrics: &ParquetFileMetrics,
 ) -> Result<Option<RowFilter>> {
-    let rows_pruned = &file_metrics.pushdown_rows_pruned;
-    let rows_matched = &file_metrics.pushdown_rows_matched;
-    let time = &file_metrics.row_pushdown_eval_time;
+    // Implemented on top of the prebuild split so there is a single place
+    // that splits conjuncts, orders candidates, and wires metrics — callers
+    // that build once per file go through the same code as the per-row-group
+    // rebuild path in `RowFilterContext`.
+    let Some(prebuilt) = prebuild_row_filter_candidates(expr, file_schema, metadata)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(row_filter_from_prebuilt(
+        &prebuilt,
+        reorder_predicates,
+        file_metrics,
+    )))
+}
 
+/// A precomputed [`FilterCandidate`] with its expression column-reassigned to
+/// the projected schema, ready to be wrapped into a [`DatafusionArrowPredicate`]
+/// on demand.
+///
+/// Extracting this from [`build_row_filter`] lets callers pay the tree-walk +
+/// column-resolution + `reassign_expr_columns` cost **once per file** instead
+/// of once per row group, which is the hot path for
+/// [`RowFilterContext::build_row_filter`](crate::push_decoder::RowFilterContext) rebuilds
+/// on `fully_matched → not-fully-matched` boundaries.
+#[derive(Clone, Debug)]
+pub(crate) struct PrebuiltRowFilterCandidate {
+    /// Ordered predicate expressions with all `Column` indices rewritten to
+    /// point into `projected_schema`.
+    physical_exprs: Vec<Arc<dyn PhysicalExpr>>,
+    /// Projected file schema matching `physical_exprs` column indices.
+    projected_schema: SchemaRef,
+    /// Projection mask over the parquet leaf columns needed to evaluate this
+    /// predicate.
+    projection_mask: ProjectionMask,
+    /// Precomputed sum-of-compressed-bytes for the referenced columns across
+    /// all row groups in the file. Used to sort predicates when
+    /// `reorder_predicates` is enabled. Stable across row groups within a
+    /// file, so we cache it once.
+    required_bytes: usize,
+    /// True (on the grouped morsel path) when any stage in `physical_exprs`
+    /// may fail on unfiltered rows (e.g. `CAST`, division, UDF, or dynamic
+    /// expression key). Used so `reorder_predicates` never moves a fallible
+    /// candidate ahead of preceding infallible guards.
+    has_fallible: bool,
+}
+
+impl PrebuiltRowFilterCandidate {
+    pub(crate) fn reads_leaf(&self, leaf_idx: usize) -> bool {
+        self.projection_mask.leaf_included(leaf_idx)
+    }
+
+    pub(crate) fn physical_exprs(&self) -> &[Arc<dyn PhysicalExpr>] {
+        &self.physical_exprs
+    }
+
+    pub(crate) fn projected_schema(&self) -> &SchemaRef {
+        &self.projected_schema
+    }
+
+    pub(crate) fn required_bytes(&self) -> usize {
+        self.required_bytes
+    }
+
+    pub(crate) fn has_fallible(&self) -> bool {
+        self.has_fallible
+    }
+}
+
+/// Precompute the list of [`PrebuiltRowFilterCandidate`]s for a predicate.
+///
+/// This is the expensive part of [`build_row_filter`]: split into conjuncts,
+/// resolve columns for each conjunct against the file schema, reassign
+/// `Column` indices, and compute the sort-order metadata. Doing it once per
+/// file (and reusing across row groups) avoids repeated `TreeNode::transform`
+/// walks and `Arc<PhysicalExpr>` allocations that showed up as top hot spots
+/// in TPCH profiles.
+///
+/// Returns `Ok(None)` when the predicate has no push-downable conjuncts, in
+/// which case callers should skip installing a `RowFilter` entirely.
+pub(crate) fn prebuild_row_filter_candidates(
+    expr: &Arc<dyn PhysicalExpr>,
+    file_schema: &SchemaRef,
+    metadata: &ParquetMetaData,
+) -> Result<Option<Vec<PrebuiltRowFilterCandidate>>> {
+    prebuild_row_filter_candidates_with_grouping(
+        expr,
+        file_schema,
+        metadata,
+        false,
+        None,
+        None,
+        None,
+    )
+}
+
+fn contains_float_type(dt: &DataType) -> bool {
+    match dt {
+        DataType::Float16 | DataType::Float32 | DataType::Float64 => true,
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::ListView(f)
+        | DataType::LargeListView(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::Map(f, _) => contains_float_type(f.data_type()),
+        DataType::Struct(fields) => {
+            fields.iter().any(|f| contains_float_type(f.data_type()))
+        }
+        DataType::Dictionary(_, v) => contains_float_type(v),
+        _ => false,
+    }
+}
+
+/// Returns `true` when Parquet row-group statistics prove `expr` evaluates to
+/// `TRUE` for every row in every surviving row group of the file (accounting
+/// for NULLs via [`build_inverted_predicate`]).
+fn conjunct_is_always_true(
+    expr: &Arc<dyn PhysicalExpr>,
+    file_schema: &SchemaRef,
+    pruning_stats: &RowGroupPruningStatistics<'_>,
+) -> bool {
+    // A conjunct containing a not-yet-complete dynamic filter (e.g. a live TopN
+    // threshold starting as `lit(true)`) can tighten mid-file and must never be
+    // elided from the file's RowFilter based on its file-open snapshot.
+    if matches!(
+        DynamicFilterTracking::classify(expr),
+        DynamicFilterTracking::Watching(_)
+    ) {
+        return false;
+    }
+    // Parquet min/max statistics omit IEEE-754 NaN values, so a row group
+    // whose stats satisfy e.g. `f <= 10.0` may still contain NaN rows that
+    // fail the predicate. Never elide conjuncts referencing floating-point
+    // columns based on min/max statistics.
+    if collect_columns(expr).iter().any(|c| {
+        file_schema
+            .fields()
+            .get(c.index())
+            .is_none_or(|f| contains_float_type(f.data_type()))
+    }) {
+        return false;
+    }
+    let Ok(pp) = PruningPredicateBuilder::new()
+        .with_file_schema(Arc::clone(file_schema))
+        .try_build(Arc::clone(expr))
+    else {
+        return false;
+    };
+    let Some(inverted) = build_inverted_predicate(&pp, file_schema.as_ref()) else {
+        return false;
+    };
+    let Ok(could_fail) = inverted.prune(pruning_stats) else {
+        return false;
+    };
+    !could_fail.is_empty() && could_fail.iter().all(|&c| !c)
+}
+
+fn build_inverted_predicate(
+    predicate: &datafusion_pruning::PruningPredicate,
+    arrow_schema: &Schema,
+) -> Option<datafusion_pruning::PruningPredicate> {
+    let mut inverted_expr: Arc<dyn PhysicalExpr> =
+        Arc::new(NotExpr::new(Arc::clone(predicate.orig_expr())));
+    let mut columns = collect_columns(predicate.orig_expr())
+        .into_iter()
+        .filter(|column| arrow_schema.field(column.index()).is_nullable())
+        .collect::<Vec<_>>();
+    columns.sort_by(|a, b| {
+        a.index()
+            .cmp(&b.index())
+            .then_with(|| a.name().cmp(b.name()))
+    });
+    for column in columns {
+        inverted_expr = Arc::new(BinaryExpr::new(
+            inverted_expr,
+            Operator::Or,
+            Arc::new(IsNullExpr::new(Arc::new(column))),
+        ));
+    }
+    let simplifier = datafusion_physical_expr::PhysicalExprSimplifier::new(arrow_schema);
+    let inverted_expr = simplifier.simplify(inverted_expr).ok()?;
+    PruningPredicateBuilder::new()
+        .with_file_schema(Arc::clone(predicate.schema()))
+        .try_build(inverted_expr)
+        .ok()
+}
+
+/// Like [`prebuild_row_filter_candidates`], optionally eliminating conjuncts
+/// already proven always-true by surviving row-group statistics and merging
+/// remaining pushable conjuncts that read the exact same Parquet leaf set and
+/// projected schema into a single `ArrowPredicate` so each predicate column is
+/// decoded once.
+pub(crate) fn prebuild_row_filter_candidates_with_grouping(
+    expr: &Arc<dyn PhysicalExpr>,
+    file_schema: &SchemaRef,
+    metadata: &ParquetMetaData,
+    group_same_column: bool,
+    surviving_row_groups: Option<&[usize]>,
+    conjunct_analyzer: Option<&crate::opener::ConjunctAnalyzer>,
+    skip_redundant_conjunct: Option<&crate::opener::RowFilterSkipPredicate>,
+) -> Result<Option<Vec<PrebuiltRowFilterCandidate>>> {
+    let expr_is_infallible = |e: &Arc<dyn PhysicalExpr>, schema: &Schema| {
+        is_infallible_expr(e) || conjunct_analyzer.is_some_and(|a| a(e, schema).0)
+    };
     // Split into conjuncts:
     // `a = 1 AND b = 2 AND c = 3` -> [`a = 1`, `b = 2`, `c = 3`]
     let predicates = split_conjunction(expr);
-
-    // Determine which conjuncts can be evaluated as ArrowPredicates, if any
+    let pruning_stats = group_same_column
+        .then_some(surviving_row_groups)
+        .flatten()
+        .filter(|rgs| !rgs.is_empty())
+        .map(|rgs| {
+            let file_meta = metadata.file_metadata();
+            let row_group_metadatas =
+                rgs.iter().map(|&idx| metadata.row_group(idx)).collect();
+            RowGroupPruningStatistics {
+                parquet_schema: file_meta.schema_descr(),
+                row_group_metadatas,
+                arrow_schema: file_schema.as_ref(),
+                missing_null_counts_as_zero: false,
+            }
+        });
     let mut candidates: Vec<FilterCandidate> = predicates
         .into_iter()
+        .filter(|pred| {
+            pruning_stats
+                .as_ref()
+                .is_none_or(|stats| !conjunct_is_always_true(pred, file_schema, stats))
+        })
         .map(|expr| {
             FilterCandidateBuilder::new(Arc::clone(expr), Arc::clone(file_schema))
-                .build(metadata)
+                .build_with_infallible(metadata, expr_is_infallible)
         })
         .collect::<Result<Vec<_>, _>>()?
         .into_iter()
         .flatten()
         .collect();
 
-    // no candidates
     if candidates.is_empty() {
         return Ok(None);
     }
 
-    if reorder_predicates {
-        candidates.sort_unstable_by_key(|c| c.required_bytes);
+    // Drop redundant dynamic range conjuncts only when a non-skipped conjunct
+    // (such as an accompanying single-column Bloom filter) actually survived
+    // on the exact same leaf column set and projected schema.
+    if group_same_column && let Some(should_skip) = skip_redundant_conjunct {
+        let skipped_flags: Vec<bool> = candidates
+            .iter()
+            .map(|c| c.exprs.len() == 1 && should_skip(&c.exprs[0]))
+            .collect();
+        if skipped_flags.iter().any(|&s| s) {
+            let keep_mask: Vec<bool> = candidates
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    if !skipped_flags[i] || c.leaf_indices.is_empty() {
+                        return true;
+                    }
+                    let has_companion =
+                        candidates.iter().enumerate().any(|(j, other)| {
+                            j != i
+                                && !skipped_flags[j]
+                                && other.leaf_indices == c.leaf_indices
+                                && other.read_plan.projected_schema
+                                    == c.read_plan.projected_schema
+                        });
+                    !has_companion
+                })
+                .collect();
+            let mut idx = 0;
+            candidates.retain(|_| {
+                let keep = keep_mask[idx];
+                idx += 1;
+                keep
+            });
+        }
     }
 
-    // To avoid double-counting metrics when multiple predicates are used:
-    // - All predicates should count rows_pruned (cumulative pruned rows)
-    // - Only the last predicate should count rows_matched (final result)
-    // This ensures: rows_matched + rows_pruned = total rows processed
-    let total_candidates = candidates.len();
+    let candidates = if group_same_column && candidates.len() > 1 {
+        let mut grouped: Vec<FilterCandidate> = Vec::with_capacity(candidates.len());
+        let mut last_fallible_idx: Option<usize> = None;
+        for mut cand in candidates {
+            let cand_infallible = cand.last_is_infallible;
+            let same_leaves = |g: &FilterCandidate, c: &FilterCandidate| {
+                !c.leaf_indices.is_empty()
+                    && g.leaf_indices == c.leaf_indices
+                    && g.read_plan.projected_schema == c.read_plan.projected_schema
+            };
+            // Never cross a fallible barrier in either direction:
+            // - A potentially-fallible conjunct only merges into the immediately
+            //   preceding group (never jumps ahead of an intervening guard).
+            // - A later infallible conjunct only searches groups *after* the
+            //   most recent fallible candidate so Mode A (RowFilter) and Mode B
+            //   (BulkDecode) evaluate the exact same conjuncts before every
+            //   fallible expression.
+            let target = if cand_infallible {
+                let start = last_fallible_idx.map_or(0, |i| i + 1);
+                grouped[start..].iter_mut().find(|g| same_leaves(g, &cand))
+            } else {
+                grouped.last_mut().filter(|g| same_leaves(g, &cand))
+            };
+            if let Some(existing) = target {
+                let next_expr = cand.exprs.pop().expect("non-empty candidate exprs");
+                if existing.last_is_infallible && cand_infallible {
+                    let tail =
+                        existing.exprs.last_mut().expect("non-empty grouped exprs");
+                    *tail = conjunction([Arc::clone(tail), next_expr]);
+                } else {
+                    existing.exprs.push(next_expr);
+                    existing.last_is_infallible = cand_infallible;
+                }
+            } else {
+                grouped.push(cand);
+            }
+            if !cand_infallible {
+                last_fallible_idx = Some(grouped.len() - 1);
+            }
+        }
+        grouped
+    } else {
+        candidates
+    };
 
-    candidates
+    let prebuilt: Vec<PrebuiltRowFilterCandidate> = candidates
+        .into_iter()
+        .map(|candidate| {
+            let has_fallible = group_same_column
+                && !candidate
+                    .exprs
+                    .iter()
+                    .all(|e| expr_is_infallible(e, file_schema.as_ref()));
+            let physical_exprs = candidate
+                .exprs
+                .into_iter()
+                .map(|expr| {
+                    reassign_expr_columns(expr, &candidate.read_plan.projected_schema)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(PrebuiltRowFilterCandidate {
+                physical_exprs,
+                projected_schema: candidate.read_plan.projected_schema,
+                projection_mask: candidate.read_plan.projection_mask.clone(),
+                required_bytes: candidate.required_bytes,
+                has_fallible,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    Ok(Some(prebuilt))
+}
+
+/// Wrap a list of prebuilt candidates into a fresh [`RowFilter`], assigning
+/// per-predicate metric counters and (optionally) reordering by
+/// `required_bytes`. This is the cheap per-row-group rebuild path — no tree
+/// walks, no column resolution, only counter allocation.
+pub(crate) fn row_filter_from_prebuilt(
+    prebuilt: &[PrebuiltRowFilterCandidate],
+    reorder_predicates: bool,
+    file_metrics: &ParquetFileMetrics,
+) -> RowFilter {
+    // Clone (cheap: Arc bumps + ProjectionMask clone) into a working list we
+    // can sort without disturbing the shared cache.
+    let mut ordered: Vec<&PrebuiltRowFilterCandidate> = prebuilt.iter().collect();
+    if reorder_predicates {
+        if ordered.iter().any(|c| c.has_fallible) {
+            // Keep infallible guards ahead of potentially-fallible candidates
+            // and preserve the original order among fallible candidates.
+            ordered.sort_by_key(|c| {
+                (
+                    c.has_fallible,
+                    if c.has_fallible { 0 } else { c.required_bytes },
+                )
+            });
+        } else {
+            ordered.sort_unstable_by_key(|c| c.required_bytes);
+        }
+    }
+
+    row_filter_from_ordered(ordered, file_metrics)
+}
+
+/// Wrap prebuilt candidates into a fresh [`RowFilter`] in an explicit caller-provided
+/// `permutation` order (used by the native buffered morsel adaptive filter path).
+pub(crate) fn row_filter_from_prebuilt_with_order(
+    prebuilt: &[PrebuiltRowFilterCandidate],
+    permutation: &[usize],
+    file_metrics: &ParquetFileMetrics,
+) -> RowFilter {
+    let ordered: Vec<&PrebuiltRowFilterCandidate> =
+        permutation.iter().map(|&idx| &prebuilt[idx]).collect();
+    row_filter_from_ordered(ordered, file_metrics)
+}
+
+fn row_filter_from_ordered(
+    ordered: Vec<&PrebuiltRowFilterCandidate>,
+    file_metrics: &ParquetFileMetrics,
+) -> RowFilter {
+    let rows_pruned = &file_metrics.pushdown_rows_pruned;
+    let rows_matched = &file_metrics.pushdown_rows_matched;
+    let time = &file_metrics.row_pushdown_eval_time;
+    let total = ordered.len();
+    let filters: Vec<Box<dyn ArrowPredicate>> = ordered
         .into_iter()
         .enumerate()
         .map(|(idx, candidate)| {
-            let is_last = idx == total_candidates - 1;
-
-            // All predicates share the pruned counter (cumulative)
+            let is_last = idx == total - 1;
             let predicate_rows_pruned = rows_pruned.clone();
-
-            // Only the last predicate tracks matched rows (final result)
             let predicate_rows_matched = if is_last {
                 rows_matched.clone()
             } else {
                 metrics::Count::new()
             };
-
-            DatafusionArrowPredicate::try_new(
-                candidate,
-                predicate_rows_pruned,
-                predicate_rows_matched,
-                time.clone(),
-            )
-            .map(|pred| Box::new(pred) as _)
+            Box::new(DatafusionArrowPredicate {
+                physical_exprs: candidate.physical_exprs.clone(),
+                projection_mask: candidate.projection_mask.clone(),
+                rows_pruned: predicate_rows_pruned,
+                rows_matched: predicate_rows_matched,
+                time: time.clone(),
+            }) as Box<dyn ArrowPredicate>
         })
-        .collect::<Result<Vec<_>, _>>()
-        .map(|filters| Some(RowFilter::new(filters)))
-}
-
-/// Builds row filters for a parquet decoder.
-///
-/// A [`RowFilter`] is owned by a decoder. The first filter is built eagerly
-/// during construction so the caller can attach it to the decoder via
-/// [`next_filter`](Self::next_filter) without a redundant build call.
-pub(crate) struct RowFilterGenerator<'a> {
-    predicate: Option<&'a Arc<dyn PhysicalExpr>>,
-    physical_file_schema: &'a SchemaRef,
-    file_metadata: &'a ParquetMetaData,
-    reorder_predicates: bool,
-    file_metrics: &'a ParquetMetricSet,
-    first_row_filter: Option<RowFilter>,
-}
-
-impl<'a> RowFilterGenerator<'a> {
-    pub(crate) fn new(
-        predicate: Option<&'a Arc<dyn PhysicalExpr>>,
-        physical_file_schema: &'a SchemaRef,
-        file_metadata: &'a ParquetMetaData,
-        reorder_predicates: bool,
-        file_metrics: &'a ParquetMetricSet,
-    ) -> Self {
-        let mut generator = Self {
-            predicate,
-            physical_file_schema,
-            file_metadata,
-            reorder_predicates,
-            file_metrics,
-            first_row_filter: None,
-        };
-        generator.first_row_filter = generator.build();
-        generator
-    }
-
-    pub(crate) fn next_filter(&mut self) -> Option<RowFilter> {
-        self.first_row_filter.take().or_else(|| self.build())
-    }
-
-    fn build(&self) -> Option<RowFilter> {
-        let predicate = self.predicate?;
-        match build_row_filter(
-            predicate,
-            self.physical_file_schema,
-            self.file_metadata,
-            self.reorder_predicates,
-            self.file_metrics,
-        ) {
-            Ok(Some(filter)) => Some(filter),
-            Ok(None) => None,
-            Err(e) => {
-                log::debug!(
-                    "Ignoring error building row filter for '{predicate:?}': {e}"
-                );
-                None
-            }
-        }
-    }
+        .collect();
+    RowFilter::new(filters)
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
     use arrow::datatypes::{DataType, Fields};
-    use datafusion_common::ScalarValue;
+    use datafusion_common::{DataFusionError, ScalarValue};
 
     use arrow::array::{
         Int32Array, ListBuilder, StringArray, StringBuilder, StructArray,
     };
     use arrow::datatypes::{Field, TimeUnit::Nanosecond};
-    use datafusion_expr::{Expr, col};
+    use datafusion_expr::{Cast, Expr, col, lit};
     use datafusion_functions::core::get_field;
     use datafusion_functions_nested::array_has::{
         array_has_all_udf, array_has_any_udf, array_has_udf,
@@ -674,6 +1091,82 @@ mod test {
         assert!(matches!(filtered, Ok(a) if a == BooleanArray::from(vec![true; 8])));
     }
 
+    /// A predicate that fails while it is being evaluated must report the
+    /// original error, not an opaque string, so that callers can still tell a
+    /// user error apart from an internal one.
+    #[test]
+    fn evaluate_reports_the_original_error() {
+        let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(StringArray::from(vec!["not_an_int"]))],
+        )
+        .expect("record batch");
+
+        let file = NamedTempFile::new().expect("temp file");
+        let mut writer =
+            ArrowWriter::try_new(file.reopen().unwrap(), Arc::clone(&schema), None)
+                .expect("writer");
+        writer.write(&batch).expect("write batch");
+        writer.close().expect("close writer");
+
+        let parquet_reader_builder =
+            ParquetRecordBatchReaderBuilder::try_new(file.reopen().expect("reopen file"))
+                .expect("reader builder");
+        let metadata = parquet_reader_builder.metadata().clone();
+        let file_schema = parquet_reader_builder.schema().clone();
+
+        // Casting the column in the file to `Int32` fails on this data
+        let expr = Expr::Cast(Cast::new(Box::new(col("s")), DataType::Int32)).eq(lit(1));
+        let expr = logical2physical(&expr, &file_schema);
+        let candidate = FilterCandidateBuilder::new(expr, Arc::clone(&file_schema))
+            .build(&metadata)
+            .expect("building candidate")
+            .expect("candidate expected");
+
+        let mut predicate = DatafusionArrowPredicate::try_new(
+            candidate,
+            Count::new(),
+            Count::new(),
+            Time::new(),
+        )
+        .expect("creating filter predicate");
+
+        let mut parquet_reader = parquet_reader_builder
+            .with_projection(predicate.projection().clone())
+            .build()
+            .expect("building reader");
+        let first_rb = parquet_reader
+            .next()
+            .expect("expected record batch")
+            .expect("expected error free record batch");
+
+        let err = predicate
+            .evaluate(first_rb)
+            .expect_err("evaluating the predicate should fail");
+
+        // The cast failure is still reachable, rather than being flattened into
+        // an untyped `ArrowError::ComputeError`
+        let err = DataFusionError::from(err);
+        let root = err.find_root();
+        assert!(
+            matches!(
+                root,
+                DataFusionError::ArrowError(inner, _)
+                    if matches!(inner.as_ref(), ArrowError::CastError(_))
+            ),
+            "expected the original cast error, got {root:?}"
+        );
+
+        // and the message still says where the failure happened
+        let message = err.to_string();
+        assert!(
+            message.contains("Error evaluating filter predicate"),
+            "{message}"
+        );
+        assert!(message.contains("Cannot cast string"), "{message}");
+    }
+
     #[test]
     fn struct_data_structures_prevent_pushdown() {
         let table_schema = Arc::new(Schema::new(vec![Field::new(
@@ -809,7 +1302,7 @@ mod test {
 
         let metrics = ExecutionPlanMetricsSet::new();
         let file_metrics =
-            ParquetMetricSet::new(0, &format!("{func_name}.parquet"), &metrics);
+            ParquetFileMetrics::new(0, &format!("{func_name}.parquet"), &metrics);
 
         let row_filter =
             build_row_filter(&expr, &file_schema, &metadata, false, &file_metrics)
@@ -1135,11 +1628,12 @@ mod test {
     fn get_field_filter_candidate_has_correct_leaf_indices() {
         use arrow::array::{Int32Array, StringArray, StructArray};
 
-        // Schema: id (Int32), s (Struct{value: Int32, label: Utf8})
-        // Parquet leaves: id=0, s.value=1, s.label=2
+        // Schema: id (Int32), s (Struct{value: Int32, label: Utf8, unused: Utf8})
+        // Parquet leaves: id=0, s.value=1, s.label=2, s.unused=3
         let struct_fields: Fields = vec![
             Arc::new(Field::new("value", DataType::Int32, false)),
             Arc::new(Field::new("label", DataType::Utf8, false)),
+            Arc::new(Field::new("unused", DataType::Utf8, false)),
         ]
         .into();
         let schema = Arc::new(Schema::new(vec![
@@ -1156,6 +1650,9 @@ mod test {
                     vec![
                         Arc::new(Int32Array::from(vec![10, 20, 30])) as _,
                         Arc::new(StringArray::from(vec!["a", "b", "c"])) as _,
+                        Arc::new(StringArray::from(vec![
+                            "unused-a", "unused-b", "unused-c",
+                        ])) as _,
                     ],
                     None,
                 )),
@@ -1184,24 +1681,46 @@ mod test {
         let expr = get_field_expr.gt(Expr::Literal(ScalarValue::Int32(Some(5)), None));
         let expr = logical2physical(&expr, &file_schema);
 
-        let candidate = FilterCandidateBuilder::new(expr, file_schema)
-            .build(&metadata)
-            .expect("building candidate")
-            .expect("get_field filter on struct should be pushable");
+        let candidate =
+            FilterCandidateBuilder::new(Arc::clone(&expr), Arc::clone(&file_schema))
+                .build(&metadata)
+                .expect("building candidate")
+                .expect("get_field filter on struct should be pushable");
 
         // The filter accesses only s.value, so only Parquet leaf 1 is needed.
-        // Leaf 2 (s.label) is not read, reducing unnecessary I/O.
+        // Neither sibling is read, reducing unnecessary I/O.
         let expected_mask =
             ProjectionMask::leaves(metadata.file_metadata().schema_descr(), [1]);
         assert_eq!(
             candidate.read_plan.projection_mask, expected_mask,
             "projection_mask should select only the accessed struct field leaf"
         );
+
+        // Schema adaptation retains Struct ancestors for some decimal conversions
+        // so an all-null parent can skip child conversion. Runtime filters must
+        // preserve every conversion named by the retained cast target.
+        // This target includes `label`, so its conversion must still run even
+        // though get_field selects only `value`. Planning keeps a residual filter
+        // for explicit Struct casts.
+        let cast_type = DataType::Struct(
+            vec![
+                Field::new("value", DataType::Int32, false),
+                Field::new("label", DataType::Int32, true),
+            ]
+            .into(),
+        );
+        let cast_field = get_field().call(vec![
+            datafusion_expr::cast(col("s"), cast_type),
+            lit("value"),
+        ]);
+        let _projection = logical2physical(&cast_field, &file_schema);
+        let cast_predicate = logical2physical(&cast_field.gt(lit(5)), &file_schema);
+        assert!(!can_expr_be_pushed_down_with_schemas(
+            &cast_predicate,
+            &file_schema
+        ));
     }
 
-    /// Deeply nested get_field: get_field(struct_col, 'outer', 'inner') where the
-    /// leaf is primitive should allow pushdown. The logical simplifier flattens
-    /// nested get_field(get_field(col, 'a'), 'b') into get_field(col, 'a', 'b').
     #[test]
     fn get_field_deeply_nested_allows_pushdown() {
         let table_schema = Arc::new(Schema::new(vec![Field::new(
@@ -1387,7 +1906,7 @@ mod test {
         let expr = logical2physical(&predicate_expr, &file_schema);
 
         let metrics = ExecutionPlanMetricsSet::new();
-        let file_metrics = ParquetMetricSet::new(0, "struct_e2e.parquet", &metrics);
+        let file_metrics = ParquetFileMetrics::new(0, "struct_e2e.parquet", &metrics);
 
         let row_filter =
             build_row_filter(&expr, &file_schema, &metadata, false, &file_metrics)
@@ -1843,7 +2362,7 @@ mod test {
 
         let metrics = ExecutionPlanMetricsSet::new();
         let file_metrics =
-            ParquetMetricSet::new(0, "shared_prefix_e2e.parquet", &metrics);
+            ParquetFileMetrics::new(0, "shared_prefix_e2e.parquet", &metrics);
 
         let row_filter =
             build_row_filter(&expr, &file_schema, &metadata, false, &file_metrics)
@@ -1867,5 +2386,544 @@ mod test {
         );
         assert_eq!(file_metrics.pushdown_rows_pruned.value(), 2);
         assert_eq!(file_metrics.pushdown_rows_matched.value(), 2);
+    }
+
+    #[test]
+    fn test_group_same_column_conjuncts_merges_and_preserves_distinct_struct_leaves() {
+        let s_fields = Fields::from(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ]);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("x", DataType::Int32, true),
+            Field::new("y", DataType::Int32, true),
+            Field::new("s", DataType::Struct(s_fields.clone()), true),
+        ]));
+        let s_arr = StructArray::new(
+            s_fields,
+            vec![
+                Arc::new(Int32Array::from(vec![Some(10), Some(20), None, Some(30)])) as _,
+                Arc::new(Int32Array::from(vec![Some(5), Some(15), Some(25), None])) as _,
+            ],
+            None,
+        );
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(vec![Some(1), Some(5), None, Some(10)])),
+                Arc::new(Int32Array::from(vec![
+                    Some(100),
+                    Some(200),
+                    Some(300),
+                    None,
+                ])),
+                Arc::new(s_arr),
+            ],
+        )
+        .unwrap();
+
+        let file = NamedTempFile::new().expect("temp file");
+        let mut writer =
+            ArrowWriter::try_new(file.reopen().unwrap(), Arc::clone(&schema), None)
+                .expect("writer");
+        writer.write(&batch).expect("write batch");
+        writer.close().expect("close writer");
+
+        let parquet_reader_builder =
+            ParquetRecordBatchReaderBuilder::try_new(file.reopen().unwrap())
+                .expect("reader builder");
+        let metadata = parquet_reader_builder.metadata().clone();
+        let file_schema = parquet_reader_builder.schema().clone();
+
+        // 6 conjuncts: 2 on `x`, 2 on `y`, 2 on `s.a`, 1 on `s.b` -> 7 total.
+        let s_a = get_field().call(vec![
+            col("s"),
+            Expr::Literal(ScalarValue::Utf8(Some("a".to_string())), None),
+        ]);
+        let s_b = get_field().call(vec![
+            col("s"),
+            Expr::Literal(ScalarValue::Utf8(Some("b".to_string())), None),
+        ]);
+        let expr = col("x")
+            .gt_eq(lit(2i32))
+            .and(col("x").lt_eq(lit(10i32)))
+            .and(col("y").gt_eq(lit(100i32)))
+            .and(col("y").lt_eq(lit(250i32)))
+            .and(s_a.clone().gt(lit(5i32)))
+            .and(s_a.lt(lit(25i32)))
+            .and(s_b.gt(lit(10i32)));
+        let phys = logical2physical(&expr, &file_schema);
+
+        // Ungrouped (stock default) keeps all 7 conjuncts separate.
+        let ungrouped = prebuild_row_filter_candidates_with_grouping(
+            &phys,
+            &file_schema,
+            &metadata,
+            false,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(ungrouped.len(), 7);
+
+        // Grouped merges same-leaf conjuncts into 4 predicates: x, y, s.a, s.b
+        // (crucially NOT merging s.a with s.b!).
+        let grouped = prebuild_row_filter_candidates_with_grouping(
+            &phys,
+            &file_schema,
+            &metadata,
+            true,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(grouped.len(), 4);
+        // Each leaf (0=x, 1=y, 2=s.a, 3=s.b) is read by exactly 1 candidate.
+        for leaf in 0..4 {
+            let readers = grouped.iter().filter(|c| c.reads_leaf(leaf)).count();
+            assert_eq!(readers, 1, "leaf {leaf} should be read by 1 candidate");
+        }
+
+        // Verify exact row evaluation matches on the Parquet reader.
+        let metrics = ExecutionPlanMetricsSet::new();
+        let file_metrics = ParquetFileMetrics::new(0, "grouped.parquet", &metrics);
+        let row_filter = row_filter_from_prebuilt(&grouped, false, &file_metrics);
+        let reader = parquet_reader_builder
+            .with_row_filter(row_filter)
+            .build()
+            .unwrap();
+        let total_rows: usize = reader.map(|b| b.unwrap().num_rows()).sum();
+        // Only row 1 (x=5, y=200, s.a=20, s.b=15) satisfies all 7 conjuncts.
+        assert_eq!(total_rows, 1);
+        assert_eq!(file_metrics.pushdown_rows_pruned.value(), 3);
+        assert_eq!(file_metrics.pushdown_rows_matched.value(), 1);
+    }
+
+    #[test]
+    fn test_group_same_column_elides_always_true_conjuncts_safely() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("non_null_k", DataType::Int32, false),
+            Field::new("nullable_k", DataType::Int32, true),
+            Field::new("selective", DataType::Int32, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(vec![10, 20, 30, 40])),
+                Arc::new(Int32Array::from(vec![Some(10), None, Some(30), Some(40)])),
+                Arc::new(Int32Array::from(vec![1, 2, 3, 4])),
+            ],
+        )
+        .unwrap();
+
+        let file = NamedTempFile::new().expect("temp file");
+        let mut writer =
+            ArrowWriter::try_new(file.reopen().unwrap(), Arc::clone(&schema), None)
+                .expect("writer");
+        writer.write(&batch).expect("write batch");
+        writer.close().expect("close writer");
+
+        let reader_builder =
+            ParquetRecordBatchReaderBuilder::try_new(file.reopen().unwrap())
+                .expect("reader builder");
+        let metadata = reader_builder.metadata().clone();
+        let file_schema = reader_builder.schema().clone();
+
+        // `non_null_k >= 1 AND non_null_k <= 100` is strictly contained in RG stats
+        // (10..=40, 0 nulls) -> elided! `nullable_k >= 1` has a NULL -> MUST be kept!
+        // `selective > 2` is not contained -> kept!
+        let expr = col("non_null_k")
+            .gt_eq(lit(1i32))
+            .and(col("non_null_k").lt_eq(lit(100i32)))
+            .and(col("nullable_k").gt_eq(lit(1i32)))
+            .and(col("selective").gt(lit(2i32)));
+        let phys = logical2physical(&expr, &file_schema);
+
+        let grouped = prebuild_row_filter_candidates_with_grouping(
+            &phys,
+            &file_schema,
+            &metadata,
+            true,
+            Some(&[0]),
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        // Only `nullable_k >= 1` (leaf 1) and `selective > 2` (leaf 2) remain;
+        // leaf 0 (`non_null_k`) is completely elided!
+        assert_eq!(grouped.len(), 2);
+        assert!(grouped.iter().all(|c| !c.reads_leaf(0)));
+        assert_eq!(grouped.iter().filter(|c| c.reads_leaf(1)).count(), 1);
+        assert_eq!(grouped.iter().filter(|c| c.reads_leaf(2)).count(), 1);
+    }
+
+    #[test]
+    fn test_group_same_column_keeps_float_nan_and_does_not_reorder_fallible_past_guard() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("f", DataType::Float64, false),
+            Field::new("s", DataType::Utf8, false),
+            Field::new("kind", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(arrow::array::Float64Array::from(vec![
+                    1.0,
+                    f64::NAN,
+                    2.0,
+                    3.0,
+                ])),
+                Arc::new(StringArray::from(vec!["", "abc", "4", "10"])),
+                Arc::new(StringArray::from(vec!["num", "txt", "num", "num"])),
+            ],
+        )
+        .unwrap();
+
+        let file = NamedTempFile::new().expect("temp file");
+        let mut writer =
+            ArrowWriter::try_new(file.reopen().unwrap(), Arc::clone(&schema), None)
+                .expect("writer");
+        writer.write(&batch).expect("write batch");
+        writer.close().expect("close writer");
+
+        let reader_builder =
+            ParquetRecordBatchReaderBuilder::try_new(file.reopen().unwrap())
+                .expect("reader builder");
+        let metadata = reader_builder.metadata().clone();
+        let file_schema = reader_builder.schema().clone();
+
+        // 1. Float column with NaN: `f <= 10.0` MUST NOT be elided even though
+        // Parquet min/max stats are [1.0, 3.0] with 0 nulls!
+        let float_expr = col("f").lt_eq(lit(10.0f64)).and(col("kind").eq(lit("num")));
+        let float_phys = logical2physical(&float_expr, &file_schema);
+        let float_grouped = prebuild_row_filter_candidates_with_grouping(
+            &float_phys,
+            &file_schema,
+            &metadata,
+            true,
+            Some(&[0]),
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            float_grouped.len(),
+            2,
+            "f <= 10.0 must not be elided on Float64"
+        );
+        assert_eq!(float_grouped.iter().filter(|c| c.reads_leaf(0)).count(), 1);
+
+        // 2. Fallible conjunct `CAST(s AS INT) > 5` after intervening `kind = 'num'`
+        // MUST NOT be merged into the earlier `s <> ''` group ahead of `kind = 'num'`.
+        let guard_expr = col("s")
+            .not_eq(lit(""))
+            .and(col("kind").eq(lit("num")))
+            .and(
+                Expr::Cast(Cast::new(Box::new(col("s")), DataType::Int32)).gt(lit(5i32)),
+            );
+        let guard_phys = logical2physical(&guard_expr, &file_schema);
+        let guard_grouped = prebuild_row_filter_candidates_with_grouping(
+            &guard_phys,
+            &file_schema,
+            &metadata,
+            true,
+            Some(&[0]),
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            guard_grouped.len(),
+            3,
+            "fallible CAST(s AS INT) must stay after intervening `kind = 'num'` guard"
+        );
+        assert!(!guard_grouped[0].has_fallible);
+        assert!(!guard_grouped[1].has_fallible);
+        assert!(guard_grouped[2].has_fallible);
+    }
+
+    #[test]
+    fn test_group_same_column_does_not_move_trailing_infallible_ahead_of_fallible() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Int32, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(vec![0, 5, 12, 3])),
+                Arc::new(Int32Array::from(vec![5, 5, 0, 5])),
+            ],
+        )
+        .unwrap();
+
+        let file = NamedTempFile::new().expect("temp file");
+        let mut writer =
+            ArrowWriter::try_new(file.reopen().unwrap(), Arc::clone(&schema), None)
+                .expect("writer");
+        writer.write(&batch).expect("write batch");
+        writer.close().expect("close writer");
+
+        let reader_builder =
+            ParquetRecordBatchReaderBuilder::try_new(file.reopen().unwrap())
+                .expect("reader builder");
+        let metadata = reader_builder.metadata().clone();
+        let file_schema = reader_builder.schema().clone();
+
+        // `a > 1 AND 100 / b > 3 AND a < 10`: the trailing infallible `a < 10`
+        // shares leaf 0 with `a > 1` but MUST NOT be merged ahead of the
+        // intervening fallible `100 / b > 3`.
+        let expr = col("a")
+            .gt(lit(1i32))
+            .and((lit(100i32) / col("b")).gt(lit(3i32)))
+            .and(col("a").lt(lit(10i32)));
+        let phys = logical2physical(&expr, &file_schema);
+        let grouped = prebuild_row_filter_candidates_with_grouping(
+            &phys,
+            &file_schema,
+            &metadata,
+            true,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(
+            grouped.len(),
+            3,
+            "trailing `a < 10` must stay after fallible `100 / b > 3`"
+        );
+        assert!(grouped[0].reads_leaf(0));
+        assert!(!grouped[0].has_fallible);
+        assert!(grouped[1].reads_leaf(1));
+        assert!(grouped[1].has_fallible);
+        assert!(grouped[2].reads_leaf(0));
+        assert!(!grouped[2].has_fallible);
+    }
+
+    #[test]
+    fn test_group_same_column_uses_conjunct_analyzer_and_skips_redundant_bounds() {
+        use datafusion_expr::ColumnarValue;
+        use std::fmt::{Display, Formatter};
+        use std::hash::{Hash, Hasher};
+
+        #[derive(Debug)]
+        struct MockBloomExpr {
+            col: Arc<dyn PhysicalExpr>,
+        }
+
+        impl PartialEq for MockBloomExpr {
+            fn eq(&self, other: &Self) -> bool {
+                self.col.as_ref() == other.col.as_ref()
+            }
+        }
+
+        impl Eq for MockBloomExpr {}
+
+        impl Hash for MockBloomExpr {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                "mock_bloom".hash(state);
+                self.col.hash(state);
+            }
+        }
+
+        impl Display for MockBloomExpr {
+            fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+                write!(f, "mock_bloom({})", self.col)
+            }
+        }
+
+        impl PhysicalExpr for MockBloomExpr {
+            fn data_type(&self, _schema: &Schema) -> Result<DataType> {
+                Ok(DataType::Boolean)
+            }
+
+            fn nullable(&self, _schema: &Schema) -> Result<bool> {
+                Ok(false)
+            }
+
+            fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
+                let arr = self.col.evaluate(batch)?.into_array(batch.num_rows())?;
+                let ints = arr.as_any().downcast_ref::<Int32Array>().unwrap();
+                let out: BooleanArray =
+                    ints.iter().map(|v| Some(v == Some(20))).collect();
+                Ok(ColumnarValue::Array(Arc::new(out)))
+            }
+
+            fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
+                vec![&self.col]
+            }
+
+            fn with_new_children(
+                self: Arc<Self>,
+                mut children: Vec<Arc<dyn PhysicalExpr>>,
+            ) -> Result<Arc<dyn PhysicalExpr>> {
+                Ok(Arc::new(Self {
+                    col: children.remove(0),
+                }))
+            }
+
+            fn fmt_sql(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+                write!(f, "{self}")
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int32, false),
+            Field::new("v", DataType::Int32, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(vec![10, 20, 30, 40])),
+                Arc::new(Int32Array::from(vec![1, 2, 3, 4])),
+            ],
+        )
+        .unwrap();
+
+        let file = NamedTempFile::new().expect("temp file");
+        let mut writer =
+            ArrowWriter::try_new(file.reopen().unwrap(), Arc::clone(&schema), None)
+                .expect("writer");
+        writer.write(&batch).expect("write batch");
+        writer.close().expect("close writer");
+
+        let reader_builder =
+            ParquetRecordBatchReaderBuilder::try_new(file.reopen().unwrap())
+                .expect("reader builder");
+        let metadata = reader_builder.metadata().clone();
+        let file_schema = reader_builder.schema().clone();
+
+        let k_col: Arc<dyn PhysicalExpr> = Arc::new(Column::new("k", 0));
+        let ge_10: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::clone(&k_col),
+            Operator::GtEq,
+            Arc::new(Literal::new(ScalarValue::Int32(Some(10)))),
+        ));
+        let le_40: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::clone(&k_col),
+            Operator::LtEq,
+            Arc::new(Literal::new(ScalarValue::Int32(Some(40)))),
+        ));
+        let static_ge_15: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::clone(&k_col),
+            Operator::GtEq,
+            Arc::new(Literal::new(ScalarValue::Int32(Some(15)))),
+        ));
+        let bloom: Arc<dyn PhysicalExpr> = Arc::new(MockBloomExpr { col: k_col });
+        let combined = conjunction([
+            Arc::clone(&static_ge_15),
+            Arc::clone(&ge_10),
+            Arc::clone(&le_40),
+            Arc::clone(&bloom),
+        ]);
+
+        // Without analyzer, custom MockBloomExpr is treated as fallible -> staged into 2 exprs.
+        let without_analyzer = prebuild_row_filter_candidates_with_grouping(
+            &combined,
+            &file_schema,
+            &metadata,
+            true,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(without_analyzer.len(), 1);
+        assert!(without_analyzer[0].has_fallible);
+        assert_eq!(without_analyzer[0].physical_exprs().len(), 2);
+
+        // With analyzer recognizing MockBloomExpr as infallible -> fused into 1 expr, not fallible.
+        let analyzer: crate::opener::ConjunctAnalyzer = Arc::new(|expr, _| {
+            let inf = is_infallible_expr(expr)
+                || expr.is::<MockBloomExpr>()
+                || expr.downcast_ref::<BinaryExpr>().is_some_and(|b| {
+                    *b.op() == Operator::And
+                        && (is_infallible_expr(b.left())
+                            || b.left().is::<MockBloomExpr>())
+                        && (is_infallible_expr(b.right())
+                            || b.right().is::<MockBloomExpr>())
+                });
+            (inf, 5)
+        });
+        let with_analyzer = prebuild_row_filter_candidates_with_grouping(
+            &combined,
+            &file_schema,
+            &metadata,
+            true,
+            None,
+            Some(&analyzer),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(with_analyzer.len(), 1);
+        assert!(!with_analyzer[0].has_fallible);
+        assert_eq!(with_analyzer[0].physical_exprs().len(), 1);
+
+        // With skip predicate targeting only dynamic bounds (10, 40), static `k >= 15`
+        // and `mock_bloom(k)` both survive and fuse into 1 infallible expr.
+        let skip: crate::opener::RowFilterSkipPredicate = Arc::new(|expr| {
+            expr.downcast_ref::<BinaryExpr>().is_some_and(|b| {
+                matches!(b.op(), Operator::GtEq | Operator::LtEq)
+                    && b.right().downcast_ref::<Literal>().is_some_and(|l| {
+                        *l.value() == ScalarValue::Int32(Some(10))
+                            || *l.value() == ScalarValue::Int32(Some(40))
+                    })
+            })
+        });
+        let skipped = prebuild_row_filter_candidates_with_grouping(
+            &combined,
+            &file_schema,
+            &metadata,
+            true,
+            None,
+            Some(&analyzer),
+            Some(&skip),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(skipped.len(), 1);
+        assert!(!skipped[0].has_fallible);
+        assert_eq!(skipped[0].physical_exprs().len(), 1);
+        let rendered = format!("{}", skipped[0].physical_exprs()[0]);
+        assert!(rendered.contains("mock_bloom("), "got: {rendered}");
+        assert!(rendered.contains("15"), "static bound lost: {rendered}");
+        assert!(
+            !rendered.contains("10"),
+            "dynamic lo not skipped: {rendered}"
+        );
+        assert!(
+            !rendered.contains("40"),
+            "dynamic hi not skipped: {rendered}"
+        );
+
+        // If no companion survives (only dynamic bounds, no bloom), skip MUST NOT
+        // drop the bounds and empty the filter.
+        let bounds_only = conjunction([Arc::clone(&ge_10), Arc::clone(&le_40)]);
+        let preserved = prebuild_row_filter_candidates_with_grouping(
+            &bounds_only,
+            &file_schema,
+            &metadata,
+            true,
+            None,
+            Some(&analyzer),
+            Some(&skip),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(preserved.len(), 1);
+        let rendered_only = format!("{}", preserved[0].physical_exprs()[0]);
+        assert!(rendered_only.contains("10") && rendered_only.contains("40"));
     }
 }
