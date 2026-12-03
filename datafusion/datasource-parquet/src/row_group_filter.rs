@@ -79,9 +79,12 @@ impl RowGroupAccessPlanFilter {
     ///
     /// Test-only accessor used by the shared assertion helpers in
     /// [`crate::test_util`].
-    #[cfg(test)]
     pub(crate) fn access_plan(&self) -> &ParquetAccessPlan {
         &self.access_plan
+    }
+
+    pub(crate) fn is_fully_pruned(&self) -> bool {
+        self.access_plan.row_group_indexes().is_empty()
     }
 
     /// Returns the is_fully_matched vector.

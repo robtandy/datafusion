@@ -56,6 +56,10 @@ impl TableSource for DefaultTableSource {
         self.table_provider.constraints()
     }
 
+    fn statistics(&self) -> Option<datafusion_common::Statistics> {
+        self.table_provider.statistics()
+    }
+
     /// Get the type of this table for metadata/catalog purposes.
     fn table_type(&self) -> TableType {
         self.table_provider.table_type()

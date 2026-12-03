@@ -20,7 +20,7 @@
 use crate::{Expr, LogicalPlan};
 
 use arrow::datatypes::SchemaRef;
-use datafusion_common::{Constraints, Result};
+use datafusion_common::{Constraints, Result, Statistics};
 
 use std::{any::Any, borrow::Cow};
 
@@ -97,6 +97,12 @@ pub trait TableSource: Any + Sync + Send {
 
     /// Get primary key indices, if any
     fn constraints(&self) -> Option<&Constraints> {
+        None
+    }
+
+    /// Return cheap table-level statistics (e.g. row count / byte size from a
+    /// manifest or catalog) when available without performing scan I/O.
+    fn statistics(&self) -> Option<Statistics> {
         None
     }
 
