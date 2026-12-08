@@ -49,13 +49,13 @@ use crate::{
     ParquetMetricSet, ParquetRowSelection, ParquetVirtualColumn, RowGroupAccess,
     apply_file_schema_type_coercions,
 };
-use datafusion_physical_plan::metrics::MetricBuilder;
 use arrow::array::RecordBatch;
 use arrow::datatypes::DataType;
 use datafusion_datasource::morsel::{Morsel, MorselPlan, MorselPlanner, Morselizer};
 use datafusion_physical_expr::projection::ProjectionExprs;
 use datafusion_physical_expr_adapter::replace_columns_with_literals;
 use datafusion_physical_expr_adapter::rewrite::rewrite_input_file_name_in_projection;
+use datafusion_physical_plan::metrics::MetricBuilder;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::Future;
@@ -297,6 +297,9 @@ pub(super) struct ParquetMorselizer {
     pub file_decryption_properties: Option<Arc<FileDecryptionProperties>>,
     /// Rewrite expressions in the context of the file schema
     pub(crate) expr_adapter_factory: Arc<dyn PhysicalExprAdapterFactory>,
+    /// True when a caller explicitly configured a custom `expr_adapter_factory`
+    /// rather than falling back to `DefaultPhysicalExprAdapterFactory`.
+    pub(crate) has_custom_expr_adapter_factory: bool,
     /// Optional factory to create file decryption properties dynamically
     #[cfg(feature = "parquet_encryption")]
     pub encryption_factory:
@@ -480,6 +483,7 @@ struct PreparedParquetOpen {
     coerce_int96: Option<TimeUnit>,
     coerce_int96_tz: Option<Arc<str>>,
     expr_adapter_factory: Arc<dyn PhysicalExprAdapterFactory>,
+    has_custom_expr_adapter_factory: bool,
     max_predicate_cache_size: Option<usize>,
     max_in_list_size: usize,
     reverse_row_groups: bool,
@@ -1000,6 +1004,7 @@ impl ParquetMorselizer {
             coerce_int96: self.coerce_int96,
             coerce_int96_tz: self.coerce_int96_tz.clone(),
             expr_adapter_factory: Arc::clone(&self.expr_adapter_factory),
+            has_custom_expr_adapter_factory: self.has_custom_expr_adapter_factory,
             max_predicate_cache_size: self.max_predicate_cache_size,
             max_in_list_size: self.max_in_list_size,
             reverse_row_groups: self.reverse_row_groups,
@@ -1158,7 +1163,8 @@ impl MetadataLoadedParquetOpen {
         // columns are appended after file columns in the table schema),
         // types are the same, and there are no missing columns. Skip the
         // tree walk entirely in that case.
-        let needs_rewrite = prepared.predicate.is_some()
+        let needs_rewrite = prepared.has_custom_expr_adapter_factory
+            || prepared.predicate.is_some()
             || prepared.logical_file_schema != physical_file_schema;
         if needs_rewrite {
             // When virtual columns are requested, augment the logical and
@@ -1818,15 +1824,14 @@ impl RowGroupsPrunedParquetOpen {
                     .collect();
 
             let row_group_pruner = build_buffered_row_group_pruner(&reader_metadata);
-            let row_groups_pruned_dynamic = prepared
-                .metric_set
-                .row_groups_pruned_dynamic_filter
-                .clone();
-            let row_filter_skipped_fully_matched = RowFilterSkippedFullyMatchedMetric::new(
-                &prepared.metrics,
-                prepared.partition_index,
-                &prepared.file_name,
-            );
+            let row_groups_pruned_dynamic =
+                prepared.metric_set.row_groups_pruned_dynamic_filter.clone();
+            let row_filter_skipped_fully_matched =
+                RowFilterSkippedFullyMatchedMetric::new(
+                    &prepared.metrics,
+                    prepared.partition_index,
+                    &prepared.file_name,
+                );
             let byte_progress = ByteProgress::new(
                 prepared.partitioned_file.object_meta.size,
                 prepared.metric_set.bytes_scanned.clone(),
@@ -2698,6 +2703,7 @@ mod test {
                 #[cfg(feature = "parquet_encryption")]
                 file_decryption_properties: None,
                 expr_adapter_factory: Arc::new(DefaultPhysicalExprAdapterFactory),
+                has_custom_expr_adapter_factory: false,
                 #[cfg(feature = "parquet_encryption")]
                 encryption_factory: None,
                 max_predicate_cache_size: self.max_predicate_cache_size,
