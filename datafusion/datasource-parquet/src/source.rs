@@ -66,9 +66,9 @@ use datafusion_physical_plan::filter_pushdown::{
 use datafusion_physical_plan::metrics::{Count, ExecutionPlanMetricsSet};
 use log::warn;
 
+use datafusion_execution::TaskContext;
 #[cfg(feature = "parquet_encryption")]
 use datafusion_execution::parquet_encryption::EncryptionFactory;
-use datafusion_execution::TaskContext;
 use datafusion_physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
 use itertools::Itertools;
 use parquet::arrow::RowNumber;
@@ -665,6 +665,7 @@ impl ParquetSource {
         split_context: Option<Arc<SplitContext>>,
         adaptive_context: Option<Arc<AdaptiveRowFilterContext>>,
     ) -> datafusion_common::Result<Box<dyn Morselizer>> {
+        let has_custom_expr_adapter_factory = args.expr_adapter_factory.is_some();
         let expr_adapter_factory = args
             .expr_adapter_factory
             .clone()
@@ -754,6 +755,7 @@ impl ParquetSource {
             #[cfg(feature = "parquet_encryption")]
             file_decryption_properties,
             expr_adapter_factory,
+            has_custom_expr_adapter_factory,
             #[cfg(feature = "parquet_encryption")]
             encryption_factory: self.get_encryption_factory_with_config(),
             max_predicate_cache_size: self.max_predicate_cache_size(),
@@ -788,6 +790,32 @@ impl FileSource for ParquetSource {
         partition: usize,
     ) -> datafusion_common::Result<Box<dyn Morselizer>> {
         self.make_morselizer(args, partition, false, None, None)
+    }
+
+    fn inner_parquet_source(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
+    fn create_buffered_morselizer(
+        &self,
+        base_config: &FileScanConfig,
+        context: &Arc<TaskContext>,
+        adaptive_context: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> datafusion_common::Result<Option<Box<dyn Morselizer>>> {
+        let adaptive_ctx = adaptive_context
+            .map(|ctx| {
+                ctx.downcast::<AdaptiveRowFilterContext>().map_err(|_| {
+                    datafusion_common::internal_datafusion_err!(
+                        "Expected Arc<AdaptiveRowFilterContext> in create_buffered_morselizer"
+                    )
+                })
+            })
+            .transpose()?;
+        Ok(Some(self.create_adaptive_buffered_morselizer(
+            base_config,
+            context,
+            adaptive_ctx,
+        )?))
     }
 
     fn reorder_files(
@@ -2228,6 +2256,70 @@ mod tests {
             matches!(prop.filters[3], PushedDown::No),
             "file_row_index() rewrites to a virtual column and must not be \
              pushed down"
+        );
+    }
+
+    #[test]
+    fn test_file_source_parquet_hooks() {
+        use crate::opener::{AdaptiveRowFilterConfig, AdaptiveRowFilterContext};
+        use arrow::datatypes::{DataType, Field, Schema};
+        use datafusion_datasource::file_scan_config::FileScanConfigBuilder;
+        use datafusion_execution::object_store::ObjectStoreUrl;
+        use std::any::Any;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let source = ParquetSource::new(Arc::clone(&schema)).with_pushdown_filters(true);
+        let dyn_source: &dyn FileSource = &source;
+
+        let inner = dyn_source
+            .inner_parquet_source()
+            .and_then(|any| any.downcast_ref::<ParquetSource>())
+            .expect("ParquetSource must expose itself via inner_parquet_source");
+        assert!(inner.table_parquet_options().global.pushdown_filters);
+
+        let config = FileScanConfigBuilder::new(
+            ObjectStoreUrl::local_filesystem(),
+            Arc::new(source.clone()),
+        )
+        .build();
+        let task_ctx = Arc::new(TaskContext::default());
+
+        assert!(
+            dyn_source
+                .create_buffered_morselizer(&config, &task_ctx, None)
+                .unwrap()
+                .is_some()
+        );
+
+        let adaptive = Arc::new(AdaptiveRowFilterContext::new(
+            AdaptiveRowFilterConfig::default(),
+            1,
+            false,
+            None,
+            None,
+            source.metrics(),
+        ));
+        assert!(
+            dyn_source
+                .create_buffered_morselizer(
+                    &config,
+                    &task_ctx,
+                    Some(adaptive as Arc<dyn Any + Send + Sync>),
+                )
+                .unwrap()
+                .is_some()
+        );
+
+        let err = dyn_source
+            .create_buffered_morselizer(
+                &config,
+                &task_ctx,
+                Some(Arc::new(42usize) as Arc<dyn Any + Send + Sync>),
+            )
+            .expect_err("wrong adaptive_context type should error");
+        assert!(
+            err.to_string().contains("AdaptiveRowFilterContext"),
+            "unexpected error: {err}"
         );
     }
 }

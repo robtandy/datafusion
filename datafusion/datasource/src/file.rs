@@ -163,6 +163,28 @@ pub trait FileSource: Any + Send + Sync {
         Ok(Box::new(FileOpenerMorselizer::new(opener)))
     }
 
+    /// If this `FileSource` is or wraps a `ParquetSource`, return it as `&dyn Any`
+    /// so callers (such as `morsel/parquet.rs`) can inspect Parquet options, reader
+    /// factories, predicates, and projection expressions without depending on the
+    /// concrete wrapper type.
+    fn inner_parquet_source(&self) -> Option<&dyn Any> {
+        None
+    }
+
+    /// Optional adaptive buffered morselizer hook for Parquet-backed `FileSource`s
+    /// and wrappers around `ParquetSource`.
+    ///
+    /// `adaptive_context` is an optional type-erased `Arc<AdaptiveRowFilterContext>`
+    /// supplied by the morsel Parquet scan driver. Returns `Ok(None)` by default.
+    fn create_buffered_morselizer(
+        &self,
+        _base_config: &FileScanConfig,
+        _context: &Arc<datafusion_execution::TaskContext>,
+        _adaptive_context: Option<Arc<dyn Any + Send + Sync>>,
+    ) -> Result<Option<Box<dyn Morselizer>>> {
+        Ok(None)
+    }
+
     /// Returns the table schema for the overall table (including partition columns, if any)
     ///
     /// This method returns the unprojected schema: the full schema of the data

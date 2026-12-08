@@ -5681,3 +5681,1295 @@ async fn parquet_exact_metadata_statistics_folding() -> Result<()> {
 
     Ok(())
 }
+
+/// Custom `TableProvider` whose logical `TableProvider::schema()` differs in
+/// nullability from the physical `DataSourceExec` schema returned by `scan`.
+#[derive(Debug)]
+struct NullabilityMismatchProvider {
+    logical_schema: Arc<Schema>,
+    physical_schema: Arc<Schema>,
+    dir: std::path::PathBuf,
+    files: Vec<datafusion::datasource::listing::PartitionedFile>,
+}
+
+#[async_trait::async_trait]
+impl datafusion::catalog::TableProvider for NullabilityMismatchProvider {
+    fn schema(&self) -> Arc<Schema> {
+        Arc::clone(&self.logical_schema)
+    }
+
+    fn table_type(&self) -> datafusion::logical_expr::TableType {
+        datafusion::logical_expr::TableType::Base
+    }
+
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&datafusion::prelude::Expr],
+    ) -> Result<Vec<datafusion::logical_expr::TableProviderFilterPushDown>> {
+        Ok(vec![
+            datafusion::logical_expr::TableProviderFilterPushDown::Inexact;
+            filters.len()
+        ])
+    }
+
+    async fn scan(
+        &self,
+        _state: &dyn datafusion::catalog::Session,
+        projection: Option<&Vec<usize>>,
+        _filters: &[datafusion::prelude::Expr],
+        limit: Option<usize>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        use datafusion::datasource::physical_plan::{
+            FileGroup, FileScanConfigBuilder, ParquetSource,
+        };
+        use datafusion::datasource::source::DataSourceExec;
+        use datafusion::execution::object_store::ObjectStoreUrl;
+
+        let source = Arc::new(ParquetSource::new(Arc::clone(&self.physical_schema)));
+        let config =
+            FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source)
+                .with_file_group(FileGroup::new(self.files.clone()))
+                .with_projection_indices(projection.cloned())?
+                .with_limit(limit)
+                .build();
+        let _ = &self.dir;
+        Ok(DataSourceExec::from_data_source(config))
+    }
+}
+
+#[tokio::test]
+async fn strict_nullability_scan_schema_lowers_natively() -> Result<()> {
+    use datafusion::datasource::listing::PartitionedFile;
+
+    let dir = TempDir::new()?;
+    let physical_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("payload", DataType::Utf8, false),
+    ]));
+    let logical_nullable_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, true),
+        Field::new("payload", DataType::Utf8, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&physical_schema),
+        vec![
+            Arc::new(Int32Array::from(vec![1, 2, 3, 4])),
+            Arc::new(StringArray::from(vec!["a", "b", "c", "d"])),
+        ],
+    )?;
+    let path = dir.path().join("strict.parquet");
+    let mut writer = ArrowWriter::try_new(File::create(&path)?, batch.schema(), None)?;
+    writer.write(&batch)?;
+    writer.close()?;
+    let size = std::fs::metadata(&path)?.len();
+    let pfile = PartitionedFile::new(path.to_string_lossy().to_string(), size);
+
+    // 1. Non-nullable physical scan schema against nullable logical TableScan schema
+    //    must lower cleanly under `morsel_mode = 'required'` and preserve exact
+    //    non-nullable output schema downstream (matching `morsel_mode = 'off'`).
+    let make_ctx = |mode: &str, logical: Arc<Schema>, physical: Arc<Schema>| {
+        let mut config = SessionConfig::new().with_target_partitions(2);
+        config.options_mut().execution.parquet.pushdown_filters = true;
+        config.options_mut().execution.collect_statistics = false;
+        let ctx = SessionContext::new_with_config(config);
+        let provider = Arc::new(NullabilityMismatchProvider {
+            logical_schema: logical,
+            physical_schema: physical,
+            dir: dir.path().to_path_buf(),
+            files: vec![pfile.clone()],
+        });
+        ctx.register_table("strict_t", provider).unwrap();
+        let mode = mode.to_string();
+        async move {
+            ctx.sql(&format!("SET datafusion.execution.morsel_mode = '{mode}'"))
+                .await?;
+            Ok::<_, datafusion::error::DataFusionError>(ctx)
+        }
+    };
+
+    let stock = make_ctx(
+        "off",
+        Arc::clone(&logical_nullable_schema),
+        Arc::clone(&physical_schema),
+    )
+    .await?;
+    let native = make_ctx(
+        "required",
+        Arc::clone(&logical_nullable_schema),
+        Arc::clone(&physical_schema),
+    )
+    .await?;
+
+    for sql in [
+        "SELECT id, payload FROM strict_t ORDER BY id",
+        "SELECT payload FROM strict_t WHERE id >= 2 ORDER BY id",
+        "SELECT COUNT(*) FROM strict_t WHERE id > 1",
+    ] {
+        let expected_plan = stock.sql(sql).await?.create_physical_plan().await?;
+        let actual_plan = native.sql(sql).await?.create_physical_plan().await?;
+        let display = displayable(actual_plan.as_ref()).indent(false).to_string();
+        assert!(
+            display.contains("MorselExec:") && display.contains("NativeParquet["),
+            "expected native Parquet lowering for `{sql}`, got:\n{display}"
+        );
+        assert_eq!(
+            actual_plan.schema(),
+            expected_plan.schema(),
+            "output nullability/schema must match stock for `{sql}`"
+        );
+        let expected = collect(expected_plan, stock.task_ctx()).await?;
+        let actual = collect(actual_plan, native.task_ctx()).await?;
+        assert_eq!(
+            batches_to_sort_string(&actual),
+            batches_to_sort_string(&expected),
+            "result mismatch for `{sql}`"
+        );
+    }
+
+    // 2. Conversely, a MORE nullable physical schema against a non-nullable logical
+    //    schema MUST NOT be accepted as nullability-compatible.
+    let looser_native = make_ctx(
+        "required",
+        Arc::clone(&physical_schema),
+        Arc::clone(&logical_nullable_schema),
+    )
+    .await?;
+    let err = looser_native
+        .sql("SELECT id, payload FROM strict_t")
+        .await?
+        .create_physical_plan()
+        .await
+        .expect_err("looser physical nullability must be rejected");
+    assert!(
+        err.to_string().contains("scan schema"),
+        "unexpected error: {err}"
+    );
+
+    Ok(())
+}
+
+/// Per-file `PhysicalExprAdapterFactory` used by `MockEvolutionSource` to
+/// rewrite references to `default_score` (when missing from a legacy file's
+/// physical schema) into a persisted default literal `100i32`, delegating all
+/// other columns to `DefaultPhysicalExprAdapterFactory`.
+#[derive(Debug)]
+struct MockEvolutionExprAdapterFactory {
+    default_score: i32,
+}
+
+#[derive(Debug)]
+struct MockEvolutionExprAdapter {
+    default_adapter: Arc<dyn datafusion_physical_expr_adapter::PhysicalExprAdapter>,
+    physical_schema: Arc<Schema>,
+    default_score: i32,
+}
+
+impl datafusion_physical_expr_adapter::PhysicalExprAdapterFactory
+    for MockEvolutionExprAdapterFactory
+{
+    fn create(
+        &self,
+        logical_file_schema: Arc<Schema>,
+        physical_file_schema: Arc<Schema>,
+    ) -> Result<Arc<dyn datafusion_physical_expr_adapter::PhysicalExprAdapter>> {
+        let default_adapter =
+            datafusion_physical_expr_adapter::DefaultPhysicalExprAdapterFactory
+                .create(logical_file_schema, Arc::clone(&physical_file_schema))?;
+        Ok(Arc::new(MockEvolutionExprAdapter {
+            default_adapter,
+            physical_schema: physical_file_schema,
+            default_score: self.default_score,
+        }))
+    }
+}
+
+impl datafusion_physical_expr_adapter::PhysicalExprAdapter for MockEvolutionExprAdapter {
+    fn rewrite(
+        &self,
+        expr: Arc<dyn datafusion::physical_plan::PhysicalExpr>,
+    ) -> Result<Arc<dyn datafusion::physical_plan::PhysicalExpr>> {
+        use datafusion::common::ScalarValue;
+        use datafusion::common::tree_node::{Transformed, TreeNode};
+        use datafusion::physical_expr::expressions::{Column, Literal};
+
+        let missing_score = self
+            .physical_schema
+            .field_with_name("default_score")
+            .is_err();
+        let expr =
+            if missing_score {
+                expr.transform_up(|node| {
+                    if let Some(col) = node.downcast_ref::<Column>()
+                        && col.name() == "default_score"
+                    {
+                        return Ok(Transformed::yes(Arc::new(Literal::new(
+                            ScalarValue::Int32(Some(self.default_score)),
+                        )) as _));
+                    }
+                    Ok(Transformed::no(node))
+                })?
+                .data
+            } else {
+                expr
+            };
+        self.default_adapter.rewrite(expr)
+    }
+}
+
+/// Post-decode column completion helper: for legacy files missing `default_tag`,
+/// replaces the null-filled `default_tag` column (if projected in `batch`) with
+/// the persisted default string value.
+fn complete_legacy_default_tag(
+    batch: RecordBatch,
+    default_tag: &str,
+) -> Result<RecordBatch> {
+    let schema = batch.schema();
+    let Some(idx) = schema
+        .fields()
+        .iter()
+        .position(|f| f.name() == "default_tag")
+    else {
+        return Ok(batch);
+    };
+    let mut cols = batch.columns().to_vec();
+    cols[idx] = Arc::new(StringArray::from(vec![default_tag; batch.num_rows()]));
+    Ok(RecordBatch::try_new(schema, cols)?)
+}
+
+#[derive(Debug)]
+struct MockEvolutionMorsel {
+    inner: Box<dyn datafusion_datasource::morsel::Morsel>,
+    is_legacy: bool,
+    default_tag: Arc<str>,
+}
+
+impl datafusion_datasource::morsel::Morsel for MockEvolutionMorsel {
+    fn into_stream(
+        self: Box<Self>,
+    ) -> futures::stream::BoxStream<'static, Result<RecordBatch>> {
+        let Self {
+            inner,
+            is_legacy,
+            default_tag,
+        } = *self;
+        let stream = inner.into_stream();
+        if !is_legacy {
+            return stream;
+        }
+        stream
+            .map(move |batch| {
+                let batch = batch?;
+                complete_legacy_default_tag(batch, default_tag.as_ref())
+            })
+            .boxed()
+    }
+
+    fn buffered_bytes_estimate(&self) -> usize {
+        self.inner.buffered_bytes_estimate()
+    }
+}
+
+#[derive(Debug)]
+struct MockEvolutionPlanner {
+    inner: Box<dyn datafusion_datasource::morsel::MorselPlanner>,
+    is_legacy: bool,
+    default_tag: Arc<str>,
+}
+
+impl datafusion_datasource::morsel::MorselPlanner for MockEvolutionPlanner {
+    fn plan(
+        self: Box<Self>,
+    ) -> Result<Option<datafusion_datasource::morsel::MorselPlan>> {
+        let Self {
+            inner,
+            is_legacy,
+            default_tag,
+        } = *self;
+        let Some(mut step) = inner.plan()? else {
+            return Ok(None);
+        };
+        let morsels = step
+            .take_morsels()
+            .into_iter()
+            .map(|m| {
+                Box::new(MockEvolutionMorsel {
+                    inner: m,
+                    is_legacy,
+                    default_tag: Arc::clone(&default_tag),
+                }) as Box<dyn datafusion_datasource::morsel::Morsel>
+            })
+            .collect();
+        let ready = step
+            .take_ready_planners()
+            .into_iter()
+            .map(|p| {
+                Box::new(MockEvolutionPlanner {
+                    inner: p,
+                    is_legacy,
+                    default_tag: Arc::clone(&default_tag),
+                })
+                    as Box<dyn datafusion_datasource::morsel::MorselPlanner>
+            })
+            .collect();
+        let mut out = datafusion_datasource::morsel::MorselPlan::new()
+            .with_morsels(morsels)
+            .with_planners(ready);
+        if let Some(pending) = step.take_pending_planner() {
+            let tag = Arc::clone(&default_tag);
+            out = out.with_pending_planner(async move {
+                let next = pending.await?;
+                Ok(Box::new(MockEvolutionPlanner {
+                    inner: next,
+                    is_legacy,
+                    default_tag: tag,
+                })
+                    as Box<dyn datafusion_datasource::morsel::MorselPlanner>)
+            });
+        }
+        Ok(Some(out))
+    }
+
+    fn buffered_bytes_estimate(&self) -> usize {
+        self.inner.buffered_bytes_estimate()
+    }
+}
+
+#[derive(Debug)]
+struct MockEvolutionMorselizer {
+    inner: Box<dyn datafusion_datasource::morsel::Morselizer>,
+    legacy_paths: Arc<HashSet<String>>,
+    default_tag: Arc<str>,
+}
+
+impl datafusion_datasource::morsel::Morselizer for MockEvolutionMorselizer {
+    fn plan_file(
+        &self,
+        file: datafusion::datasource::listing::PartitionedFile,
+    ) -> Result<Box<dyn datafusion_datasource::morsel::MorselPlanner>> {
+        let is_legacy = self
+            .legacy_paths
+            .contains(file.object_meta.location.as_ref());
+        let inner = self.inner.plan_file(file)?;
+        Ok(Box::new(MockEvolutionPlanner {
+            inner,
+            is_legacy,
+            default_tag: Arc::clone(&self.default_tag),
+        }))
+    }
+}
+
+/// Mock Parquet-wrapping `FileSource` mirroring DEN's `EvolutionSource`:
+/// - Exposes its inner `ParquetSource` via `inner_parquet_source()`.
+/// - Implements `create_buffered_morselizer()` by attaching a per-file
+///   `PhysicalExprAdapterFactory` (`default_score`) and wrapping the inner
+///   buffered `ParquetMorselizer` with post-decode column completion
+///   (`default_tag`).
+/// - Pushes predicates on non-post-decode columns into the inner `ParquetSource`
+///   for RowFilter/PageIndex/MinMax pruning while optionally returning
+///   `PushedDown::No` for all filters (keeping the residual `Operator::Filter`).
+#[derive(Clone, Debug)]
+struct MockEvolutionSource {
+    inner: datafusion::datasource::physical_plan::ParquetSource,
+    legacy_paths: Arc<HashSet<String>>,
+    default_score: i32,
+    default_tag: Arc<str>,
+    always_return_pushed_no: bool,
+    buffered_morselizer_calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl MockEvolutionSource {
+    fn rewrap(
+        &self,
+        inner: datafusion::datasource::physical_plan::ParquetSource,
+    ) -> Arc<dyn datafusion::datasource::physical_plan::FileSource> {
+        Arc::new(Self {
+            inner,
+            legacy_paths: Arc::clone(&self.legacy_paths),
+            default_score: self.default_score,
+            default_tag: Arc::clone(&self.default_tag),
+            always_return_pushed_no: self.always_return_pushed_no,
+            buffered_morselizer_calls: Arc::clone(&self.buffered_morselizer_calls),
+        })
+    }
+}
+
+impl datafusion::datasource::physical_plan::FileSource for MockEvolutionSource {
+    fn create_file_opener(
+        &self,
+        args: &datafusion::datasource::physical_plan::FileSourceArgs,
+        partition: usize,
+    ) -> Result<Arc<dyn datafusion_datasource::file_stream::FileOpener>> {
+        self.inner.create_file_opener(args, partition)
+    }
+
+    fn create_morselizer(
+        &self,
+        args: &datafusion::datasource::physical_plan::FileSourceArgs,
+        partition: usize,
+    ) -> Result<Box<dyn datafusion_datasource::morsel::Morselizer>> {
+        let mut adapted_args = args.clone();
+        adapted_args.expr_adapter_factory =
+            Some(Arc::new(MockEvolutionExprAdapterFactory {
+                default_score: self.default_score,
+            }));
+        let inner = self.inner.create_morselizer(&adapted_args, partition)?;
+        Ok(Box::new(MockEvolutionMorselizer {
+            inner,
+            legacy_paths: Arc::clone(&self.legacy_paths),
+            default_tag: Arc::clone(&self.default_tag),
+        }))
+    }
+
+    fn inner_parquet_source(&self) -> Option<&dyn std::any::Any> {
+        Some(&self.inner)
+    }
+
+    fn create_buffered_morselizer(
+        &self,
+        base_config: &datafusion::datasource::physical_plan::FileScanConfig,
+        context: &Arc<datafusion::execution::TaskContext>,
+        adaptive_context: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<Option<Box<dyn datafusion_datasource::morsel::Morselizer>>> {
+        self.buffered_morselizer_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut cfg = base_config.clone();
+        cfg.expr_adapter_factory = Some(Arc::new(MockEvolutionExprAdapterFactory {
+            default_score: self.default_score,
+        }));
+        let Some(inner) =
+            datafusion::datasource::physical_plan::FileSource::create_buffered_morselizer(
+                &self.inner,
+                &cfg,
+                context,
+                adaptive_context,
+            )?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Box::new(MockEvolutionMorselizer {
+            inner,
+            legacy_paths: Arc::clone(&self.legacy_paths),
+            default_tag: Arc::clone(&self.default_tag),
+        })))
+    }
+
+    fn table_schema(&self) -> &datafusion_datasource::TableSchema {
+        self.inner.table_schema()
+    }
+
+    fn filter(&self) -> Option<Arc<dyn datafusion::physical_plan::PhysicalExpr>> {
+        self.inner.filter()
+    }
+
+    fn projection(
+        &self,
+    ) -> Option<&datafusion_physical_expr::projection::ProjectionExprs> {
+        self.inner.projection()
+    }
+
+    fn metrics(&self) -> &datafusion::physical_plan::metrics::ExecutionPlanMetricsSet {
+        self.inner.metrics()
+    }
+
+    fn file_type(&self) -> &str {
+        "mock_evolution_parquet"
+    }
+
+    fn try_pushdown_filters(
+        &self,
+        filters: Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>>,
+        config: &datafusion::config::ConfigOptions,
+    ) -> Result<
+        datafusion::physical_plan::filter_pushdown::FilterPushdownPropagation<
+            Arc<dyn datafusion::datasource::physical_plan::FileSource>,
+        >,
+    > {
+        use datafusion::physical_expr::utils::collect_columns;
+        use datafusion::physical_plan::filter_pushdown::{
+            FilterPushdownPropagation, PushedDown,
+        };
+
+        // Never push predicates referencing `default_tag` into Parquet because
+        // legacy files lack `default_tag` and only receive its default value
+        // during post-decode column completion.
+        let mut inner_indices = Vec::new();
+        let mut inner_filters = Vec::new();
+        for (idx, expr) in filters.iter().enumerate() {
+            let refs_post_decode = collect_columns(expr)
+                .into_iter()
+                .any(|c| c.name() == "default_tag");
+            if !refs_post_decode {
+                inner_indices.push(idx);
+                inner_filters.push(Arc::clone(expr));
+            }
+        }
+        if inner_filters.is_empty() {
+            return Ok(FilterPushdownPropagation::with_parent_pushdown_result(
+                vec![PushedDown::No; filters.len()],
+            ));
+        }
+
+        let inner_res = self.inner.try_pushdown_filters(inner_filters, config)?;
+        let Some(updated_inner) = inner_res.updated_node else {
+            return Ok(FilterPushdownPropagation::with_parent_pushdown_result(
+                vec![PushedDown::No; filters.len()],
+            ));
+        };
+        let updated_pq = updated_inner
+            .downcast_ref::<datafusion::datasource::physical_plan::ParquetSource>()
+            .expect("inner pushdown must return ParquetSource")
+            .clone();
+
+        let parent_result = if self.always_return_pushed_no {
+            vec![PushedDown::No; filters.len()]
+        } else {
+            let mut out = vec![PushedDown::No; filters.len()];
+            for (orig_idx, pushed) in inner_indices.into_iter().zip(inner_res.filters) {
+                out[orig_idx] = pushed;
+            }
+            out
+        };
+
+        Ok(
+            FilterPushdownPropagation::with_parent_pushdown_result(parent_result)
+                .with_updated_node(self.rewrap(updated_pq)),
+        )
+    }
+
+    fn try_pushdown_projection(
+        &self,
+        projection: &datafusion_physical_expr::projection::ProjectionExprs,
+    ) -> Result<Option<Arc<dyn datafusion::datasource::physical_plan::FileSource>>> {
+        let Some(updated) = self.inner.try_pushdown_projection(projection)? else {
+            return Ok(None);
+        };
+        let updated_pq = updated
+            .downcast_ref::<datafusion::datasource::physical_plan::ParquetSource>()
+            .expect("inner projection pushdown must return ParquetSource")
+            .clone();
+        Ok(Some(self.rewrap(updated_pq)))
+    }
+
+    fn try_pushdown_sort(
+        &self,
+        order: &[datafusion::physical_expr::PhysicalSortExpr],
+        eq_properties: &datafusion::physical_expr::EquivalenceProperties,
+    ) -> Result<
+        datafusion::physical_plan::SortOrderPushdownResult<
+            Arc<dyn datafusion::datasource::physical_plan::FileSource>,
+        >,
+    > {
+        use datafusion::physical_plan::SortOrderPushdownResult;
+        match self.inner.try_pushdown_sort(order, eq_properties)? {
+            SortOrderPushdownResult::Exact { inner } => {
+                let pq = inner
+                    .downcast_ref::<datafusion::datasource::physical_plan::ParquetSource>(
+                    )
+                    .expect("inner sort pushdown must return ParquetSource")
+                    .clone();
+                Ok(SortOrderPushdownResult::Exact {
+                    inner: self.rewrap(pq),
+                })
+            }
+            SortOrderPushdownResult::Inexact { inner } => {
+                let pq = inner
+                    .downcast_ref::<datafusion::datasource::physical_plan::ParquetSource>(
+                    )
+                    .expect("inner sort pushdown must return ParquetSource")
+                    .clone();
+                Ok(SortOrderPushdownResult::Inexact {
+                    inner: self.rewrap(pq),
+                })
+            }
+            SortOrderPushdownResult::Unsupported => {
+                Ok(SortOrderPushdownResult::Unsupported)
+            }
+        }
+    }
+
+    fn reorder_files(
+        &self,
+        files: Vec<datafusion::datasource::listing::PartitionedFile>,
+    ) -> Vec<datafusion::datasource::listing::PartitionedFile> {
+        self.inner.reorder_files(files)
+    }
+
+    fn apply_expressions(
+        &self,
+        f: &mut dyn FnMut(
+            &Arc<dyn datafusion::physical_plan::PhysicalExpr>,
+        )
+            -> Result<datafusion::common::tree_node::TreeNodeRecursion>,
+    ) -> Result<datafusion::common::tree_node::TreeNodeRecursion> {
+        self.inner.apply_expressions(f)
+    }
+}
+
+#[derive(Debug)]
+struct MockEvolutionTableProvider {
+    schema: Arc<Schema>,
+    files: Vec<datafusion::datasource::listing::PartitionedFile>,
+    legacy_paths: Arc<HashSet<String>>,
+    default_score: i32,
+    default_tag: Arc<str>,
+    always_return_pushed_no: bool,
+    buffered_morselizer_calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl datafusion::catalog::TableProvider for MockEvolutionTableProvider {
+    fn schema(&self) -> Arc<Schema> {
+        Arc::clone(&self.schema)
+    }
+
+    fn table_type(&self) -> datafusion::logical_expr::TableType {
+        datafusion::logical_expr::TableType::Base
+    }
+
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&datafusion::prelude::Expr],
+    ) -> Result<Vec<datafusion::logical_expr::TableProviderFilterPushDown>> {
+        Ok(vec![
+            datafusion::logical_expr::TableProviderFilterPushDown::Inexact;
+            filters.len()
+        ])
+    }
+
+    async fn scan(
+        &self,
+        _state: &dyn datafusion::catalog::Session,
+        projection: Option<&Vec<usize>>,
+        _filters: &[datafusion::prelude::Expr],
+        limit: Option<usize>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        use datafusion::datasource::physical_plan::{
+            FileGroup, FileScanConfigBuilder, ParquetSource,
+        };
+        use datafusion::datasource::source::DataSourceExec;
+        use datafusion::execution::object_store::ObjectStoreUrl;
+
+        let inner = ParquetSource::new(Arc::clone(&self.schema));
+        let wrapped = Arc::new(MockEvolutionSource {
+            inner,
+            legacy_paths: Arc::clone(&self.legacy_paths),
+            default_score: self.default_score,
+            default_tag: Arc::clone(&self.default_tag),
+            always_return_pushed_no: self.always_return_pushed_no,
+            buffered_morselizer_calls: Arc::clone(&self.buffered_morselizer_calls),
+        });
+        let config =
+            FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), wrapped)
+                .with_file_group(FileGroup::new(self.files.clone()))
+                .with_projection_indices(projection.cloned())?
+                .with_limit(limit)
+                .build();
+        Ok(DataSourceExec::from_data_source(config))
+    }
+}
+
+struct EvolutionFixture {
+    _dir: TempDir,
+    schema: Arc<Schema>,
+    files: Vec<datafusion::datasource::listing::PartitionedFile>,
+    legacy_paths: Arc<HashSet<String>>,
+}
+
+/// Writes 2 legacy files (missing `default_score` & `default_tag`) and 2 evolved
+/// files (with all 5 columns), each containing multiple row groups with distinct
+/// `gate` and `id` ranges so RowFilter, Min/Max pruning, AdaptiveRowFilter, and
+/// TopN/Join pushdown are all exercised.
+fn build_evolution_fixture() -> Result<EvolutionFixture> {
+    use datafusion::datasource::listing::PartitionedFile;
+
+    let dir = TempDir::new()?;
+    let full_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("gate", DataType::Int32, true),
+        Field::new("payload", DataType::Utf8, false),
+        Field::new("default_score", DataType::Int32, false),
+        Field::new("default_tag", DataType::Utf8, true),
+    ]));
+    let legacy_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("gate", DataType::Int32, true),
+        Field::new("payload", DataType::Utf8, false),
+    ]));
+
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(4))
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .build();
+
+    let mut files = Vec::new();
+    let mut legacy_paths = HashSet::new();
+
+    // 2 legacy files: ids 0..16 and 16..32, missing `default_score` and `default_tag`.
+    for f in 0..2i32 {
+        let base = f * 16;
+        let ids: Vec<i32> = (base..base + 16).collect();
+        // First 2 RGs have low gates (1..8), last 2 RGs have high gates (15..30)
+        // so `gate > 12` prunes the first 2 RGs per file via Min/Max statistics.
+        let gates: Vec<Option<i32>> = (0..16)
+            .map(|i| {
+                if i < 8 {
+                    Some(i + 1)
+                } else if i == 10 {
+                    None
+                } else {
+                    Some(i + 10)
+                }
+            })
+            .collect();
+        let payloads: Vec<String> = ids.iter().map(|id| format!("legacy_{id}")).collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&legacy_schema),
+            vec![
+                Arc::new(Int32Array::from(ids)),
+                Arc::new(Int32Array::from(gates)),
+                Arc::new(StringArray::from(payloads)),
+            ],
+        )?;
+        let path = dir.path().join(format!("legacy_{f}.parquet"));
+        let mut writer = ArrowWriter::try_new(
+            File::create(&path)?,
+            batch.schema(),
+            Some(props.clone()),
+        )?;
+        writer.write(&batch)?;
+        writer.close()?;
+        let size = std::fs::metadata(&path)?.len();
+        let pf = PartitionedFile::new(path.to_string_lossy().to_string(), size);
+        legacy_paths.insert(pf.object_meta.location.to_string());
+        files.push(pf);
+    }
+
+    // 2 evolved files: ids 32..48 and 48..64, with explicit `default_score` and `default_tag`.
+    for f in 0..2i32 {
+        let base = 32 + f * 16;
+        let ids: Vec<i32> = (base..base + 16).collect();
+        let gates: Vec<Option<i32>> = (0..16)
+            .map(|i| if i < 8 { Some(i + 1) } else { Some(i + 12) })
+            .collect();
+        let payloads: Vec<String> =
+            ids.iter().map(|id| format!("evolved_{id}")).collect();
+        let scores: Vec<i32> = ids
+            .iter()
+            .map(|id| if id % 3 == 0 { 100 } else { 200 })
+            .collect();
+        let tags: Vec<Option<&str>> = ids
+            .iter()
+            .map(|id| {
+                if id % 5 == 0 {
+                    None
+                } else if id % 2 == 0 {
+                    Some("v2_even")
+                } else {
+                    Some("v2_odd")
+                }
+            })
+            .collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&full_schema),
+            vec![
+                Arc::new(Int32Array::from(ids)),
+                Arc::new(Int32Array::from(gates)),
+                Arc::new(StringArray::from(payloads)),
+                Arc::new(Int32Array::from(scores)),
+                Arc::new(StringArray::from(tags)),
+            ],
+        )?;
+        let path = dir.path().join(format!("evolved_{f}.parquet"));
+        let mut writer = ArrowWriter::try_new(
+            File::create(&path)?,
+            batch.schema(),
+            Some(props.clone()),
+        )?;
+        writer.write(&batch)?;
+        writer.close()?;
+        let size = std::fs::metadata(&path)?.len();
+        files.push(PartitionedFile::new(
+            path.to_string_lossy().to_string(),
+            size,
+        ));
+    }
+
+    Ok(EvolutionFixture {
+        _dir: dir,
+        schema: full_schema,
+        files,
+        legacy_paths: Arc::new(legacy_paths),
+    })
+}
+
+async fn make_evolution_context(
+    fixture: &EvolutionFixture,
+    mode: &str,
+    pushdown: bool,
+    always_return_pushed_no: bool,
+    adaptive_cfg: Option<AdaptiveRowFilterConfig>,
+) -> Result<(SessionContext, Arc<std::sync::atomic::AtomicUsize>)> {
+    let mut config = SessionConfig::new().with_target_partitions(4);
+    config.options_mut().execution.parquet.pushdown_filters = pushdown;
+    config.options_mut().execution.collect_statistics = false;
+    if let Some(cfg) = adaptive_cfg {
+        config = config.with_extension(Arc::new(cfg));
+    }
+    let ctx = SessionContext::new_with_config(config);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let provider = Arc::new(MockEvolutionTableProvider {
+        schema: Arc::clone(&fixture.schema),
+        files: fixture.files.clone(),
+        legacy_paths: Arc::clone(&fixture.legacy_paths),
+        default_score: 100,
+        default_tag: Arc::from("legacy_default"),
+        always_return_pushed_no,
+        buffered_morselizer_calls: Arc::clone(&calls),
+    });
+    ctx.register_table("evo", provider)?;
+    ctx.sql(&format!("SET datafusion.execution.morsel_mode = '{mode}'"))
+        .await?;
+    Ok((ctx, calls))
+}
+
+#[tokio::test]
+async fn parquet_wrapper_file_source_lowers_and_matches_stock_with_static_filters()
+-> Result<()> {
+    let fixture = build_evolution_fixture()?;
+
+    let queries = [
+        "SELECT id, payload, default_score, default_tag FROM evo ORDER BY id",
+        "SELECT id, payload, default_score, default_tag FROM evo WHERE gate > 12 AND default_tag = 'legacy_default' ORDER BY id",
+        "SELECT id, payload, default_score, default_tag FROM evo WHERE gate > 12 AND default_score = 100 ORDER BY id",
+        "SELECT id, payload, default_tag FROM evo WHERE gate > 12 AND default_tag = 'v2_even' ORDER BY id",
+        // Projection narrowing: `gate` is only in WHERE, not in SELECT.
+        "SELECT id, default_score, default_tag FROM evo WHERE gate >= 20 ORDER BY id",
+        // Modulo predicate forces RowFilter evaluation on every surviving row group.
+        "SELECT id, payload, default_tag FROM evo WHERE gate % 3 = 1 AND default_tag = 'legacy_default' ORDER BY id",
+        "SELECT COUNT(*) AS n FROM evo WHERE gate > 12 AND default_tag = 'legacy_default'",
+    ];
+
+    for always_return_pushed_no in [true, false] {
+        for pushdown in [false, true] {
+            let (stock, _) = make_evolution_context(
+                &fixture,
+                "off",
+                pushdown,
+                always_return_pushed_no,
+                None,
+            )
+            .await?;
+
+            let adaptive_modes: Vec<Option<AdaptiveRowFilterConfig>> = if pushdown {
+                vec![
+                    None,
+                    Some(AdaptiveRowFilterConfig {
+                        mode: AdaptiveRowFilterMode::ForceRowFilter,
+                        ..AdaptiveRowFilterConfig::default()
+                    }),
+                    Some(AdaptiveRowFilterConfig {
+                        mode: AdaptiveRowFilterMode::ForceBulk,
+                        ..AdaptiveRowFilterConfig::default()
+                    }),
+                    Some(AdaptiveRowFilterConfig {
+                        mode: AdaptiveRowFilterMode::AlternateForTest,
+                        ..AdaptiveRowFilterConfig::default()
+                    }),
+                ]
+            } else {
+                vec![None]
+            };
+
+            for adaptive_cfg in adaptive_modes {
+                let is_alt = adaptive_cfg
+                    .as_ref()
+                    .is_some_and(|c| c.mode == AdaptiveRowFilterMode::AlternateForTest);
+                let (native, calls) = make_evolution_context(
+                    &fixture,
+                    "required",
+                    pushdown,
+                    always_return_pushed_no,
+                    adaptive_cfg,
+                )
+                .await?;
+
+                for sql in queries {
+                    let calls_before = calls.load(std::sync::atomic::Ordering::Relaxed);
+                    let expected = stock.sql(sql).await?.collect().await?;
+                    let plan = native.sql(sql).await?.create_physical_plan().await?;
+                    let display = displayable(plan.as_ref()).indent(false).to_string();
+                    assert!(
+                        display.contains("MorselExec:")
+                            && display.contains("NativeParquet["),
+                        "expected native Parquet lowering for `{sql}` (pushdown={pushdown}, pushed_no={always_return_pushed_no}), got:\n{display}"
+                    );
+                    let actual = collect(Arc::clone(&plan), native.task_ctx()).await?;
+                    assert_eq!(
+                        batches_to_sort_string(&actual),
+                        batches_to_sort_string(&expected),
+                        "parity mismatch for `{sql}` (pushdown={pushdown}, pushed_no={always_return_pushed_no})"
+                    );
+                    assert!(
+                        calls.load(std::sync::atomic::Ordering::Relaxed) > calls_before,
+                        "expected FileSource::create_buffered_morselizer hook to be invoked for `{sql}`"
+                    );
+
+                    // Verify row-group Min/Max pruning still runs through the wrapper.
+                    if sql.contains("WHERE gate > 12") {
+                        let metrics = plan.metrics().unwrap();
+                        let Some(MetricValue::PruningMetrics {
+                            pruning_metrics, ..
+                        }) = metrics.sum_by_name("row_groups_pruned_statistics")
+                        else {
+                            panic!(
+                                "expected row_groups_pruned_statistics metric for `{sql}`"
+                            );
+                        };
+                        assert!(
+                            pruning_metrics.pruned() >= 8,
+                            "expected >= 8 row groups pruned by `gate > 12`, got {} (pushed_no={always_return_pushed_no})",
+                            pruning_metrics.pruned()
+                        );
+                    }
+
+                    // Verify AdaptiveRowFilter is active even when `try_pushdown_filters`
+                    // returns `PushedDown::No` while populating the inner `ParquetSource`.
+                    if is_alt && sql.contains("WHERE gate % 3 = 1") {
+                        let rf_rgs = metric(plan.as_ref(), "adaptive_row_filter_rgs");
+                        let bulk_rgs = metric(plan.as_ref(), "adaptive_bulk_decode_rgs");
+                        assert!(
+                            rf_rgs > 0 && bulk_rgs > 0,
+                            "expected both RowFilter and BulkDecode under AlternateForTest (rf={rf_rgs}, bulk={bulk_rgs}, pushed_no={always_return_pushed_no})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn parquet_wrapper_file_source_dynamic_join_and_topn_pushdown() -> Result<()> {
+    let fixture = build_evolution_fixture()?;
+
+    // Register a small selective dimension table for dynamic join filter pushdown.
+    let dim_dir = TempDir::new()?;
+    let dim_batch = RecordBatch::try_from_iter([
+        (
+            "dim_id",
+            Arc::new(Int32Array::from(vec![2, 10, 20, 35, 50, 60])) as _,
+        ),
+        (
+            "keep",
+            Arc::new(BooleanArray::from(vec![
+                true, false, true, true, false, true,
+            ])) as _,
+        ),
+    ])?;
+    let dim_path = dim_dir.path().join("dim.parquet");
+    let mut writer =
+        ArrowWriter::try_new(File::create(&dim_path)?, dim_batch.schema(), None)?;
+    writer.write(&dim_batch)?;
+    writer.close()?;
+
+    for always_return_pushed_no in [true, false] {
+        for pushdown in [false, true] {
+            let (stock, _) = make_evolution_context(
+                &fixture,
+                "off",
+                pushdown,
+                always_return_pushed_no,
+                None,
+            )
+            .await?;
+            let (native, calls) = make_evolution_context(
+                &fixture,
+                "required",
+                pushdown,
+                always_return_pushed_no,
+                None,
+            )
+            .await?;
+            for ctx in [&stock, &native] {
+                ctx.register_parquet(
+                    "dim",
+                    dim_dir.path().to_str().unwrap(),
+                    ParquetReadOptions::default(),
+                )
+                .await?;
+            }
+
+            // 1. Dynamic join filter pushdown through the wrapper.
+            let join_sql = "SELECT e.id, e.payload, e.default_score, e.default_tag \
+                            FROM evo e JOIN dim d ON e.id = d.dim_id \
+                            WHERE d.keep = true AND e.default_tag IS NOT NULL \
+                            ORDER BY e.id";
+            let expected_join = stock.sql(join_sql).await?.collect().await?;
+            let calls_before = calls.load(std::sync::atomic::Ordering::Relaxed);
+            let join_plan = native.sql(join_sql).await?.create_physical_plan().await?;
+            let join_display = displayable(join_plan.as_ref()).indent(false).to_string();
+            assert!(
+                join_display.contains("MorselExec:")
+                    && join_display.contains("NativeParquet["),
+                "expected NativeParquet join plan, got:\n{join_display}"
+            );
+            let actual_join = collect(Arc::clone(&join_plan), native.task_ctx()).await?;
+            assert_eq!(
+                batches_to_sort_string(&actual_join),
+                batches_to_sort_string(&expected_join),
+                "dynamic join mismatch (pushdown={pushdown}, pushed_no={always_return_pushed_no})"
+            );
+            assert!(
+                calls.load(std::sync::atomic::Ordering::Relaxed) > calls_before,
+                "expected create_buffered_morselizer to run for dynamic join"
+            );
+            assert!(
+                sum_metric_tree(join_plan.as_ref(), "join_dynamic_filters_pushed") >= 1,
+                "expected dynamic join filter pushdown through wrapper (pushdown={pushdown}, pushed_no={always_return_pushed_no})"
+            );
+
+            // 2. Dynamic TopN filter pushdown through the wrapper (both unfiltered
+            //    and with an absent-column residual filter).
+            for topn_sql in [
+                "SELECT id, payload, default_score, default_tag FROM evo ORDER BY id ASC LIMIT 5",
+                "SELECT id, payload, default_score, default_tag FROM evo WHERE default_tag = 'legacy_default' ORDER BY id DESC LIMIT 4",
+            ] {
+                let expected_topn = stock.sql(topn_sql).await?.collect().await?;
+                let calls_before = calls.load(std::sync::atomic::Ordering::Relaxed);
+                let topn_plan =
+                    native.sql(topn_sql).await?.create_physical_plan().await?;
+                let topn_display =
+                    displayable(topn_plan.as_ref()).indent(false).to_string();
+                assert!(
+                    topn_display.contains("MorselExec:")
+                        && topn_display.contains("NativeParquet["),
+                    "expected NativeParquet TopN plan for `{topn_sql}`, got:\n{topn_display}"
+                );
+                let actual_topn =
+                    collect(Arc::clone(&topn_plan), native.task_ctx()).await?;
+                assert_eq!(
+                    batches_to_sort_string(&actual_topn),
+                    batches_to_sort_string(&expected_topn),
+                    "dynamic TopN mismatch for `{topn_sql}` (pushdown={pushdown}, pushed_no={always_return_pushed_no})"
+                );
+                assert!(
+                    calls.load(std::sync::atomic::Ordering::Relaxed) > calls_before,
+                    "expected create_buffered_morselizer to run for dynamic TopN"
+                );
+                assert!(
+                    sum_metric_tree(topn_plan.as_ref(), "topn_dynamic_filters_pushed")
+                        >= 1,
+                    "expected dynamic TopN filter pushdown through wrapper for `{topn_sql}`"
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Wrapper implementing ONLY `inner_parquet_source` (returning `Ok(None)` from
+/// the default `create_buffered_morselizer` hook) to verify that `FileWork`
+/// falls back to `parquet.create_adaptive_buffered_morselizer` while still
+/// honoring `base_config.expr_adapter_factory` even when file and logical
+/// schemas match with no predicate.
+#[derive(Clone, Debug)]
+struct MinimalParquetWrapper {
+    inner: datafusion::datasource::physical_plan::ParquetSource,
+}
+
+impl datafusion::datasource::physical_plan::FileSource for MinimalParquetWrapper {
+    fn create_file_opener(
+        &self,
+        args: &datafusion::datasource::physical_plan::FileSourceArgs,
+        partition: usize,
+    ) -> Result<Arc<dyn datafusion_datasource::file_stream::FileOpener>> {
+        self.inner.create_file_opener(args, partition)
+    }
+
+    fn create_morselizer(
+        &self,
+        args: &datafusion::datasource::physical_plan::FileSourceArgs,
+        partition: usize,
+    ) -> Result<Box<dyn datafusion_datasource::morsel::Morselizer>> {
+        self.inner.create_morselizer(args, partition)
+    }
+
+    fn inner_parquet_source(&self) -> Option<&dyn std::any::Any> {
+        Some(&self.inner)
+    }
+
+    fn table_schema(&self) -> &datafusion_datasource::TableSchema {
+        self.inner.table_schema()
+    }
+
+    fn filter(&self) -> Option<Arc<dyn datafusion::physical_plan::PhysicalExpr>> {
+        self.inner.filter()
+    }
+
+    fn projection(
+        &self,
+    ) -> Option<&datafusion_physical_expr::projection::ProjectionExprs> {
+        self.inner.projection()
+    }
+
+    fn metrics(&self) -> &datafusion::physical_plan::metrics::ExecutionPlanMetricsSet {
+        self.inner.metrics()
+    }
+
+    fn file_type(&self) -> &str {
+        "minimal_parquet_wrapper"
+    }
+
+    fn try_pushdown_filters(
+        &self,
+        filters: Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>>,
+        config: &datafusion::config::ConfigOptions,
+    ) -> Result<
+        datafusion::physical_plan::filter_pushdown::FilterPushdownPropagation<
+            Arc<dyn datafusion::datasource::physical_plan::FileSource>,
+        >,
+    > {
+        let mut res = self.inner.try_pushdown_filters(filters, config)?;
+        res.updated_node = res.updated_node.map(|node| {
+            let pq = node
+                .downcast_ref::<datafusion::datasource::physical_plan::ParquetSource>()
+                .expect("expected ParquetSource")
+                .clone();
+            Arc::new(Self { inner: pq })
+                as Arc<dyn datafusion::datasource::physical_plan::FileSource>
+        });
+        Ok(res)
+    }
+
+    fn try_pushdown_projection(
+        &self,
+        projection: &datafusion_physical_expr::projection::ProjectionExprs,
+    ) -> Result<Option<Arc<dyn datafusion::datasource::physical_plan::FileSource>>> {
+        Ok(self.inner.try_pushdown_projection(projection)?.map(|node| {
+            let pq = node
+                .downcast_ref::<datafusion::datasource::physical_plan::ParquetSource>()
+                .expect("expected ParquetSource")
+                .clone();
+            Arc::new(Self { inner: pq })
+                as Arc<dyn datafusion::datasource::physical_plan::FileSource>
+        }))
+    }
+
+    fn apply_expressions(
+        &self,
+        f: &mut dyn FnMut(
+            &Arc<dyn datafusion::physical_plan::PhysicalExpr>,
+        )
+            -> Result<datafusion::common::tree_node::TreeNodeRecursion>,
+    ) -> Result<datafusion::common::tree_node::TreeNodeRecursion> {
+        self.inner.apply_expressions(f)
+    }
+}
+
+#[derive(Debug)]
+struct MinimalWrapperTableProvider {
+    schema: Arc<Schema>,
+    files: Vec<datafusion::datasource::listing::PartitionedFile>,
+    default_score: i32,
+}
+
+#[async_trait::async_trait]
+impl datafusion::catalog::TableProvider for MinimalWrapperTableProvider {
+    fn schema(&self) -> Arc<Schema> {
+        Arc::clone(&self.schema)
+    }
+
+    fn table_type(&self) -> datafusion::logical_expr::TableType {
+        datafusion::logical_expr::TableType::Base
+    }
+
+    async fn scan(
+        &self,
+        _state: &dyn datafusion::catalog::Session,
+        projection: Option<&Vec<usize>>,
+        _filters: &[datafusion::prelude::Expr],
+        limit: Option<usize>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        use datafusion::datasource::physical_plan::{
+            FileGroup, FileScanConfigBuilder, ParquetSource,
+        };
+        use datafusion::datasource::source::DataSourceExec;
+        use datafusion::execution::object_store::ObjectStoreUrl;
+
+        let inner = ParquetSource::new(Arc::clone(&self.schema));
+        let wrapped = Arc::new(MinimalParquetWrapper { inner });
+        let config =
+            FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), wrapped)
+                .with_file_group(FileGroup::new(self.files.clone()))
+                .with_projection_indices(projection.cloned())?
+                .with_limit(limit)
+                .with_expr_adapter(Some(Arc::new(MockEvolutionExprAdapterFactory {
+                    default_score: self.default_score,
+                })))
+                .build();
+        Ok(DataSourceExec::from_data_source(config))
+    }
+}
+
+#[tokio::test]
+async fn parquet_wrapper_default_morselizer_fallback_respects_expr_adapter_factory()
+-> Result<()> {
+    let fixture = build_evolution_fixture()?;
+    // Keep only the 4 columns without post-decode `default_tag` so
+    // `MockEvolutionExprAdapterFactory` alone handles `default_score`.
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("gate", DataType::Int32, true),
+        Field::new("payload", DataType::Utf8, false),
+        Field::new("default_score", DataType::Int32, false),
+    ]));
+
+    let make_ctx = |mode: &str| {
+        let mut config = SessionConfig::new().with_target_partitions(2);
+        config.options_mut().execution.parquet.pushdown_filters = true;
+        config.options_mut().execution.collect_statistics = false;
+        let ctx = SessionContext::new_with_config(config);
+        ctx.register_table(
+            "minimal_evo",
+            Arc::new(MinimalWrapperTableProvider {
+                schema: Arc::clone(&schema),
+                files: fixture.files.clone(),
+                default_score: 100,
+            }),
+        )
+        .unwrap();
+        let mode = mode.to_string();
+        async move {
+            ctx.sql(&format!("SET datafusion.execution.morsel_mode = '{mode}'"))
+                .await?;
+            Ok::<_, datafusion::error::DataFusionError>(ctx)
+        }
+    };
+
+    let stock = make_ctx("off").await?;
+    let native = make_ctx("required").await?;
+
+    for sql in [
+        "SELECT id, default_score FROM minimal_evo ORDER BY id",
+        "SELECT id, payload FROM minimal_evo WHERE gate > 12 AND default_score = 100 ORDER BY id",
+    ] {
+        let expected = stock.sql(sql).await?.collect().await?;
+        let plan = native.sql(sql).await?.create_physical_plan().await?;
+        let display = displayable(plan.as_ref()).indent(false).to_string();
+        assert!(
+            display.contains("MorselExec:") && display.contains("NativeParquet["),
+            "expected NativeParquet for `{sql}`, got:\n{display}"
+        );
+        let actual = collect(plan, native.task_ctx()).await?;
+        assert_eq!(
+            batches_to_sort_string(&actual),
+            batches_to_sort_string(&expected),
+            "parity mismatch for `{sql}`"
+        );
+    }
+
+    Ok(())
+}

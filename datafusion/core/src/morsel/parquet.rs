@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -127,6 +128,26 @@ pub(in crate::morsel) struct FrozenGroupFilterBinding {
     pub(in crate::morsel) scan_schema: SchemaRef,
 }
 
+fn inner_parquet_source(source: &dyn FileSource) -> Option<&ParquetSource> {
+    source
+        .inner_parquet_source()
+        .and_then(|s| s.downcast_ref::<ParquetSource>())
+}
+
+fn is_nullability_compatible_schema(
+    physical: &arrow::datatypes::Schema,
+    logical: &arrow::datatypes::Schema,
+) -> bool {
+    physical.fields().len() == logical.fields().len()
+        && physical.fields().iter().zip(logical.fields().iter()).all(
+            |(source_field, logical_field)| {
+                source_field.name() == logical_field.name()
+                    && source_field.data_type() == logical_field.data_type()
+                    && (!source_field.is_nullable() || logical_field.is_nullable())
+            },
+        )
+}
+
 #[derive(Debug)]
 pub(super) struct ParquetScan {
     pub(super) table: String,
@@ -135,6 +156,7 @@ pub(super) struct ParquetScan {
     config: Option<Box<FileScanConfig>>,
     files: Arc<[PartitionedFile]>,
     pushdown_filters: bool,
+    has_inexact_static_row_filter: bool,
     bulk_scan_plan: Option<BulkScanPlan>,
     dynamic_join_filters: Vec<JoinFilterBinding>,
     dynamic_topn_filter: Option<Box<TopNFilterBinding>>,
@@ -162,7 +184,8 @@ impl ParquetScan {
             if !options.table_partition_cols.is_empty() {
                 return unsupported("partition columns");
             }
-            if !options.file_sort_order.is_empty() || options.output_partitioning.is_some()
+            if !options.file_sort_order.is_empty()
+                || options.output_partitioning.is_some()
             {
                 return unsupported("declared file ordering or distribution");
             }
@@ -194,13 +217,17 @@ impl ParquetScan {
             config: None,
             files: Arc::default(),
             pushdown_filters: false,
+            has_inexact_static_row_filter: false,
             bulk_scan_plan: None,
             dynamic_join_filters: Vec::new(),
             dynamic_topn_filter: None,
             dynamic_frozen_group_filter: None,
             metrics: ExecutionPlanMetricsSet::new(),
         };
-        if source.schema.as_ref() != scan.projected_schema.as_arrow() {
+        if !is_nullability_compatible_schema(
+            source.schema.as_ref(),
+            scan.projected_schema.as_arrow(),
+        ) {
             return unsupported("a scan schema different from the logical projection");
         }
         if plan.is::<EmptyExec>() {
@@ -212,7 +239,7 @@ impl ParquetScan {
         else {
             return unsupported("a wrapped Parquet scan");
         };
-        let Some(parquet) = config.file_source().downcast_ref::<ParquetSource>() else {
+        let Some(parquet) = inner_parquet_source(config.file_source().as_ref()) else {
             return unsupported("a non-Parquet file source");
         };
         if config.limit.is_some()
@@ -251,7 +278,12 @@ impl ParquetScan {
                 || parquet.table_parquet_options().global.pushdown_filters;
         let mut config = config.clone();
         if !pushdown_filters {
-            config.file_source = Arc::new(parquet.clone().with_pushdown_filters(false));
+            // Only replace `file_source` directly when it is a bare `ParquetSource`;
+            // never unwrap or strip a Parquet-wrapping `FileSource`.
+            if config.file_source().is::<ParquetSource>() {
+                config.file_source =
+                    Arc::new(parquet.clone().with_pushdown_filters(false));
+            }
             Self::attach_pruning_hints(
                 &mut config,
                 &scan.filters,
@@ -360,13 +392,19 @@ impl ParquetScan {
                     config.file_source =
                         Arc::new(parquet.clone().with_pushdown_filters(false));
                 }
-                Self::attach_pruning_hints(
-                    config,
-                    scan_filters,
-                    scan_projected_schema,
-                    session,
-                )?;
-                self.metrics = config.file_source().metrics().clone();
+                let can_attach_prune_only = config.file_source().is::<ParquetSource>()
+                    || inner_parquet_source(config.file_source().as_ref()).is_some_and(
+                        |p| !p.table_parquet_options().global.pushdown_filters,
+                    );
+                if can_attach_prune_only {
+                    Self::attach_pruning_hints(
+                        config,
+                        scan_filters,
+                        scan_projected_schema,
+                        session,
+                    )?;
+                    self.metrics = config.file_source().metrics().clone();
+                }
             }
             return Ok(());
         }
@@ -454,10 +492,9 @@ impl ParquetScan {
             needed_cols.dedup();
             if needed_cols.len() < self.schema.fields().len() {
                 let pre_narrow_schema = Arc::clone(&self.schema);
-                let pre_narrow_projection = config
-                    .file_source()
-                    .downcast_ref::<ParquetSource>()
-                    .map(|p| p.projection_exprs().clone());
+                let pre_narrow_projection =
+                    inner_parquet_source(config.file_source().as_ref())
+                        .map(|p| p.projection_exprs().clone());
                 let narrow = ProjectionExprs::from_indices(&needed_cols, &self.schema);
                 if let Some(updated) = config.try_swapping_with_projection(&narrow)? {
                     let updated = updated
@@ -569,6 +606,15 @@ impl ParquetScan {
                 pushed_static_preds,
             });
         }
+        // A Parquet-wrapping `FileSource` may return `PushedDown::No` (keeping the
+        // residual `Operator::Filter` above the scan) while still pushing predicates
+        // into its inner `ParquetSource` with `pushdown_filters = true` for RowFilter
+        // and PageIndex pruning. Track this so `AdaptiveRowFilter` and Phase-2 parking
+        // remain enabled.
+        self.has_inexact_static_row_filter = self.bulk_scan_plan.is_none()
+            && inner_parquet_source(config.file_source().as_ref()).is_some_and(|p| {
+                p.filter().is_some() && p.table_parquet_options().global.pushdown_filters
+            });
 
         self.metrics = config.file_source().metrics().clone();
         Ok(())
@@ -579,7 +625,10 @@ impl ParquetScan {
     }
 
     pub(super) fn pushed_predicate(&self) -> Option<Arc<dyn PhysicalExpr>> {
-        self.config.as_ref()?.file_source().filter()
+        let source = self.config.as_ref()?.file_source();
+        source
+            .filter()
+            .or_else(|| inner_parquet_source(source.as_ref()).and_then(|p| p.filter()))
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -643,9 +692,6 @@ impl ParquetScan {
                 column_statistics,
             }));
         };
-        if config.file_source().filter().is_some() {
-            return Ok(None);
-        }
         let mut stats = (*config.partition_statistics(None)?).clone();
         if stats.num_rows == Precision::Exact(0) {
             for col in &mut stats.column_statistics {
@@ -749,6 +795,11 @@ impl ParquetScan {
             return None;
         }
 
+        // Do not bypass custom Parquet-wrapping `FileSource` semantics with a bare
+        // `ParquetSource` scan.
+        if !config.file_source().is::<ParquetSource>() {
+            return None;
+        }
         let parquet_source = ParquetSource::new(Arc::clone(config.file_schema()));
         let key_scan_cfg = FileScanConfigBuilder::new(
             config.object_store_url.clone(),
@@ -1208,7 +1259,7 @@ impl ParquetScan {
     /// `part`, where `p_brand`/`p_type`/`p_size` are predicate columns and only
     /// 8-byte `p_partkey` is skipped by `RowFilter`).
     fn should_force_bulk_narrow_static_payload(&self, parquet: &ParquetSource) -> bool {
-        if self.bulk_scan_plan.is_none() {
+        if self.bulk_scan_plan.is_none() && !self.has_inexact_static_row_filter {
             return false;
         }
         let Some(pred) = parquet.filter() else {
@@ -1270,7 +1321,7 @@ impl ParquetScan {
     }
 
     fn should_prefer_rf_wave1(&self, parquet: &ParquetSource) -> bool {
-        if self.bulk_scan_plan.is_none() {
+        if self.bulk_scan_plan.is_none() && !self.has_inexact_static_row_filter {
             return false;
         }
         let Some(pred) = parquet.filter() else {
@@ -1365,7 +1416,7 @@ impl ParquetScan {
     #[expect(clippy::too_many_arguments)]
     pub(super) fn start(
         &self,
-        context: &TaskContext,
+        context: &Arc<TaskContext>,
         tasks: &mut JoinSet<Result<WorkerState>>,
         workers: NonZeroUsize,
         measurement: Option<&Arc<RunMetrics>>,
@@ -1389,6 +1440,7 @@ impl ParquetScan {
 
         let mut runtime_config_owned: Option<FileScanConfig> = None;
         let mut pushed_dynamic_preds: Vec<Arc<dyn PhysicalExpr>> = Vec::new();
+        let mut pushed_dynamic_inexact = false;
         if !self.dynamic_join_filters.is_empty() && !published_filters.is_empty() {
             let mut dynamic_preds = Vec::new();
             for binding in &self.dynamic_join_filters {
@@ -1444,12 +1496,24 @@ impl ParquetScan {
                                 pushed_dynamic_preds.push(pred);
                             }
                         }
+                        if pushed_dynamic_preds.is_empty()
+                            && inner_parquet_source(updated_cfg.file_source().as_ref())
+                                .is_some_and(|p| {
+                                    p.filter().is_some()
+                                        && p.table_parquet_options()
+                                            .global
+                                            .pushdown_filters
+                                })
+                        {
+                            pushed_dynamic_inexact = true;
+                        }
                     }
                     runtime_config_owned = Some(updated_cfg);
                 }
             }
         }
-        let pushed_dynamic_filter = !pushed_dynamic_preds.is_empty();
+        let pushed_dynamic_filter =
+            !pushed_dynamic_preds.is_empty() || pushed_dynamic_inexact;
         let mut has_dynamic_topn_filter = false;
         let mut reordered_files: Option<Vec<PartitionedFile>> = None;
         if let (Some(threshold), Some(binding)) =
@@ -1481,7 +1545,7 @@ impl ParquetScan {
                     updated_cfg = sorted_cfg.clone();
                 }
                 if let Some(pq_src) =
-                    updated_cfg.file_source().downcast_ref::<ParquetSource>()
+                    inner_parquet_source(updated_cfg.file_source().as_ref())
                 {
                     reordered_files = Some(pq_src.reorder_files(self.files.to_vec()));
                 }
@@ -1542,16 +1606,15 @@ impl ParquetScan {
             }
         }
         let config = runtime_config_owned.as_ref().unwrap_or(base_config);
-        let parquet = config
-            .file_source()
-            .downcast_ref::<ParquetSource>()
-            .ok_or_else(|| {
+        let parquet =
+            inner_parquet_source(config.file_source().as_ref()).ok_or_else(|| {
                 internal_datafusion_err!("Expected the admitted ParquetSource")
             })?;
         let has_pushed_filter = parquet.filter().is_some();
         let can_adapt = has_pushed_filter
             && self.pushdown_filters
             && (self.bulk_scan_plan.is_some()
+                || self.has_inexact_static_row_filter
                 || pushed_dynamic_filter
                 || frozen_filter_rf_enabled);
 
@@ -1753,12 +1816,23 @@ impl ParquetScan {
         }
         let limited_distinct_seed =
             use_ld_seed.then_some(limited_distinct_seed).flatten();
-        let work = Arc::new(FileWork {
-            morselizer: parquet.create_adaptive_buffered_morselizer(
+        let adaptive_any = adaptive_ctx
+            .as_ref()
+            .map(|c| Arc::clone(c) as Arc<dyn Any + Send + Sync>);
+        let morselizer = match config.file_source().create_buffered_morselizer(
+            config,
+            context,
+            adaptive_any,
+        )? {
+            Some(morselizer) => morselizer,
+            None => parquet.create_adaptive_buffered_morselizer(
                 config,
                 context,
                 adaptive_ctx,
             )?,
+        };
+        let work = Arc::new(FileWork {
+            morselizer,
             files: scan_files,
             next: AtomicUsize::new(0),
             publish,
