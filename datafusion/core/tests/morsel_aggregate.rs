@@ -23,7 +23,10 @@ use datafusion::common::instant::Instant;
 use datafusion::datasource::MemTable;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::SessionStateBuilder;
-use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
+use datafusion::execution::memory_pool::{
+    GreedyMemoryPool, MemoryLimit, MemoryPool, MemoryReservation,
+};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::logical_expr::{
     Accumulator, AggregateUDF, AggregateUDFImpl, Signature, Volatility,
@@ -4019,6 +4022,321 @@ async fn grouping_sets_radix_and_spill_parity() -> Result<()> {
         assert!(spills > 0, "expected spill_count > 0 for {sql}");
         assert_eq!(pool.reserved(), 0, "memory leak after spill for {sql}");
         assert_float_batch_parity(&expected, &actual, 1e-11, sql)?;
+    }
+
+    Ok(())
+}
+
+/// Wrapper around [`GreedyMemoryPool`] that records peak live reservation so
+/// tests can verify deduplicated in-memory bounds as well as zero leaks.
+#[derive(Debug)]
+struct PeakTrackingGreedyPool {
+    inner: GreedyMemoryPool,
+    peak: std::sync::atomic::AtomicUsize,
+}
+
+impl PeakTrackingGreedyPool {
+    fn new(limit: usize) -> Self {
+        Self {
+            inner: GreedyMemoryPool::new(limit),
+            peak: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn peak_reserved(&self) -> usize {
+        self.peak.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn record_peak(&self) {
+        self.peak
+            .fetch_max(self.inner.reserved(), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl std::fmt::Display for PeakTrackingGreedyPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PeakTrackingGreedyPool({})", self.inner)
+    }
+}
+
+impl MemoryPool for PeakTrackingGreedyPool {
+    fn name(&self) -> &str {
+        "PeakTrackingGreedyPool"
+    }
+
+    fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+        self.inner.grow(reservation, additional);
+        self.record_peak();
+    }
+
+    fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
+        self.inner.shrink(reservation, shrink);
+    }
+
+    fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> Result<()> {
+        self.inner.try_grow(reservation, additional)?;
+        self.record_peak();
+        Ok(())
+    }
+
+    fn reserved(&self) -> usize {
+        self.inner.reserved()
+    }
+
+    fn memory_limit(&self) -> MemoryLimit {
+        self.inner.memory_limit()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn high_cardinality_non_spilling_shared_radix_deduplication_and_bounds()
+-> Result<()> {
+    // 50,000 distinct ~100-byte strings (and 50,000 distinct int64 keys) repeated
+    // across 16 full rounds (= 800,000 rows, ~80 MiB raw string payload alone).
+    // Because each round spans 50K > PREAGG_FLUSH_GROUPS (16,384) distinct keys,
+    // workers flush repeatedly across rounds. Without shared 64-way lock-striped
+    // deduplication, un-merged RadixChunks would buffer ~80-100+ MiB and OOM under
+    // a 28 MiB non-spilling GreedyMemoryPool; with shared deduplication, peak
+    // reservation stays tightly around the ~50K-key deduplicated footprint.
+    const DISTINCT_KEYS: usize = 50_000;
+    const ROUNDS: usize = 16;
+    const WORKERS: usize = 4;
+    const BATCH_ROWS: usize = 4_096;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k_int", DataType::Int64, false),
+        Field::new("s_utf8", DataType::Utf8, false),
+        Field::new("s_view", DataType::Utf8View, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+
+    // Build deterministic ~100-byte URL-like strings once and reuse across rounds
+    // (with slight skew on the first 20 keys so ORDER BY count DESC LIMIT 10 has
+    // a deterministic, unique top-10 ranking).
+    let distinct_strings: Vec<String> = (0..DISTINCT_KEYS)
+        .map(|k| {
+            format!(
+                "https://example.clickbench.invalid/category/{:04}/article/{:08}/slug-padding-for-realistic-url-length-abcdef",
+                k % 1000,
+                k
+            )
+        })
+        .collect();
+
+    let mut partitions: Vec<Vec<RecordBatch>> = vec![Vec::new(); WORKERS];
+    for round in 0..ROUNDS {
+        let mut cursor = 0usize;
+        while cursor < DISTINCT_KEYS {
+            let len = (DISTINCT_KEYS - cursor).min(BATCH_ROWS);
+            let mut k_int = Vec::with_capacity(len);
+            let mut s_vals = Vec::with_capacity(len);
+            let mut v_vals = Vec::with_capacity(len);
+            for offset in 0..len {
+                let raw_k = cursor + offset;
+                // Give keys 0..20 extra frequency so top-10 ordering is unique.
+                let k = if raw_k.is_multiple_of(1000) && (raw_k / 1000) < 20 {
+                    raw_k / 1000
+                } else {
+                    raw_k
+                };
+                k_int.push(k as i64);
+                s_vals.push(distinct_strings[k].as_str());
+                v_vals.push(((round + k) % 100) as i64);
+            }
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(k_int)),
+                    Arc::new(StringArray::from(s_vals.clone())),
+                    Arc::new(StringViewArray::from(s_vals)),
+                    Arc::new(Int64Array::from(v_vals)),
+                ],
+            )?;
+            partitions[round % WORKERS].push(batch);
+            cursor += len;
+        }
+    }
+    let table = Arc::new(MemTable::try_new(Arc::clone(&schema), partitions)?);
+
+    // Reference execution with morsel_mode = 'off'.
+    let mut stock_cfg = SessionConfig::new()
+        .with_target_partitions(WORKERS)
+        .with_batch_size(BATCH_ROWS);
+    stock_cfg.options_mut().execution.morsel_mode = datafusion::config::MorselMode::Off;
+    let stock_ctx = SessionContext::new_with_config(stock_cfg);
+    stock_ctx.register_table("t", Arc::clone(&table) as _)?;
+
+    let make_non_spilling_morsel_ctx =
+        |pool: Arc<dyn MemoryPool>| -> Result<SessionContext> {
+            let runtime = RuntimeEnvBuilder::new()
+                .with_memory_pool(pool)
+                .with_disk_manager_builder(
+                    DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
+                )
+                .build_arc()?;
+            let mut cfg = SessionConfig::new()
+                .with_target_partitions(WORKERS)
+                .with_batch_size(BATCH_ROWS);
+            cfg.options_mut().execution.morsel_mode =
+                datafusion::config::MorselMode::Required;
+            let state = SessionStateBuilder::new_with_default_features()
+                .with_config(cfg)
+                .with_runtime_env(runtime)
+                .with_query_planner(Arc::new(MorselQueryPlanner::new(
+                    NonZeroUsize::new(WORKERS).unwrap(),
+                )))
+                .build();
+            let ctx = SessionContext::new_with_state(state);
+            ctx.register_table("t", Arc::clone(&table) as _)?;
+            Ok(ctx)
+        };
+
+    // Tight budgets far smaller than raw un-merged chunk size (~80-100+ MiB for
+    // strings, ~18-25+ MiB for int64 keys):
+    const STRING_POOL_BUDGET: usize = 28 * 1024 * 1024;
+    const INT_POOL_BUDGET: usize = 8 * 1024 * 1024;
+
+    let cases: &[(&str, &str, usize)] = &[
+        (
+            "q34_utf8_single_key",
+            "SELECT s_utf8, COUNT(*) AS c FROM t GROUP BY s_utf8 ORDER BY c DESC, s_utf8 ASC LIMIT 10",
+            STRING_POOL_BUDGET,
+        ),
+        (
+            "q34_utf8view_single_key",
+            "SELECT s_view, COUNT(*) AS c FROM t GROUP BY s_view ORDER BY c DESC, s_view ASC LIMIT 10",
+            STRING_POOL_BUDGET,
+        ),
+        (
+            "q35_utf8_multi_key",
+            "SELECT 1 AS one, s_utf8, COUNT(*) AS c FROM t GROUP BY 1, s_utf8 ORDER BY c DESC, s_utf8 ASC LIMIT 10",
+            STRING_POOL_BUDGET,
+        ),
+        (
+            "q35_utf8view_multi_key",
+            "SELECT 1 AS one, s_view, COUNT(*) AS c FROM t GROUP BY 1, s_view ORDER BY c DESC, s_view ASC LIMIT 10",
+            STRING_POOL_BUDGET,
+        ),
+        (
+            "general_utf8_count_sum",
+            "SELECT s_utf8, COUNT(*) AS c, SUM(v) AS sv FROM t GROUP BY s_utf8 ORDER BY c DESC, s_utf8 ASC LIMIT 10",
+            STRING_POOL_BUDGET,
+        ),
+        (
+            "general_utf8view_count_sum",
+            "SELECT s_view, COUNT(*) AS c, SUM(v) AS sv FROM t GROUP BY s_view ORDER BY c DESC, s_view ASC LIMIT 10",
+            STRING_POOL_BUDGET,
+        ),
+        (
+            "full_emit_utf8view_no_limit",
+            "SELECT s_view, COUNT(*) AS c FROM t GROUP BY s_view",
+            STRING_POOL_BUDGET,
+        ),
+        (
+            "group_count_int64",
+            "SELECT k_int, COUNT(*) AS c FROM t GROUP BY k_int ORDER BY c DESC, k_int ASC LIMIT 10",
+            INT_POOL_BUDGET,
+        ),
+        (
+            "direct_grouped_int64_count_sum",
+            "SELECT k_int, COUNT(*) AS c, SUM(v) AS sv FROM t GROUP BY k_int ORDER BY c DESC, k_int ASC LIMIT 10",
+            INT_POOL_BUDGET,
+        ),
+    ];
+
+    for &(label, sql, budget) in cases {
+        let expected = stock_ctx.sql(sql).await?.collect().await?;
+
+        let pool = Arc::new(PeakTrackingGreedyPool::new(budget));
+        let pool_dyn: Arc<dyn MemoryPool> = Arc::clone(&pool) as _;
+        let ctx = make_non_spilling_morsel_ctx(pool_dyn)?;
+        let plan = physical(&ctx, sql).await?;
+        assert_eq!(plan.name(), "MorselExec", "{label}");
+
+        let actual = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+        assert_eq!(
+            plan.metrics().and_then(|m| m.spill_count()).unwrap_or(0),
+            0,
+            "{label}: spilling must be disabled"
+        );
+        assert!(
+            pool.peak_reserved() <= budget,
+            "{label}: peak reserved {} exceeded budget {}",
+            pool.peak_reserved(),
+            budget
+        );
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "{label}: memory pool leaked {} bytes",
+            pool.reserved()
+        );
+        assert_eq!(
+            sorted_rows(&expected)?,
+            sorted_rows(&actual)?,
+            "{label}: result mismatch vs stock DataFusion"
+        );
+    }
+
+    // Tiny non-spilling pool where even the deduplicated 50K groups cannot fit:
+    // must return clean ResourcesExhausted with zero reservation leaks.
+    for &(label, sql) in &[
+        (
+            "oom_utf8view",
+            "SELECT s_view, COUNT(*) AS c FROM t GROUP BY s_view ORDER BY c DESC LIMIT 10",
+        ),
+        (
+            "oom_group_count",
+            "SELECT k_int, COUNT(*) AS c FROM t GROUP BY k_int ORDER BY c DESC LIMIT 10",
+        ),
+        (
+            "oom_direct_grouped",
+            "SELECT k_int, COUNT(*) AS c, SUM(v) AS sv FROM t GROUP BY k_int ORDER BY c DESC LIMIT 10",
+        ),
+    ] {
+        let tiny_pool = Arc::new(PeakTrackingGreedyPool::new(512 * 1024));
+        let tiny_dyn: Arc<dyn MemoryPool> = Arc::clone(&tiny_pool) as _;
+        let ctx = make_non_spilling_morsel_ctx(tiny_dyn)?;
+        let plan = physical(&ctx, sql).await?;
+        let err = collect(Arc::clone(&plan), ctx.task_ctx())
+            .await
+            .expect_err(&format!("{label}: expected ResourcesExhausted"));
+        assert!(
+            matches!(err, DataFusionError::ResourcesExhausted(_)),
+            "{label}: expected ResourcesExhausted, got: {err}"
+        );
+        assert_eq!(
+            tiny_pool.reserved(),
+            0,
+            "{label}: leaked {} bytes on OOM",
+            tiny_pool.reserved()
+        );
+    }
+
+    // Early cancellation mid-emission on the shared-radix non-spilling path
+    // must drop all remaining partition tables and release 100% of memory.
+    {
+        let cancel_pool = Arc::new(PeakTrackingGreedyPool::new(STRING_POOL_BUDGET));
+        let cancel_dyn: Arc<dyn MemoryPool> = Arc::clone(&cancel_pool) as _;
+        let ctx = make_non_spilling_morsel_ctx(cancel_dyn)?;
+        let plan =
+            physical(&ctx, "SELECT s_view, COUNT(*) AS c FROM t GROUP BY s_view").await?;
+        let mut stream = execute_stream(plan, ctx.task_ctx())?;
+        let first = stream
+            .next()
+            .await
+            .transpose()?
+            .expect("expected at least one batch before cancel");
+        assert!(first.num_rows() > 0);
+        drop(stream);
+        timeout(Duration::from_secs(5), async {
+            while cancel_pool.reserved() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("timed out waiting for memory release after early cancel");
+        assert_eq!(cancel_pool.reserved(), 0);
     }
 
     Ok(())
