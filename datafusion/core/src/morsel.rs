@@ -82,7 +82,8 @@ use adaptive_filter::WorkerFilterState;
 use aggregate::{
     AggregateSink, AggregateState, FinalizedAggregate, LimitedAggregateCombiner,
     LimitedAggregateSink, LimitedAggregateWorkerState, LimitedDistinctSink,
-    LimitedDistinctWorkerState, SharedFrozenGroups, SharedLimitedDistinct,
+    LimitedDistinctWorkerState, SharedAggregateRadix, SharedFrozenGroups,
+    SharedLimitedDistinct,
 };
 use batch::{BatchView, Selection, is_pure_column_projection};
 use count::{CountSink, CountState, FinalizedCount};
@@ -96,7 +97,9 @@ use dag::{
 use datafusion_datasource_parquet::{RgProbeHandle, capture_rg_handle};
 #[cfg(test)]
 use group_count::IntKeyType;
-use group_count::{FinalizedGroupCounts, GroupCountSink, GroupCountState};
+use group_count::{
+    FinalizedGroupCounts, GroupCountSink, GroupCountState, SharedGroupCountRadix,
+};
 use hash_join::{
     FinalizedHashTable, FinalizedHashTableKind, HashJoinBuildSink, HashJoinBuildState,
     HashJoinProbe, OperatorStep, ProbeCursor, ProbeScratch, RadixBuildMetadata,
@@ -1545,6 +1548,8 @@ impl Sink {
 enum WorkerSinkMemory {
     Reservation(MemoryReservation),
     SpillableReservation(MemoryReservation, Option<SpillContext>),
+    SharedGroupCountRadix(MemoryReservation, SharedGroupCountRadix),
+    SharedAggregateRadix(MemoryReservation, Option<SharedAggregateRadix>),
     LimitedDistinct(Arc<SharedLimitedDistinct>, MemoryReservation),
     LimitedAggregate(
         Arc<SharedFrozenGroups>,
@@ -1570,6 +1575,8 @@ impl WorkerSinkMemory {
             Self::SpillableReservation(r, spill) => (r, spill),
             Self::Reservation(r) => (r, None),
             Self::LimitedDistinct(..)
+            | Self::SharedGroupCountRadix(..)
+            | Self::SharedAggregateRadix(..)
             | Self::LimitedAggregate(..)
             | Self::TopN(..)
             | Self::HashJoinBuild(..)
@@ -1611,6 +1618,8 @@ impl WorkerSinkMemory {
             Self::SpillableReservation(r, spill) => (r, spill, None),
             Self::Reservation(r) => (r, None, None),
             Self::LimitedDistinct(..)
+            | Self::SharedGroupCountRadix(..)
+            | Self::SharedAggregateRadix(..)
             | Self::LimitedAggregate(..)
             | Self::HashJoinBuild(..)
             | Self::SharedSort(..) => {
@@ -1630,6 +1639,8 @@ impl WorkerSinkMemory {
             Self::HashJoinBuild(r, bs, nks) => (r, bs, nks),
             Self::Reservation(r) => (r, None, None),
             Self::SpillableReservation(..)
+            | Self::SharedGroupCountRadix(..)
+            | Self::SharedAggregateRadix(..)
             | Self::LimitedDistinct(..)
             | Self::LimitedAggregate(..)
             | Self::TopN(..)
@@ -1644,6 +1655,8 @@ impl WorkerSinkMemory {
             Self::SharedSort(s, spill) => (s, spill),
             Self::Reservation(_)
             | Self::SpillableReservation(..)
+            | Self::SharedGroupCountRadix(..)
+            | Self::SharedAggregateRadix(..)
             | Self::LimitedDistinct(..)
             | Self::LimitedAggregate(..)
             | Self::TopN(..)
@@ -2249,16 +2262,28 @@ impl Pipeline {
             }
             Sink::Count { .. } => WorkerSink::Count(CountState::default()),
             Sink::GroupCount { sink, .. } => {
-                let (res, spill) = sink_memory
-                    .expect("group count reservation")
-                    .into_spillable_reservation();
-                WorkerSink::GroupCount(Box::new(sink.new_state_with_spill(res, spill)))
+                let state = match sink_memory.expect("group count reservation") {
+                    WorkerSinkMemory::SharedGroupCountRadix(res, shared) => {
+                        sink.new_state_with_shared_radix(res, shared)
+                    }
+                    other => {
+                        let (res, spill) = other.into_spillable_reservation();
+                        sink.new_state_with_spill(res, spill)
+                    }
+                };
+                WorkerSink::GroupCount(Box::new(state))
             }
             Sink::Aggregate { sink, .. } => {
-                let (res, spill) = sink_memory
-                    .expect("aggregate reservation")
-                    .into_spillable_reservation();
-                WorkerSink::Aggregate(Box::new(sink.new_state_with_spill(res, spill)?))
+                let state = match sink_memory.expect("aggregate reservation") {
+                    WorkerSinkMemory::SharedAggregateRadix(res, shared) => {
+                        sink.new_state_with_shared_radix(res, shared)?
+                    }
+                    other => {
+                        let (res, spill) = other.into_spillable_reservation();
+                        sink.new_state_with_spill(res, spill)?
+                    }
+                };
+                WorkerSink::Aggregate(Box::new(state))
             }
             Sink::Window { sink, .. } => {
                 let (res, spill) = sink_memory
@@ -3808,18 +3833,44 @@ impl Pipeline {
                 res,
                 targets.sink_spill.cloned(),
             ))
-        } else if matches!(
-            self.sink,
-            Sink::Aggregate { .. }
-                | Sink::Window { .. }
-                | Sink::GroupCount { .. }
-                | Sink::TopN { .. }
-        ) {
+        } else if matches!(self.sink, Sink::GroupCount { .. }) {
+            let res = MemoryConsumer::new("MorselGroupCount")
+                .with_can_spill(targets.sink_spill.is_some())
+                .register(context.memory_pool());
+            if let Some(shared) = targets
+                .combined_group
+                .as_deref()
+                .and_then(|o| o.as_ref())
+                .and_then(GroupCountState::shared_radix)
+            {
+                Some(WorkerSinkMemory::SharedGroupCountRadix(res, shared))
+            } else {
+                Some(WorkerSinkMemory::SpillableReservation(
+                    res,
+                    targets.sink_spill.cloned(),
+                ))
+            }
+        } else if matches!(self.sink, Sink::Aggregate { .. }) {
+            let res = MemoryConsumer::new("MorselAggregate")
+                .with_can_spill(targets.sink_spill.is_some())
+                .register(context.memory_pool());
+            if targets.sink_spill.is_none() {
+                let shared = targets
+                    .combined_agg
+                    .as_deref()
+                    .and_then(|o| o.as_ref())
+                    .and_then(AggregateState::shared_radix);
+                Some(WorkerSinkMemory::SharedAggregateRadix(res, shared))
+            } else {
+                Some(WorkerSinkMemory::SpillableReservation(
+                    res,
+                    targets.sink_spill.cloned(),
+                ))
+            }
+        } else if matches!(self.sink, Sink::Window { .. } | Sink::TopN { .. }) {
             let consumer_name = match self.sink {
-                Sink::GroupCount { .. } => "MorselGroupCount",
                 Sink::TopN { .. } => "MorselTopN",
-                Sink::Window { .. } => "MorselWindow",
-                _ => "MorselAggregate",
+                _ => "MorselWindow",
             };
             let res = MemoryConsumer::new(consumer_name)
                 .with_can_spill(targets.sink_spill.is_some())
@@ -6150,7 +6201,12 @@ impl Pipeline {
                 let res = MemoryConsumer::new("MorselGroupCount")
                     .with_can_spill(sink_spill.is_some())
                     .register(context.memory_pool());
-                Some(sink.new_state_with_spill(res, sink_spill.clone()))
+                if sink_spill.is_none() {
+                    let shared = sink.new_shared_radix(context.memory_pool());
+                    Some(sink.new_state_with_shared_radix(res, shared))
+                } else {
+                    Some(sink.new_state_with_spill(res, sink_spill.clone()))
+                }
             }
             _ => None,
         };
@@ -6159,7 +6215,12 @@ impl Pipeline {
                 let res = MemoryConsumer::new("MorselAggregate")
                     .with_can_spill(sink_spill.is_some())
                     .register(context.memory_pool());
-                Some(sink.new_state_with_spill(res, sink_spill.clone())?)
+                if sink_spill.is_none() {
+                    let shared = sink.new_shared_radix(context.memory_pool());
+                    Some(sink.new_state_with_shared_radix(res, shared)?)
+                } else {
+                    Some(sink.new_state_with_spill(res, sink_spill.clone())?)
+                }
             }
             _ => None,
         };
@@ -6264,6 +6325,12 @@ impl Pipeline {
             #[cfg(not(feature = "parquet"))]
             let shared_topn_threshold: Option<Arc<SharedTopNThreshold>> = None;
 
+            let shared_group_radix = combined_group
+                .as_ref()
+                .and_then(GroupCountState::shared_radix);
+            let shared_agg_radix =
+                combined_agg.as_ref().and_then(AggregateState::shared_radix);
+
             let make_sink_memory = || -> Option<WorkerSinkMemory> {
                 if let Some(shared) = &shared_sort_memory {
                     Some(WorkerSinkMemory::SharedSort(
@@ -6293,18 +6360,35 @@ impl Pipeline {
                         sink_spill.clone(),
                         shared_topn_threshold.clone(),
                     ))
-                } else if matches!(
-                    self.sink,
-                    Sink::Aggregate { .. }
-                        | Sink::Window { .. }
-                        | Sink::GroupCount { .. }
-                ) {
-                    let consumer_name = match self.sink {
-                        Sink::GroupCount { .. } => "MorselGroupCount",
-                        Sink::Window { .. } => "MorselWindow",
-                        _ => "MorselAggregate",
-                    };
-                    let res = MemoryConsumer::new(consumer_name)
+                } else if matches!(self.sink, Sink::GroupCount { .. }) {
+                    let res = MemoryConsumer::new("MorselGroupCount")
+                        .with_can_spill(sink_spill.is_some())
+                        .register(context.memory_pool());
+                    if let Some(shared) = &shared_group_radix {
+                        Some(WorkerSinkMemory::SharedGroupCountRadix(res, shared.clone()))
+                    } else {
+                        Some(WorkerSinkMemory::SpillableReservation(
+                            res,
+                            sink_spill.clone(),
+                        ))
+                    }
+                } else if matches!(self.sink, Sink::Aggregate { .. }) {
+                    let res = MemoryConsumer::new("MorselAggregate")
+                        .with_can_spill(sink_spill.is_some())
+                        .register(context.memory_pool());
+                    if sink_spill.is_none() {
+                        Some(WorkerSinkMemory::SharedAggregateRadix(
+                            res,
+                            shared_agg_radix.clone(),
+                        ))
+                    } else {
+                        Some(WorkerSinkMemory::SpillableReservation(
+                            res,
+                            sink_spill.clone(),
+                        ))
+                    }
+                } else if matches!(self.sink, Sink::Window { .. }) {
+                    let res = MemoryConsumer::new("MorselWindow")
                         .with_can_spill(sink_spill.is_some())
                         .register(context.memory_pool());
                     Some(WorkerSinkMemory::SpillableReservation(
@@ -6555,6 +6639,8 @@ impl Pipeline {
                     }
                 }
             }
+            drop(shared_group_radix);
+            drop(shared_agg_radix);
             loop {
                 let result = tokio::select! {
                     biased;

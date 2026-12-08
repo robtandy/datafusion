@@ -78,8 +78,8 @@ use super::parquet::{FrozenGroupFilterBinding, ReadyReaders};
 use super::radix_agg::{
     NULL_GROUP_HASH, PREAGG_FLUSH_BYTES, PREAGG_FLUSH_GROUPS, RADIX_TRANSITION_GROUPS,
     RadixFinalizeConfig, RadixGroupMerger, RadixPartitionStore, ResultOpsRef,
-    emit_finalized_batch, finalize_and_emit_radix, has_float_group_type,
-    hash_group_columns,
+    SharedRadixAggState, emit_finalized_batch, finalize_and_emit_radix,
+    has_float_group_type, hash_group_columns,
 };
 use super::sort::gc_view_batch;
 use super::spill::SpillContext;
@@ -2133,17 +2133,92 @@ impl AggregateSink {
         reservation: MemoryReservation,
         spill: Option<SpillContext>,
     ) -> Result<AggregateState> {
+        self.new_state_inner(reservation, spill, None)
+    }
+
+    pub(super) fn new_shared_radix(
+        &self,
+        memory_pool: &Arc<dyn MemoryPool>,
+    ) -> Option<SharedAggregateRadix> {
         if let Some(spec) = &self.direct_grouped {
             let partial_schema = Arc::clone(
                 self.partial_schema
                     .as_ref()
                     .expect("direct grouped partial schema"),
             );
+            let merger = Arc::new(DirectGroupedRadixMerger {
+                schema: Arc::clone(&self.schema),
+                partial_schema,
+                spec: (**spec).clone(),
+            });
+            return Some(SharedAggregateRadix(
+                SharedAggregateRadixInner::DirectGrouped(Arc::new(
+                    SharedRadixAggState::new(
+                        merger,
+                        Arc::clone(memory_pool),
+                        "MorselAggregateSharedRadix",
+                    ),
+                )),
+            ));
+        }
+        let group_schema = self.group_schema.as_ref()?;
+        let partial_schema = Arc::clone(
+            self.partial_schema
+                .as_ref()
+                .expect("grouped partial schema"),
+        );
+        let merger = Arc::new(GroupedRadixMerger {
+            schema: Arc::clone(&self.schema),
+            group_schema: Arc::clone(group_schema),
+            partial_schema,
+            plan: (*self.plan).clone(),
+            state_col_counts: self.state_col_counts.clone(),
+            has_float_keys: self.has_float_keys,
+        });
+        Some(SharedAggregateRadix(SharedAggregateRadixInner::Grouped(
+            Arc::new(SharedRadixAggState::new(
+                merger,
+                Arc::clone(memory_pool),
+                "MorselAggregateSharedRadix",
+            )),
+        )))
+    }
+
+    pub(super) fn new_state_with_shared_radix(
+        &self,
+        reservation: MemoryReservation,
+        shared_radix: Option<SharedAggregateRadix>,
+    ) -> Result<AggregateState> {
+        self.new_state_inner(reservation, None, shared_radix)
+    }
+
+    fn new_state_inner(
+        &self,
+        reservation: MemoryReservation,
+        spill: Option<SpillContext>,
+        shared_radix: Option<SharedAggregateRadix>,
+    ) -> Result<AggregateState> {
+        if let Some(spec) = &self.direct_grouped {
+            let partial_schema = Arc::clone(
+                self.partial_schema
+                    .as_ref()
+                    .expect("direct grouped partial schema"),
+            );
+            let direct_shared = match shared_radix.map(|s| s.0) {
+                Some(SharedAggregateRadixInner::DirectGrouped(s)) => Some(s),
+                None => None,
+                Some(SharedAggregateRadixInner::Grouped(_)) => {
+                    return internal_err!(
+                        "Morsel DirectGrouped received Grouped shared radix state"
+                    );
+                }
+            };
             return Ok(AggregateState::DirectGrouped(DirectGroupedState::new(
                 spec,
                 partial_schema,
                 reservation,
                 spill,
+                direct_shared,
             )));
         }
 
@@ -2188,6 +2263,16 @@ impl AggregateSink {
                 }))
             }
             Some(group_schema) => {
+                let grouped_shared = match shared_radix.map(|s| s.0) {
+                    Some(SharedAggregateRadixInner::Grouped(s)) => Some(s),
+                    None => None,
+                    Some(SharedAggregateRadixInner::DirectGrouped(_)) => {
+                        return internal_err!(
+                            "Morsel Grouped received DirectGrouped shared radix state"
+                        );
+                    }
+                };
+                let worker_id = grouped_shared.as_ref().map_or(0, |s| s.next_worker_id());
                 let group_values = FastGroupValues::new(Arc::clone(group_schema))?;
                 let group_exprs = self
                     .group_exprs
@@ -2228,6 +2313,8 @@ impl AggregateSink {
                     has_float_keys: self.has_float_keys,
                     table_tracked_bytes: 0,
                     radix: None,
+                    shared_radix: grouped_shared,
+                    worker_id,
                     spill,
                     hash_buf: Vec::new(),
                     reservation,
@@ -2308,6 +2395,8 @@ impl AggregateSink {
             has_float_keys: self.has_float_keys,
             table_tracked_bytes: 0,
             radix: None,
+            shared_radix: None,
+            worker_id: 0,
             spill,
             hash_buf: Vec::new(),
             reservation,
@@ -2370,6 +2459,23 @@ impl AggregateSink {
     }
 }
 
+enum SharedAggregateRadixInner {
+    Grouped(Arc<SharedRadixAggState<GroupedRadixMerger>>),
+    DirectGrouped(Arc<SharedRadixAggState<DirectGroupedRadixMerger>>),
+}
+
+impl Clone for SharedAggregateRadixInner {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Grouped(s) => Self::Grouped(Arc::clone(s)),
+            Self::DirectGrouped(s) => Self::DirectGrouped(Arc::clone(s)),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct SharedAggregateRadix(SharedAggregateRadixInner);
+
 pub(super) enum AggregateState {
     Ungrouped(UngroupedState),
     Grouped(GroupedState),
@@ -2377,6 +2483,19 @@ pub(super) enum AggregateState {
 }
 
 impl AggregateState {
+    pub(super) fn shared_radix(&self) -> Option<SharedAggregateRadix> {
+        match self {
+            Self::Ungrouped(_) => None,
+            Self::Grouped(s) => s.shared_radix.as_ref().map(|r| {
+                SharedAggregateRadix(SharedAggregateRadixInner::Grouped(Arc::clone(r)))
+            }),
+            Self::DirectGrouped(s) => s.shared_radix.as_ref().map(|r| {
+                SharedAggregateRadix(SharedAggregateRadixInner::DirectGrouped(
+                    Arc::clone(r),
+                ))
+            }),
+        }
+    }
     #[cfg(test)]
     pub(super) fn add_view(&mut self, view: &BatchView) -> Result<()> {
         if view.is_empty() {
@@ -4897,12 +5016,18 @@ pub(super) struct GroupedState {
     has_float_keys: bool,
     table_tracked_bytes: usize,
     radix: Option<RadixPartitionStore>,
+    shared_radix: Option<Arc<SharedRadixAggState<GroupedRadixMerger>>>,
+    worker_id: usize,
     spill: Option<SpillContext>,
     hash_buf: Vec<u64>,
     reservation: MemoryReservation,
 }
 
 impl GroupedState {
+    #[inline]
+    fn is_shared_radix_active(&self) -> bool {
+        self.shared_radix.as_ref().is_some_and(|s| s.is_activated())
+    }
     fn tracked_bytes(&self) -> usize {
         let gv = self.group_values.size();
         let accs = self
@@ -4970,6 +5095,14 @@ impl GroupedState {
             cols.extend(states);
         }
         let batch = RecordBatch::try_new(Arc::clone(&self.partial_schema), cols)?;
+        if let Some(shared) = &self.shared_radix {
+            self.group_indices = Vec::new();
+            if self.table_tracked_bytes > 0 {
+                self.reservation.shrink(self.table_tracked_bytes);
+                self.table_tracked_bytes = 0;
+            }
+            return shared.push_partial_batch(batch, &self.hash_buf, self.worker_id, tx);
+        }
         self.sync_reservation_unconditional();
 
         let radix = self
@@ -5009,7 +5142,8 @@ impl GroupedState {
 
     fn maybe_flush_preagg(&mut self, tx: &mpsc::Sender<RecordBatch>) -> Result<()> {
         let len = self.group_values.len();
-        let should_flush = if self.radix.is_some() {
+        let in_radix = self.radix.is_some() || self.is_shared_radix_active();
+        let should_flush = if in_radix {
             len >= PREAGG_FLUSH_GROUPS || self.table_tracked_bytes >= PREAGG_FLUSH_BYTES
         } else {
             len >= RADIX_TRANSITION_GROUPS
@@ -5261,6 +5395,13 @@ impl GroupedState {
                     if !self.check_batch_headroom(est) {
                         self.spill_on_oom(tx)?;
                     }
+                } else if self.is_shared_radix_active()
+                    && self.table_tracked_bytes >= 64 * 1024
+                {
+                    let est = self.estimate_batch_delta(num_rows, &key_cols);
+                    if !self.check_batch_headroom(est) {
+                        self.flush_to_radix(tx)?;
+                    }
                 }
 
                 self.ingest_dense_with_pre_eval(
@@ -5270,11 +5411,14 @@ impl GroupedState {
                     &pre_eval_args,
                 )?;
                 if let Err(err) = self.update_reservation() {
-                    if matches!(err, DataFusionError::ResourcesExhausted(_))
-                        && self.spill.is_some()
-                    {
-                        self.spill_on_oom(tx)?;
-                        continue;
+                    if matches!(err, DataFusionError::ResourcesExhausted(_)) {
+                        if self.spill.is_some() {
+                            self.spill_on_oom(tx)?;
+                            continue;
+                        } else if self.shared_radix.is_some() {
+                            self.flush_to_radix(tx)?;
+                            continue;
+                        }
                     }
                     return Err(err);
                 }
@@ -5293,18 +5437,26 @@ impl GroupedState {
             if !self.check_batch_headroom(est) {
                 self.spill_on_oom(tx)?;
             }
+        } else if self.is_shared_radix_active() && self.table_tracked_bytes >= 64 * 1024 {
+            let est = self.estimate_batch_delta(num_rows, &group_arrays);
+            if !self.check_batch_headroom(est) {
+                self.flush_to_radix(tx)?;
+            }
         }
 
         self.ingest_dense_with_group_arrays(&batch, rebound, &group_arrays)?;
         if let Err(err) = self.update_reservation() {
-            if matches!(err, DataFusionError::ResourcesExhausted(_))
-                && self.spill.is_some()
-            {
-                // Both `group_values` and `accumulators` already include `batch`
-                // and are 100% consistent: spill them cleanly now and verify
-                // minimum headroom.
-                self.spill_on_oom(tx)?;
-                return Ok(());
+            if matches!(err, DataFusionError::ResourcesExhausted(_)) {
+                if self.spill.is_some() {
+                    // Both `group_values` and `accumulators` already include `batch`
+                    // and are 100% consistent: spill them cleanly now and verify
+                    // minimum headroom.
+                    self.spill_on_oom(tx)?;
+                    return Ok(());
+                } else if self.shared_radix.is_some() {
+                    self.flush_to_radix(tx)?;
+                    return Ok(());
+                }
             }
             return Err(err);
         }
@@ -5318,11 +5470,18 @@ impl GroupedState {
     ) -> Result<bool> {
         if self.radix.is_some()
             || other.radix.is_some()
+            || self.is_shared_radix_active()
+            || other.is_shared_radix_active()
             || self
                 .group_values
                 .len()
                 .saturating_add(other.group_values.len())
                 >= RADIX_TRANSITION_GROUPS
+            || (self.shared_radix.is_some()
+                && self
+                    .table_tracked_bytes
+                    .saturating_add(other.table_tracked_bytes)
+                    >= PREAGG_FLUSH_BYTES)
         {
             self.flush_to_radix(tx)?;
             other.flush_to_radix(tx)?;
@@ -7166,7 +7325,7 @@ where
         let mut key_vals = Vec::with_capacity(total);
         let mut hashes = Vec::with_capacity(total);
         let mut key_nulls = NullBufferBuilder::new(total);
-        for key in self.keys.drain(..) {
+        for key in std::mem::take(&mut self.keys) {
             match key {
                 Some(k) => {
                     key_vals.push(k);
@@ -7182,7 +7341,7 @@ where
         }
         self.map = HashMap::new();
         self.null_gid = None;
-        self.group_indices.clear();
+        self.group_indices = Vec::new();
         let cs_arr: Option<Arc<Int64Array>> = if let Some(cs_idx) = self.count_star_idx {
             let DirectAggState::CountStar(c) = &mut self.aggs[cs_idx] else {
                 return internal_err!("Expected CountStar at count_star_idx");
@@ -7677,6 +7836,8 @@ pub(super) struct DirectGroupedState {
     spec: DirectGroupedSpec,
     partial_schema: SchemaRef,
     radix: Option<RadixPartitionStore>,
+    shared_radix: Option<Arc<SharedRadixAggState<DirectGroupedRadixMerger>>>,
+    worker_id: usize,
     spill: Option<SpillContext>,
     direct_scatter: bool,
     rows_since_flush: usize,
@@ -7689,17 +7850,26 @@ impl DirectGroupedState {
         partial_schema: SchemaRef,
         reservation: MemoryReservation,
         spill: Option<SpillContext>,
+        shared_radix: Option<Arc<SharedRadixAggState<DirectGroupedRadixMerger>>>,
     ) -> Self {
+        let worker_id = shared_radix.as_ref().map_or(0, |s| s.next_worker_id());
         Self {
             kind: DirectGroupedKind::new(spec, reservation),
             spec: spec.clone(),
             partial_schema,
             radix: None,
+            shared_radix,
+            worker_id,
             spill,
             direct_scatter: false,
             rows_since_flush: 0,
             hash_buf: Vec::new(),
         }
+    }
+
+    #[inline]
+    fn is_shared_radix_active(&self) -> bool {
+        self.shared_radix.as_ref().is_some_and(|s| s.is_activated())
     }
 
     #[cfg(test)]
@@ -7712,6 +7882,9 @@ impl DirectGroupedState {
             return Ok(());
         }
         let (partial, hashes) = self.kind.drain_to_partial_batch(&self.partial_schema)?;
+        if let Some(shared) = &self.shared_radix {
+            return shared.push_partial_batch(partial, &hashes, self.worker_id, tx);
+        }
         let radix = self
             .radix
             .get_or_insert_with(RadixPartitionStore::new_default);
@@ -7784,23 +7957,38 @@ impl DirectGroupedState {
                 drop(probe);
                 self.spill_on_oom(tx)?;
             }
+        } else if self.is_shared_radix_active()
+            && self.kind.table_tracked_bytes() >= 64 * 1024
+        {
+            let per_row = 32usize.saturating_add(self.spec.aggs.len().saturating_mul(16));
+            let est = view.num_rows().saturating_mul(per_row);
+            let probe = self.kind.reservation().new_empty();
+            if probe.try_grow(est).is_err() {
+                drop(probe);
+                self.flush_to_radix(tx)?;
+                self.rows_since_flush = 0;
+            }
         }
 
         self.kind.add_view_unchecked(view)?;
         self.rows_since_flush = self.rows_since_flush.saturating_add(view.num_rows());
         if let Err(err) = self.kind.update_reservation() {
-            if matches!(err, DataFusionError::ResourcesExhausted(_))
-                && self.spill.is_some()
-            {
-                self.spill_on_oom(tx)?;
-                self.rows_since_flush = 0;
-                return Ok(());
+            if matches!(err, DataFusionError::ResourcesExhausted(_)) {
+                if self.spill.is_some() {
+                    self.spill_on_oom(tx)?;
+                    self.rows_since_flush = 0;
+                    return Ok(());
+                } else if self.shared_radix.is_some() {
+                    self.flush_to_radix(tx)?;
+                    self.rows_since_flush = 0;
+                    return Ok(());
+                }
             }
             return Err(err);
         }
 
         let groups = self.kind.len();
-        let had_radix = self.radix.is_some();
+        let had_radix = self.radix.is_some() || self.is_shared_radix_active();
         let should_flush = if had_radix {
             groups >= PREAGG_FLUSH_GROUPS
                 || self.kind.table_tracked_bytes() >= PREAGG_FLUSH_BYTES
@@ -7812,8 +8000,13 @@ impl DirectGroupedState {
             // Switch to direct radix scatter only after a full pre-aggregation
             // flush (`had_radix`) shows <30% reduction; checking on the first
             // 4096-group transition misclassifies medium-cardinality uniform
-            // keys (e.g. Q15's 50K suppliers over 1.1M rows).
-            if had_radix && groups.saturating_mul(10) > rows.saturating_mul(7) {
+            // keys (e.g. Q15's 50K suppliers over 1.1M rows). Keep L2 pre-agg
+            // enabled when using lock-striped `shared_radix` to minimize lock
+            // acquisitions.
+            if self.shared_radix.is_none()
+                && had_radix
+                && groups.saturating_mul(10) > rows.saturating_mul(7)
+            {
                 self.direct_scatter = true;
             }
             self.rows_since_flush = 0;
@@ -7829,6 +8022,8 @@ impl DirectGroupedState {
     ) -> Result<bool> {
         if self.radix.is_some()
             || other.radix.is_some()
+            || self.is_shared_radix_active()
+            || other.is_shared_radix_active()
             || self.kind.len().saturating_add(other.kind.len()) >= RADIX_TRANSITION_GROUPS
         {
             self.flush_to_radix(tx)?;
@@ -8138,6 +8333,14 @@ impl FinalizedAggregate {
                     .await
             }
             AggregateState::Grouped(mut state) => {
+                if state.is_shared_radix_active() {
+                    state.flush_to_radix(&tx)?;
+                    let shared = state.shared_radix.take().expect("shared radix");
+                    drop(state);
+                    return shared
+                        .emit_all(workers, batch_size, result_operators, tx, measurement)
+                        .await;
+                }
                 if state.radix.is_some() {
                     state.flush_to_radix(&tx)?;
                     let store = state.radix.take().expect("radix store");
@@ -8189,6 +8392,14 @@ impl FinalizedAggregate {
                     .await
             }
             AggregateState::DirectGrouped(mut state) => {
+                if state.is_shared_radix_active() {
+                    state.flush_to_radix(&tx)?;
+                    let shared = state.shared_radix.take().expect("shared radix");
+                    drop(state);
+                    return shared
+                        .emit_all(workers, batch_size, result_operators, tx, measurement)
+                        .await;
+                }
                 if state.radix.is_some() {
                     state.flush_to_radix(&tx)?;
                     let store = state.radix.take().expect("radix store");
@@ -12454,6 +12665,8 @@ impl LimitedAggregateCombiner {
                     has_float_keys: self.has_float_keys,
                     table_tracked_bytes: 0,
                     radix: None,
+                    shared_radix: None,
+                    worker_id: 0,
                     spill: None,
                     hash_buf: Vec::new(),
                     reservation: dummy_res,
