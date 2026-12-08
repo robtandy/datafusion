@@ -29,6 +29,7 @@ use arrow::datatypes::{
 use arrow::error::ArrowError;
 use arrow::row::{RowConverter, SortField};
 use datafusion_common::tree_node::TreeNodeRecursion;
+use datafusion_common::utils::memory::get_record_batch_memory_size;
 use datafusion_common::{
     DataFusionError, HashMap, Result, ScalarValue, exec_err, internal_err,
 };
@@ -8214,9 +8215,20 @@ impl RadixGroupMerger for GroupedRadixMerger {
                 &self.plan.output_plan,
             )?);
             let batch = RecordBatch::try_new(Arc::clone(&self.schema), columns)?;
-            drop(table);
+            let batch_bytes = get_record_batch_memory_size(&batch);
+            let GroupedPartitionTable {
+                group_values,
+                accumulators,
+                group_indices,
+                reservation: batch_res,
+            } = table;
+            drop(group_values);
+            drop(accumulators);
+            drop(group_indices);
+            batch_res.try_resize(batch_bytes)?;
             emit_finalized_batch(batch, result_operators, batch_size, tx, measurement)
                 .await?;
+            drop(batch_res);
             Ok(())
         })
     }

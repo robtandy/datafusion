@@ -25,7 +25,7 @@ use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion::execution::memory_pool::{
-    GreedyMemoryPool, MemoryLimit, MemoryPool, MemoryReservation,
+    GreedyMemoryPool, MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
 };
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::logical_expr::{
@@ -4337,6 +4337,183 @@ async fn high_cardinality_non_spilling_shared_radix_deduplication_and_bounds()
         .await
         .expect("timed out waiting for memory release after early cancel");
         assert_eq!(cancel_pool.reserved(), 0);
+    }
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_radix_emit_preserves_reservation_and_compacts_chunks_on_blocked_consumer()
+-> Result<()> {
+    use datafusion::common::utils::memory::get_record_batch_memory_size;
+
+    const DISTINCT_KEYS: usize = 50_000;
+    const ROUNDS: usize = 4;
+    const POOL_LIMIT: usize = 32 * 1024 * 1024;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("s_utf8", DataType::Utf8, false),
+        Field::new("s_view", DataType::Utf8View, false),
+    ]));
+    let distinct_strings: Vec<String> = (0..DISTINCT_KEYS)
+        .map(|k| {
+            format!(
+                "https://example.clickbench.invalid/blocked-consumer/{:04}/item/{:08}/padding-to-100-bytes-abcdefgh",
+                k % 1000,
+                k
+            )
+        })
+        .collect();
+
+    let mut partitions: Vec<Vec<RecordBatch>> = vec![Vec::new(); 4];
+    for round in 0..ROUNDS {
+        let mut cursor = 0usize;
+        while cursor < DISTINCT_KEYS {
+            let len = (DISTINCT_KEYS - cursor).min(4_096);
+            let s_vals: Vec<&str> = (cursor..cursor + len)
+                .map(|k| distinct_strings[k].as_str())
+                .collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringArray::from(s_vals.clone())),
+                    Arc::new(StringViewArray::from(s_vals)),
+                ],
+            )?;
+            partitions[round % 4].push(batch);
+            cursor += len;
+        }
+    }
+    let table = Arc::new(MemTable::try_new(Arc::clone(&schema), partitions)?);
+
+    let make_ctx = |workers: usize,
+                    batch_size: usize,
+                    pool: Arc<dyn MemoryPool>|
+     -> Result<SessionContext> {
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(pool)
+            .with_disk_manager_builder(
+                DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
+            )
+            .build_arc()?;
+        let mut cfg = SessionConfig::new()
+            .with_target_partitions(workers)
+            .with_batch_size(batch_size);
+        cfg.options_mut().execution.morsel_mode =
+            datafusion::config::MorselMode::Required;
+        let state = SessionStateBuilder::new_with_default_features()
+            .with_config(cfg)
+            .with_runtime_env(runtime)
+            .with_query_planner(Arc::new(MorselQueryPlanner::new(
+                NonZeroUsize::new(workers).unwrap(),
+            )))
+            .build();
+        let ctx = SessionContext::new_with_state(state);
+        ctx.register_table("t", Arc::clone(&table) as _)?;
+        Ok(ctx)
+    };
+
+    for &(label, sql) in &[
+        (
+            "utf8",
+            "SELECT s_utf8, COUNT(*) AS c FROM t GROUP BY s_utf8",
+        ),
+        (
+            "utf8view",
+            "SELECT s_view, COUNT(*) AS c FROM t GROUP BY s_view",
+        ),
+    ] {
+        // 1. Multi-worker blocked after first chunk: pool retains live multi-MB
+        //    reservation (rejecting a full 32 MiB competing reservation) and the
+        //    emitted 256-row chunk is compact (does not pin a whole partition).
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(POOL_LIMIT));
+        let ctx = make_ctx(4, 256, Arc::clone(&pool))?;
+        let plan = physical(&ctx, sql).await?;
+        assert_eq!(plan.name(), "MorselExec", "{label}");
+        let mut stream = execute_stream(plan, ctx.task_ctx())?;
+
+        let first = stream
+            .next()
+            .await
+            .transpose()?
+            .expect("expected first batch");
+        assert!(first.num_rows() > 0 && first.num_rows() <= 256, "{label}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        assert!(
+            pool.reserved() >= 4 * 1024 * 1024,
+            "{label}: expected >= 4 MiB still reserved while blocked, got {}",
+            pool.reserved()
+        );
+        let probe = MemoryConsumer::new("CompetingConsumer").register(&pool);
+        assert!(
+            matches!(
+                probe.try_grow(POOL_LIMIT),
+                Err(DataFusionError::ResourcesExhausted(_))
+            ),
+            "{label}: competing consumer must not reserve full 32 MiB while stream is blocked"
+        );
+        drop(probe);
+
+        let first_mem = get_record_batch_memory_size(&first);
+        assert!(
+            first_mem < 64 * 1024,
+            "{label}: 256-row emitted chunk retained {first_mem} bytes (expected compact < 64 KiB)"
+        );
+
+        let mut total_rows = first.num_rows();
+        drop(first);
+        while let Some(batch) = stream.next().await.transpose()? {
+            total_rows += batch.num_rows();
+        }
+        assert_eq!(total_rows, DISTINCT_KEYS, "{label}");
+        assert_eq!(pool.reserved(), 0, "{label}: leaked after full drain");
+
+        // 2. Single-worker blocked mid-stream inside the VERY LAST partition
+        //    (all 63 earlier partitions already dropped, >= 256 rows remaining
+        //    so the final partition is guaranteed blocked in `emit_table`):
+        //    `pool.reserved()` MUST still be > 0 (covering the live streaming
+        //    partition batch) and the emitted 64-row chunk must be compact.
+        let pool_last: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(POOL_LIMIT));
+        let ctx_last = make_ctx(1, 64, Arc::clone(&pool_last))?;
+        let plan_last = physical(&ctx_last, sql).await?;
+        let mut stream_last = execute_stream(plan_last, ctx_last.task_ctx())?;
+
+        let mut emitted = 0usize;
+        let mut checked_final_partition = false;
+        while let Some(batch) = stream_last.next().await.transpose()? {
+            emitted += batch.num_rows();
+            let remaining = DISTINCT_KEYS - emitted;
+            if !checked_final_partition && (256..=512).contains(&remaining) {
+                checked_final_partition = true;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert!(
+                    pool_last.reserved() > 0,
+                    "{label}: final partition dropped its reservation while still blocked streaming ({remaining} rows remaining)"
+                );
+                let probe =
+                    MemoryConsumer::new("CompetingFinalPartition").register(&pool_last);
+                assert!(
+                    matches!(
+                        probe.try_grow(POOL_LIMIT),
+                        Err(DataFusionError::ResourcesExhausted(_))
+                    ),
+                    "{label}: competing consumer reserved full 32 MiB while final partition was still streaming"
+                );
+                drop(probe);
+                let chunk_mem = get_record_batch_memory_size(&batch);
+                assert!(
+                    chunk_mem < 32 * 1024,
+                    "{label}: 64-row emitted chunk retained {chunk_mem} bytes (expected compact < 32 KiB)"
+                );
+            }
+        }
+        assert!(
+            checked_final_partition,
+            "{label}: never reached final-partition blocked check"
+        );
+        assert_eq!(emitted, DISTINCT_KEYS, "{label}");
+        assert_eq!(pool_last.reserved(), 0, "{label}: leaked after final drain");
     }
 
     Ok(())

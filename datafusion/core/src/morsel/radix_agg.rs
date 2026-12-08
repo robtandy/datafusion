@@ -9,7 +9,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use arrow::array::{ArrayRef, RecordBatch};
+use arrow::array::{ArrayRef, RecordBatch, UInt32Array};
 use arrow::compute::{SortOptions, lexsort_to_indices, take_record_batch};
 use arrow::datatypes::{DataType, SchemaRef};
 use datafusion_common::hash_utils::{RandomState, create_hashes};
@@ -1292,6 +1292,19 @@ fn rows_equal_on_keys(
     true
 }
 
+fn compact_emitted_chunk(batch: &RecordBatch) -> Result<RecordBatch> {
+    let n = batch.num_rows();
+    if n == 0 || batch.num_columns() == 0 {
+        return Ok(batch.clone());
+    }
+    let Ok(n_u32) = u32::try_from(n) else {
+        return Ok(batch.clone());
+    };
+    let indices = UInt32Array::from_iter_values(0..n_u32);
+    let taken = take_record_batch(batch, &indices)?;
+    super::sort::gc_view_batch(&taken)
+}
+
 /// Helper for streaming finalized batches from a partition table through
 /// `result_operators` to `tx`.
 pub(super) async fn emit_finalized_batch(
@@ -1306,16 +1319,24 @@ pub(super) async fn emit_finalized_batch(
         return Ok(());
     }
     let chunk_size = batch_size.max(1);
+    if total_rows <= chunk_size {
+        let out = apply_operators(result_operators, batch)?;
+        if out.num_rows() > 0 {
+            let _ = if let Some(run) = measurement {
+                metrics::send(run, None, tx, out).await
+            } else {
+                tx.send(out).await.is_ok()
+            };
+        }
+        return Ok(());
+    }
     let mut offset = 0usize;
     while offset < total_rows && !tx.is_closed() {
         let len = (total_rows - offset).min(chunk_size);
-        let slice = if offset == 0 && len == total_rows {
-            batch.clone()
-        } else {
-            batch.slice(offset, len)
-        };
-        let out = apply_operators(result_operators, slice)?;
+        let slice = batch.slice(offset, len);
+        let mut out = apply_operators(result_operators, slice)?;
         if out.num_rows() > 0 {
+            out = compact_emitted_chunk(&out)?;
             let sent = if let Some(run) = measurement {
                 metrics::send(run, None, tx, out).await
             } else {
@@ -1513,9 +1534,17 @@ mod tests {
                         Arc::new(Int64Array::from(vs)),
                     ],
                 )?;
-                drop(table.reservation);
-                emit_finalized_batch(batch, result_operators, batch_size, tx, measurement)
-                    .await
+                let res = table.reservation;
+                emit_finalized_batch(
+                    batch,
+                    result_operators,
+                    batch_size,
+                    tx,
+                    measurement,
+                )
+                .await?;
+                drop(res);
+                Ok(())
             })
         }
     }
