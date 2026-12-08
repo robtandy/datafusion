@@ -7,9 +7,9 @@
 //! skew fallback for `AggregateSink` and `GroupCountSink`.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use arrow::array::{ArrayRef, RecordBatch};
+use arrow::array::{ArrayRef, RecordBatch, UInt32Array};
 use arrow::compute::{SortOptions, lexsort_to_indices, take_record_batch};
 use arrow::datatypes::{DataType, SchemaRef};
 use datafusion_common::hash_utils::{RandomState, create_hashes};
@@ -345,6 +345,201 @@ pub(super) trait RadixGroupMerger: Send + Sync + 'static {
         tx: &'a mpsc::Sender<RecordBatch>,
         measurement: Option<&'a RunMetrics>,
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
+}
+
+/// Shared 64-way lock-striped radix partition tables used when disk spilling is
+/// disabled (`SpillContext` is `None`).
+///
+/// Instead of accumulating unbounded un-merged partial [`RadixChunk`]s per
+/// worker until Phase 2, workers scatter each flushed L2 pre-agg batch into
+/// `2^DEFAULT_RADIX_BITS` (64) slices and merge each non-empty slice directly
+/// into `partitions[p]` in worker-rotated order `(worker_id * 17 + i) % 64`,
+/// immediately dropping the temporary batch afterwards.
+///
+/// Low-cardinality queries (`<= RADIX_TRANSITION_GROUPS`) never touch any
+/// partition mutex because partition tables are lazily allocated on first push.
+pub(super) struct SharedRadixAggState<M: RadixGroupMerger> {
+    merger: Arc<M>,
+    radix_bits: u32,
+    shift: u32,
+    partitions: Vec<Mutex<Option<M::Table>>>,
+    activated: AtomicBool,
+    next_worker_id: AtomicUsize,
+    memory_pool: Arc<dyn MemoryPool>,
+    consumer_name: &'static str,
+}
+
+impl<M: RadixGroupMerger> SharedRadixAggState<M> {
+    pub(super) fn new(
+        merger: Arc<M>,
+        memory_pool: Arc<dyn MemoryPool>,
+        consumer_name: &'static str,
+    ) -> Self {
+        let radix_bits = DEFAULT_RADIX_BITS;
+        let shift = level0_shift(radix_bits);
+        let num_parts = 1usize << radix_bits;
+        Self {
+            merger,
+            radix_bits,
+            shift,
+            partitions: (0..num_parts).map(|_| Mutex::new(None)).collect(),
+            activated: AtomicBool::new(false),
+            next_worker_id: AtomicUsize::new(0),
+            memory_pool,
+            consumer_name,
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_activated(&self) -> bool {
+        self.activated.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(super) fn next_worker_id(&self) -> usize {
+        self.next_worker_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Permute a flushed partial-state batch into 64 radix slices and merge
+    /// each non-empty slice directly into its lock-striped shared partition
+    /// table in worker-rotated order, dropping the temporary batch immediately.
+    pub(super) fn push_partial_batch(
+        &self,
+        partial_batch: RecordBatch,
+        hashes: &[u64],
+        worker_id: usize,
+        tx: &mpsc::Sender<RecordBatch>,
+    ) -> Result<()> {
+        if partial_batch.num_rows() == 0 || tx.is_closed() {
+            return Ok(());
+        }
+        self.activated.store(true, Ordering::Release);
+        let (perm, ranges) = radix_permute_indices(hashes, self.shift, self.radix_bits);
+        let permuted = take_record_batch(&partial_batch, &perm)?;
+        drop(partial_batch);
+
+        let num_parts = self.partitions.len();
+        let start = worker_id.wrapping_mul(17) % num_parts;
+        for i in 0..num_parts {
+            if tx.is_closed() {
+                return Ok(());
+            }
+            let p = (start + i) % num_parts;
+            let (offset, len) = ranges[p];
+            if len == 0 {
+                continue;
+            }
+            let mut guard = self.partitions[p].lock();
+            let table = match guard.as_mut() {
+                Some(table) => table,
+                None => {
+                    let res = MemoryConsumer::new(self.consumer_name)
+                        .with_can_spill(false)
+                        .register(&self.memory_pool);
+                    guard.insert(self.merger.new_table(res)?)
+                }
+            };
+            self.merger
+                .merge_partial_slice(table, &permuted, offset, len)?;
+        }
+        drop(permuted);
+        Ok(())
+    }
+
+    /// Parallel Phase-2 emit: all 64 partition tables are already deduplicated
+    /// and merged. Workers dynamically steal `0..64`, take ownership of each
+    /// table, emit through `result_operators` to `tx`, and immediately drop the
+    /// table + release its `MemoryReservation`.
+    pub(super) async fn emit_all(
+        self: Arc<Self>,
+        workers: usize,
+        batch_size: usize,
+        result_operators: ResultOpsRef,
+        tx: mpsc::Sender<RecordBatch>,
+        measurement: Option<Arc<RunMetrics>>,
+    ) -> Result<()> {
+        if tx.is_closed() {
+            self.clear_all();
+            return Ok(());
+        }
+        let num_parts = self.partitions.len();
+        let non_empty: usize = self
+            .partitions
+            .iter()
+            .filter(|p| p.lock().is_some())
+            .count();
+        if non_empty == 0 {
+            return Ok(());
+        }
+        let worker_count = workers.min(non_empty).max(1);
+        let next_part = Arc::new(AtomicUsize::new(0));
+        let mut tasks: JoinSet<Result<()>> = JoinSet::new();
+
+        for _ in 0..worker_count {
+            let shared = Arc::clone(&self);
+            let next_part = Arc::clone(&next_part);
+            let result_ops = result_operators.clone();
+            let tx = tx.clone();
+            let measurement = measurement.clone();
+            tasks.spawn(async move {
+                loop {
+                    if tx.is_closed() {
+                        return Ok(());
+                    }
+                    let p = next_part.fetch_add(1, Ordering::Relaxed);
+                    if p >= num_parts {
+                        return Ok(());
+                    }
+                    let Some(table) = shared.partitions[p].lock().take() else {
+                        continue;
+                    };
+                    if !shared.merger.table_is_empty(&table) {
+                        shared
+                            .merger
+                            .emit_table(
+                                table,
+                                result_ops.ops(),
+                                batch_size,
+                                &tx,
+                                measurement.as_deref(),
+                            )
+                            .await?;
+                    }
+                }
+            });
+        }
+
+        while let Some(res) = tasks.join_next().await {
+            match res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    abort_and_drain(&mut tasks).await;
+                    self.clear_all();
+                    return Err(err);
+                }
+                Err(err) if err.is_panic() => {
+                    abort_and_drain(&mut tasks).await;
+                    self.clear_all();
+                    std::panic::resume_unwind(err.into_panic())
+                }
+                Err(err) => {
+                    abort_and_drain(&mut tasks).await;
+                    self.clear_all();
+                    return Err(exec_datafusion_err!(
+                        "Morsel shared radix GROUP BY emit task failed: {err}"
+                    ));
+                }
+            }
+        }
+        self.clear_all();
+        Ok(())
+    }
+
+    pub(super) fn clear_all(&self) {
+        for slot in &self.partitions {
+            let _ = slot.lock().take();
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1097,6 +1292,19 @@ fn rows_equal_on_keys(
     true
 }
 
+fn compact_emitted_chunk(batch: &RecordBatch) -> Result<RecordBatch> {
+    let n = batch.num_rows();
+    if n == 0 || batch.num_columns() == 0 {
+        return Ok(batch.clone());
+    }
+    let Ok(n_u32) = u32::try_from(n) else {
+        return Ok(batch.clone());
+    };
+    let indices = UInt32Array::from_iter_values(0..n_u32);
+    let taken = take_record_batch(batch, &indices)?;
+    super::sort::gc_view_batch(&taken)
+}
+
 /// Helper for streaming finalized batches from a partition table through
 /// `result_operators` to `tx`.
 pub(super) async fn emit_finalized_batch(
@@ -1111,16 +1319,24 @@ pub(super) async fn emit_finalized_batch(
         return Ok(());
     }
     let chunk_size = batch_size.max(1);
+    if total_rows <= chunk_size {
+        let out = apply_operators(result_operators, batch)?;
+        if out.num_rows() > 0 {
+            let _ = if let Some(run) = measurement {
+                metrics::send(run, None, tx, out).await
+            } else {
+                tx.send(out).await.is_ok()
+            };
+        }
+        return Ok(());
+    }
     let mut offset = 0usize;
     while offset < total_rows && !tx.is_closed() {
         let len = (total_rows - offset).min(chunk_size);
-        let slice = if offset == 0 && len == total_rows {
-            batch.clone()
-        } else {
-            batch.slice(offset, len)
-        };
-        let out = apply_operators(result_operators, slice)?;
+        let slice = batch.slice(offset, len);
+        let mut out = apply_operators(result_operators, slice)?;
         if out.num_rows() > 0 {
+            out = compact_emitted_chunk(&out)?;
             let sent = if let Some(run) = measurement {
                 metrics::send(run, None, tx, out).await
             } else {
@@ -1232,5 +1448,241 @@ mod tests {
         );
         assert_eq!(reservation.size(), 0);
         assert_eq!(pool.reserved(), 0);
+    }
+
+    struct TestIntSumTable {
+        sums: std::collections::HashMap<i64, i64>,
+        reservation: MemoryReservation,
+    }
+
+    struct TestIntSumMerger {
+        schema: SchemaRef,
+    }
+
+    impl RadixGroupMerger for TestIntSumMerger {
+        type Table = TestIntSumTable;
+
+        fn partial_schema(&self) -> &SchemaRef {
+            &self.schema
+        }
+
+        fn num_group_cols(&self) -> usize {
+            1
+        }
+
+        fn new_table(&self, reservation: MemoryReservation) -> Result<Self::Table> {
+            Ok(TestIntSumTable {
+                sums: std::collections::HashMap::new(),
+                reservation,
+            })
+        }
+
+        fn merge_partial_batch(
+            &self,
+            table: &mut Self::Table,
+            batch: &RecordBatch,
+        ) -> Result<()> {
+            let ks = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let vs = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            for (&k, &v) in ks.values().iter().zip(vs.values().iter()) {
+                *table.sums.entry(k).or_insert(0) += v;
+            }
+            let bytes = table.sums.len().saturating_mul(32);
+            table.reservation.try_resize(bytes)?;
+            Ok(())
+        }
+
+        fn hash_partial_batch(
+            &self,
+            batch: &RecordBatch,
+            hashes: &mut Vec<u64>,
+        ) -> Result<()> {
+            hash_group_columns(&batch.columns()[..1], false, hashes)
+        }
+
+        fn table_is_empty(&self, table: &Self::Table) -> bool {
+            table.sums.is_empty()
+        }
+
+        fn emit_table<'a>(
+            &'a self,
+            table: Self::Table,
+            result_operators: &'a [Operator],
+            batch_size: usize,
+            tx: &'a mpsc::Sender<RecordBatch>,
+            measurement: Option<&'a RunMetrics>,
+        ) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+            Box::pin(async move {
+                let mut ks = Vec::with_capacity(table.sums.len());
+                let mut vs = Vec::with_capacity(table.sums.len());
+                for (k, v) in table.sums {
+                    ks.push(k);
+                    vs.push(v);
+                }
+                let batch = RecordBatch::try_new(
+                    Arc::clone(&self.schema),
+                    vec![
+                        Arc::new(Int64Array::from(ks)),
+                        Arc::new(Int64Array::from(vs)),
+                    ],
+                )?;
+                let res = table.reservation;
+                emit_finalized_batch(
+                    batch,
+                    result_operators,
+                    batch_size,
+                    tx,
+                    measurement,
+                )
+                .await?;
+                drop(res);
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_radix_agg_state_deduplicates_emits_cancels_and_ooms_cleanly()
+    -> Result<()> {
+        use datafusion_execution::memory_pool::GreedyMemoryPool;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let merger = Arc::new(TestIntSumMerger {
+            schema: Arc::clone(&schema),
+        });
+
+        // 1. Concurrent deduplication across 8 workers pushing overlapping keys
+        //    repeatedly; total deduplicated memory = 2048 * 32 = 64 KiB.
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(128 * 1024));
+        let shared = Arc::new(SharedRadixAggState::new(
+            Arc::clone(&merger),
+            Arc::clone(&pool),
+            "TestSharedRadix",
+        ));
+        assert!(!shared.is_activated());
+
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut push_tasks = JoinSet::new();
+        for w in 0..8usize {
+            let shared = Arc::clone(&shared);
+            let schema = Arc::clone(&schema);
+            let tx = tx.clone();
+            let wid = shared.next_worker_id();
+            assert_eq!(wid, w);
+            push_tasks.spawn(async move {
+                let mut hashes = Vec::new();
+                for _round in 0..10 {
+                    let ks: Vec<i64> = (0..2048i64).collect();
+                    let vs = vec![1i64; 2048];
+                    let batch = RecordBatch::try_new(
+                        Arc::clone(&schema),
+                        vec![
+                            Arc::new(Int64Array::from(ks)),
+                            Arc::new(Int64Array::from(vs)),
+                        ],
+                    )?;
+                    hash_group_columns(&batch.columns()[..1], false, &mut hashes)?;
+                    shared.push_partial_batch(batch, &hashes, wid, &tx)?;
+                }
+                Ok::<(), DataFusionError>(())
+            });
+        }
+        while let Some(res) = push_tasks.join_next().await {
+            res.unwrap()?;
+        }
+        assert!(shared.is_activated());
+        assert_eq!(pool.reserved(), 2048 * 32);
+
+        let emit_task = tokio::spawn(async move {
+            shared.emit_all(4, 128, ResultOpsRef::Empty, tx, None).await
+        });
+        let mut emitted = std::collections::HashMap::new();
+        while let Some(batch) = rx.recv().await {
+            let ks = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let vs = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            for (&k, &v) in ks.values().iter().zip(vs.values().iter()) {
+                assert!(emitted.insert(k, v).is_none(), "duplicate key {k}");
+            }
+        }
+        emit_task.await.unwrap()?;
+        assert_eq!(emitted.len(), 2048);
+        assert!(emitted.values().all(|&v| v == 80));
+        assert_eq!(pool.reserved(), 0);
+
+        // 2. Early cancel during emit releases 100% of remaining partitions.
+        let shared = Arc::new(SharedRadixAggState::new(
+            Arc::clone(&merger),
+            Arc::clone(&pool),
+            "TestSharedRadixCancel",
+        ));
+        let (tx, mut rx) = mpsc::channel(1);
+        let ks: Vec<i64> = (0..2048i64).collect();
+        let vs = vec![1i64; 2048];
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(ks)),
+                Arc::new(Int64Array::from(vs)),
+            ],
+        )?;
+        let mut hashes = Vec::new();
+        hash_group_columns(&batch.columns()[..1], false, &mut hashes)?;
+        shared.push_partial_batch(batch, &hashes, 0, &tx)?;
+        assert_eq!(pool.reserved(), 2048 * 32);
+        let emit_task = tokio::spawn(async move {
+            shared.emit_all(4, 64, ResultOpsRef::Empty, tx, None).await
+        });
+        // Receive just 1 batch and drop receiver to cancel.
+        let _ = rx.recv().await;
+        drop(rx);
+        emit_task.await.unwrap()?;
+        assert_eq!(pool.reserved(), 0);
+
+        // 3. Tight pool OOM returns clean ResourcesExhausted and releases 100% on drop.
+        let tiny_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4096));
+        {
+            let shared = Arc::new(SharedRadixAggState::new(
+                Arc::clone(&merger),
+                Arc::clone(&tiny_pool),
+                "TestSharedRadixOom",
+            ));
+            let (tx, _rx) = mpsc::channel(1);
+            let ks: Vec<i64> = (0..2048i64).collect();
+            let vs = vec![1i64; 2048];
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(ks)),
+                    Arc::new(Int64Array::from(vs)),
+                ],
+            )?;
+            let mut hashes = Vec::new();
+            hash_group_columns(&batch.columns()[..1], false, &mut hashes)?;
+            let err = shared
+                .push_partial_batch(batch, &hashes, 0, &tx)
+                .expect_err("expected ResourcesExhausted");
+            assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
+        }
+        assert_eq!(tiny_pool.reserved(), 0);
+        Ok(())
     }
 }

@@ -29,7 +29,8 @@ use super::hash_join::mix_u64;
 use super::metrics::{self, RunMetrics};
 use super::radix_agg::{
     NULL_GROUP_HASH, PREAGG_FLUSH_GROUPS, RADIX_TRANSITION_GROUPS, RadixFinalizeConfig,
-    RadixGroupMerger, RadixPartitionStore, ResultOpsRef, finalize_and_emit_radix,
+    RadixGroupMerger, RadixPartitionStore, ResultOpsRef, SharedRadixAggState,
+    finalize_and_emit_radix,
 };
 use super::spill::SpillContext;
 use super::{Operator, apply_operators, filter_batch};
@@ -890,11 +891,16 @@ impl GroupCountMapKind {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct SharedGroupCountRadix(Arc<SharedRadixAggState<GroupCountRadixMerger>>);
+
 pub(super) struct GroupCountState {
     map: GroupCountMapKind,
     key_type: IntKeyType,
     partial_schema: SchemaRef,
     radix: Option<RadixPartitionStore>,
+    shared_radix: Option<SharedGroupCountRadix>,
+    worker_id: usize,
     spill: Option<SpillContext>,
 }
 
@@ -914,8 +920,38 @@ impl GroupCountState {
             key_type,
             partial_schema: group_count_partial_schema(key_type),
             radix: None,
+            shared_radix: None,
+            worker_id: 0,
             spill,
         }
+    }
+
+    pub(super) fn new_with_shared_radix(
+        key_type: IntKeyType,
+        reservation: MemoryReservation,
+        shared_radix: SharedGroupCountRadix,
+    ) -> Self {
+        let worker_id = shared_radix.0.next_worker_id();
+        Self {
+            map: GroupCountMapKind::new(key_type, reservation),
+            key_type,
+            partial_schema: group_count_partial_schema(key_type),
+            radix: None,
+            shared_radix: Some(shared_radix),
+            worker_id,
+            spill: None,
+        }
+    }
+
+    pub(super) fn shared_radix(&self) -> Option<SharedGroupCountRadix> {
+        self.shared_radix.clone()
+    }
+
+    #[inline]
+    fn is_shared_radix_active(&self) -> bool {
+        self.shared_radix
+            .as_ref()
+            .is_some_and(|s| s.0.is_activated())
     }
 
     pub(super) fn in_memory_len(&self) -> usize {
@@ -1085,6 +1121,11 @@ impl GroupCountState {
             return Ok(());
         }
         let (partial, hashes) = self.map.drain_to_partial_batch(&self.partial_schema)?;
+        if let Some(shared) = &self.shared_radix {
+            return shared
+                .0
+                .push_partial_batch(partial, &hashes, self.worker_id, tx);
+        }
         let radix = self
             .radix
             .get_or_insert_with(RadixPartitionStore::new_default);
@@ -1095,7 +1136,8 @@ impl GroupCountState {
 
     fn maybe_flush_preagg(&mut self, tx: &mpsc::Sender<RecordBatch>) -> Result<()> {
         let len = self.map.len();
-        let should_flush = if self.radix.is_some() {
+        let in_radix = self.radix.is_some() || self.is_shared_radix_active();
+        let should_flush = if in_radix {
             len >= PREAGG_FLUSH_GROUPS
         } else {
             len >= RADIX_TRANSITION_GROUPS
@@ -1166,8 +1208,27 @@ impl GroupCountState {
                 drop(probe);
                 self.spill_on_oom(tx)?;
             }
+        } else if self.is_shared_radix_active() && self.map.tracked_bytes() >= 64 * 1024 {
+            let est_bytes = est_rows.saturating_mul(24);
+            let probe = self.map.reservation().new_empty();
+            if probe.try_grow(est_bytes).is_err() {
+                drop(probe);
+                self.flush_map_to_radix(tx)?;
+            }
         }
         Ok(())
+    }
+
+    fn handle_oom_sync(&mut self, tx: &mpsc::Sender<RecordBatch>) -> Result<()> {
+        if self.spill.is_some() {
+            self.spill_on_oom(tx)
+        } else if self.shared_radix.is_some() {
+            self.flush_map_to_radix(tx)
+        } else {
+            Err(DataFusionError::ResourcesExhausted(
+                "GroupCount spilling is disabled".into(),
+            ))
+        }
     }
 
     fn add_column_unchecked(&mut self, array: &ArrayRef) -> Result<()> {
@@ -1207,7 +1268,7 @@ impl GroupCountState {
         if array.is_empty() {
             return Ok(());
         }
-        if self.spill.is_none() {
+        if self.spill.is_none() && self.shared_radix.is_none() {
             self.add_column(array)?;
             return self.maybe_flush_preagg(tx);
         }
@@ -1215,7 +1276,7 @@ impl GroupCountState {
         self.add_column_unchecked(array)?;
         if let Err(err) = self.map.sync_reservation() {
             if matches!(err, DataFusionError::ResourcesExhausted(_)) {
-                self.spill_on_oom(tx)?;
+                self.handle_oom_sync(tx)?;
                 return Ok(());
             }
             return Err(err);
@@ -1397,7 +1458,7 @@ impl GroupCountState {
         if view.is_empty() {
             return Ok(());
         }
-        if self.spill.is_none() {
+        if self.spill.is_none() && self.shared_radix.is_none() {
             self.add_view(view, key_index)?;
             return self.maybe_flush_preagg(tx);
         }
@@ -1405,7 +1466,7 @@ impl GroupCountState {
         self.add_view_unchecked(view, key_index)?;
         if let Err(err) = self.map.sync_reservation() {
             if matches!(err, DataFusionError::ResourcesExhausted(_)) {
-                self.spill_on_oom(tx)?;
+                self.handle_oom_sync(tx)?;
                 return Ok(());
             }
             return Err(err);
@@ -1482,7 +1543,7 @@ impl GroupCountState {
         key_index: usize,
         tx: &mpsc::Sender<RecordBatch>,
     ) -> Result<()> {
-        if self.spill.is_none() {
+        if self.spill.is_none() && self.shared_radix.is_none() {
             self.add_filtered_batch(batch, predicate, key_index)?;
             return self.maybe_flush_preagg(tx);
         }
@@ -1539,7 +1600,7 @@ impl GroupCountState {
                     }
                     if let Err(err) = self.map.sync_reservation() {
                         if matches!(err, DataFusionError::ResourcesExhausted(_)) {
-                            self.spill_on_oom(tx)?;
+                            self.handle_oom_sync(tx)?;
                             return Ok(());
                         }
                         return Err(err);
@@ -1561,26 +1622,12 @@ impl GroupCountState {
         mut other: Self,
         tx: &mpsc::Sender<RecordBatch>,
     ) -> Result<bool> {
-        if self.radix.is_some() || other.radix.is_some() {
-            self.flush_map_to_radix(tx)?;
-            other.flush_map_to_radix(tx)?;
-            if tx.is_closed() {
-                return Ok(false);
-            }
-            if let Some(other_radix) = other.radix.take() {
-                let radix = self
-                    .radix
-                    .get_or_insert_with(RadixPartitionStore::new_default);
-                let transferred = other.map.reservation().free();
-                self.map.reservation().grow(transferred);
-                radix.combine_from(other_radix);
-            }
-            return Ok(true);
-        }
-
-        // Low-cardinality fast path (`R = 0`): merge directly in memory unless
-        // combined cardinality crosses threshold or OOM triggers radix spill.
-        if self.map.len().saturating_add(other.map.len()) >= RADIX_TRANSITION_GROUPS {
+        if self.radix.is_some()
+            || other.radix.is_some()
+            || self.is_shared_radix_active()
+            || other.is_shared_radix_active()
+            || self.map.len().saturating_add(other.map.len()) >= RADIX_TRANSITION_GROUPS
+        {
             self.flush_map_to_radix(tx)?;
             other.flush_map_to_radix(tx)?;
             if tx.is_closed() {
@@ -1743,6 +1790,30 @@ impl GroupCountSink {
         GroupCountState::new_with_spill(self.key_type, reservation, spill)
     }
 
+    pub(super) fn new_shared_radix(
+        &self,
+        memory_pool: &Arc<dyn MemoryPool>,
+    ) -> SharedGroupCountRadix {
+        let merger = Arc::new(GroupCountRadixMerger {
+            schema: Arc::clone(&self.schema),
+            partial_schema: self.partial_schema(),
+            key_type: self.key_type,
+        });
+        SharedGroupCountRadix(Arc::new(SharedRadixAggState::new(
+            merger,
+            Arc::clone(memory_pool),
+            "MorselGroupCountSharedRadix",
+        )))
+    }
+
+    pub(super) fn new_state_with_shared_radix(
+        &self,
+        reservation: MemoryReservation,
+        shared_radix: SharedGroupCountRadix,
+    ) -> GroupCountState {
+        GroupCountState::new_with_shared_radix(self.key_type, reservation, shared_radix)
+    }
+
     pub(super) fn finalize(&self, combined: GroupCountState) -> FinalizedGroupCounts {
         FinalizedGroupCounts {
             schema: Arc::clone(&self.schema),
@@ -1770,6 +1841,15 @@ impl FinalizedGroupCounts {
         tx: mpsc::Sender<RecordBatch>,
         measurement: Option<Arc<RunMetrics>>,
     ) -> Result<()> {
+        if self.state.is_shared_radix_active() {
+            self.state.flush_map_to_radix(&tx)?;
+            let shared = self.state.shared_radix.take().expect("shared radix");
+            drop(self.state);
+            return shared
+                .0
+                .emit_all(workers, batch_size, result_operators, tx, measurement)
+                .await;
+        }
         if self.state.radix.is_some() {
             self.state.flush_map_to_radix(&tx)?;
             let store = self.state.radix.take().expect("radix store");
