@@ -26,6 +26,7 @@ use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion::execution::memory_pool::{
     GreedyMemoryPool, MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
+    UnboundedMemoryPool,
 };
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::logical_expr::{
@@ -4259,6 +4260,11 @@ async fn high_cardinality_non_spilling_shared_radix_deduplication_and_bounds()
             0,
             "{label}: spilling must be disabled"
         );
+        assert_eq!(
+            metric(plan.as_ref(), "shared_radix_activations"),
+            1,
+            "{label}: expected lazy SharedRadixAggState activation under tight budget"
+        );
         assert!(
             pool.peak_reserved() <= budget,
             "{label}: peak reserved {} exceeded budget {}",
@@ -4514,6 +4520,336 @@ async fn shared_radix_emit_preserves_reservation_and_compacts_chunks_on_blocked_
         );
         assert_eq!(emitted, DISTINCT_KEYS, "{label}");
         assert_eq!(pool_last.reserved(), 0, "{label}: leaked after final drain");
+    }
+
+    Ok(())
+}
+
+/// Wrapper around [`GreedyMemoryPool`] that reports [`MemoryLimit::Unknown`],
+/// forcing purely reactive `ResourcesExhausted` activation (disabling any
+/// finite-limit proactive high-water threshold) while still enforcing the exact
+/// byte budget.
+#[derive(Debug)]
+struct UnknownLimitGreedyPool {
+    inner: PeakTrackingGreedyPool,
+}
+
+impl UnknownLimitGreedyPool {
+    fn new(limit: usize) -> Self {
+        Self {
+            inner: PeakTrackingGreedyPool::new(limit),
+        }
+    }
+
+    fn peak_reserved(&self) -> usize {
+        self.inner.peak_reserved()
+    }
+}
+
+impl std::fmt::Display for UnknownLimitGreedyPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "UnknownLimitGreedyPool({})", self.inner)
+    }
+}
+
+impl MemoryPool for UnknownLimitGreedyPool {
+    fn name(&self) -> &str {
+        "UnknownLimitGreedyPool"
+    }
+
+    fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+        self.inner.grow(reservation, additional);
+    }
+
+    fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
+        self.inner.shrink(reservation, shrink);
+    }
+
+    fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> Result<()> {
+        self.inner.try_grow(reservation, additional)
+    }
+
+    fn reserved(&self) -> usize {
+        self.inner.reserved()
+    }
+
+    fn memory_limit(&self) -> MemoryLimit {
+        MemoryLimit::Unknown
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_radix_stays_inactive_when_in_ram_and_activates_lazily_on_pressure()
+-> Result<()> {
+    // 25,000 distinct ~100-byte strings and int64 keys repeated across 16 rounds
+    // (400,000 rows, ~40 MiB raw string payload, > RADIX_TRANSITION_GROUPS so
+    // high-cardinality radix partitioning is guaranteed to engage).
+    const DISTINCT_KEYS: usize = 25_000;
+    const ROUNDS: usize = 16;
+    const WORKERS: usize = 4;
+    const BATCH_ROWS: usize = 4_096;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k_int", DataType::Int64, false),
+        Field::new("s_view", DataType::Utf8View, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+
+    let distinct_strings: Vec<String> = (0..DISTINCT_KEYS)
+        .map(|k| {
+            format!(
+                "https://example.clickbench.invalid/lazy/{:04}/item/{:08}/padding-to-100-bytes-abcdefghijklm",
+                k % 1000,
+                k
+            )
+        })
+        .collect();
+
+    let mut partitions: Vec<Vec<RecordBatch>> = vec![Vec::new(); WORKERS];
+    for round in 0..ROUNDS {
+        let mut cursor = 0usize;
+        while cursor < DISTINCT_KEYS {
+            let len = (DISTINCT_KEYS - cursor).min(BATCH_ROWS);
+            let mut k_int = Vec::with_capacity(len);
+            let mut s_vals = Vec::with_capacity(len);
+            let mut v_vals = Vec::with_capacity(len);
+            for offset in 0..len {
+                let raw_k = cursor + offset;
+                let k = if raw_k.is_multiple_of(1000) && (raw_k / 1000) < 20 {
+                    raw_k / 1000
+                } else {
+                    raw_k
+                };
+                k_int.push(k as i64);
+                s_vals.push(distinct_strings[k].as_str());
+                v_vals.push(((round + k) % 100) as i64);
+            }
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(k_int)),
+                    Arc::new(StringViewArray::from(s_vals)),
+                    Arc::new(Int64Array::from(v_vals)),
+                ],
+            )?;
+            partitions[round % WORKERS].push(batch);
+            cursor += len;
+        }
+    }
+    let table = Arc::new(MemTable::try_new(Arc::clone(&schema), partitions)?);
+
+    // Reference execution with morsel_mode = 'off'.
+    let mut stock_cfg = SessionConfig::new()
+        .with_target_partitions(WORKERS)
+        .with_batch_size(BATCH_ROWS);
+    stock_cfg.options_mut().execution.morsel_mode = datafusion::config::MorselMode::Off;
+    let stock_ctx = SessionContext::new_with_config(stock_cfg);
+    stock_ctx.register_table("t", Arc::clone(&table) as _)?;
+
+    let make_non_spilling_morsel_ctx =
+        |pool: Arc<dyn MemoryPool>, tbl: Arc<MemTable>| -> Result<SessionContext> {
+            let runtime = RuntimeEnvBuilder::new()
+                .with_memory_pool(pool)
+                .with_disk_manager_builder(
+                    DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
+                )
+                .build_arc()?;
+            let mut cfg = SessionConfig::new()
+                .with_target_partitions(WORKERS)
+                .with_batch_size(BATCH_ROWS);
+            cfg.options_mut().execution.morsel_mode =
+                datafusion::config::MorselMode::Required;
+            let state = SessionStateBuilder::new_with_default_features()
+                .with_config(cfg)
+                .with_runtime_env(runtime)
+                .with_query_planner(Arc::new(MorselQueryPlanner::new(
+                    NonZeroUsize::new(WORKERS).unwrap(),
+                )))
+                .build();
+            let ctx = SessionContext::new_with_state(state);
+            ctx.register_table("t", tbl)?;
+            Ok(ctx)
+        };
+
+    let queries: &[(&str, &str, usize)] = &[
+        (
+            "grouped_utf8view",
+            "SELECT s_view, COUNT(*) AS c FROM t GROUP BY s_view ORDER BY c DESC, s_view ASC LIMIT 10",
+            18 * 1024 * 1024,
+        ),
+        (
+            "group_count_int64",
+            "SELECT k_int, COUNT(*) AS c FROM t GROUP BY k_int ORDER BY c DESC, k_int ASC LIMIT 10",
+            5 * 1024 * 1024,
+        ),
+        (
+            "direct_grouped_int64_sum",
+            "SELECT k_int, COUNT(*) AS c, SUM(v) AS sv FROM t GROUP BY k_int ORDER BY c DESC, k_int ASC LIMIT 10",
+            6 * 1024 * 1024,
+        ),
+    ];
+
+    for &(label, sql, tight_budget) in queries {
+        let expected = stock_ctx.sql(sql).await?.collect().await?;
+
+        // 1. UnboundedMemoryPool (spill disabled): MUST stay 100% lock-free
+        //    (SharedRadixAggState never activated).
+        let unbounded: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let ctx =
+            make_non_spilling_morsel_ctx(Arc::clone(&unbounded), Arc::clone(&table))?;
+        let plan = physical(&ctx, sql).await?;
+        assert_eq!(plan.name(), "MorselExec", "{label}/unbounded");
+        let actual = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+        assert_eq!(
+            metric(plan.as_ref(), "shared_radix_activations"),
+            0,
+            "{label}/unbounded: SharedRadixAggState must not activate on UnboundedMemoryPool"
+        );
+        assert_eq!(
+            sorted_rows(&expected)?,
+            sorted_rows(&actual)?,
+            "{label}/unbounded"
+        );
+
+        // 2. Generous finite GreedyMemoryPool (256 MiB, spill disabled):
+        //    mem_chunks fit comfortably, so SharedRadixAggState MUST stay inactive.
+        let generous = Arc::new(PeakTrackingGreedyPool::new(256 * 1024 * 1024));
+        let ctx =
+            make_non_spilling_morsel_ctx(Arc::clone(&generous) as _, Arc::clone(&table))?;
+        let plan = physical(&ctx, sql).await?;
+        let actual = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+        assert_eq!(
+            metric(plan.as_ref(), "shared_radix_activations"),
+            0,
+            "{label}/generous: SharedRadixAggState must not activate when mem_chunks fit comfortably"
+        );
+        assert_eq!(generous.reserved(), 0, "{label}/generous: leaked memory");
+        assert_eq!(
+            sorted_rows(&expected)?,
+            sorted_rows(&actual)?,
+            "{label}/generous"
+        );
+
+        // 3. Tight finite GreedyMemoryPool (spill disabled): MUST lazily
+        //    activate SharedRadixAggState, drain mem_chunks cleanly, and stay
+        //    within budget.
+        let tight = Arc::new(PeakTrackingGreedyPool::new(tight_budget));
+        let ctx =
+            make_non_spilling_morsel_ctx(Arc::clone(&tight) as _, Arc::clone(&table))?;
+        let plan = physical(&ctx, sql).await?;
+        let actual = collect(Arc::clone(&plan), ctx.task_ctx())
+            .await
+            .unwrap_or_else(|e| panic!("{label}/tight failed: {e}"));
+        assert_eq!(
+            metric(plan.as_ref(), "shared_radix_activations"),
+            1,
+            "{label}/tight: expected lazy SharedRadixAggState activation"
+        );
+        assert!(
+            tight.peak_reserved() <= tight_budget,
+            "{label}/tight: peak {} exceeded budget {}",
+            tight.peak_reserved(),
+            tight_budget
+        );
+        assert_eq!(tight.reserved(), 0, "{label}/tight: leaked memory");
+        assert_eq!(
+            sorted_rows(&expected)?,
+            sorted_rows(&actual)?,
+            "{label}/tight"
+        );
+
+        // 4. Unknown-limit bounded pool (MemoryLimit::Unknown, spill disabled):
+        //    disables proactive high-water threshold so transition happens ONLY
+        //    reactively on ResourcesExhausted when mem_chunks are already populated
+        //    up to the ceiling. Must not spuriously OOM during transition!
+        let reactive = Arc::new(UnknownLimitGreedyPool::new(tight_budget));
+        let ctx =
+            make_non_spilling_morsel_ctx(Arc::clone(&reactive) as _, Arc::clone(&table))?;
+        let plan = physical(&ctx, sql).await?;
+        let actual = collect(Arc::clone(&plan), ctx.task_ctx())
+            .await
+            .unwrap_or_else(|e| panic!("{label}/reactive failed: {e}"));
+        assert_eq!(
+            metric(plan.as_ref(), "shared_radix_activations"),
+            1,
+            "{label}/reactive: expected reactive SharedRadixAggState activation on OOM"
+        );
+        assert!(
+            reactive.peak_reserved() <= tight_budget,
+            "{label}/reactive: peak {} exceeded budget {}",
+            reactive.peak_reserved(),
+            tight_budget
+        );
+        assert_eq!(reactive.reserved(), 0, "{label}/reactive: leaked memory");
+        assert_eq!(
+            sorted_rows(&expected)?,
+            sorted_rows(&actual)?,
+            "{label}/reactive"
+        );
+    }
+
+    // 5. Skewed partitions: 3 small partitions finish early (populating
+    //    `combined.radix` in the coordinator) before partition 0 builds enough
+    //    pressure to activate SharedRadixAggState. The coordinator must wake up
+    //    and drain `combined.radix` promptly so partition 0 does not OOM.
+    {
+        let mut skewed_parts: Vec<Vec<RecordBatch>> = vec![Vec::new(); WORKERS];
+        for round in 0..ROUNDS {
+            let target_part = if round < 3 { round + 1 } else { 0 };
+            let mut cursor = 0usize;
+            while cursor < DISTINCT_KEYS {
+                let len = (DISTINCT_KEYS - cursor).min(BATCH_ROWS);
+                let mut k_int = Vec::with_capacity(len);
+                let mut s_vals = Vec::with_capacity(len);
+                let mut v_vals = Vec::with_capacity(len);
+                for offset in 0..len {
+                    let k = cursor + offset;
+                    k_int.push(k as i64);
+                    s_vals.push(distinct_strings[k].as_str());
+                    v_vals.push(((round + k) % 100) as i64);
+                }
+                let batch = RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int64Array::from(k_int)),
+                        Arc::new(StringViewArray::from(s_vals)),
+                        Arc::new(Int64Array::from(v_vals)),
+                    ],
+                )?;
+                skewed_parts[target_part].push(batch);
+                cursor += len;
+            }
+        }
+        let skewed_table =
+            Arc::new(MemTable::try_new(Arc::clone(&schema), skewed_parts)?);
+        let sql = "SELECT s_view, COUNT(*) AS c FROM t GROUP BY s_view ORDER BY c DESC, s_view ASC LIMIT 10";
+        let expected_skew = {
+            let mut cfg = SessionConfig::new()
+                .with_target_partitions(WORKERS)
+                .with_batch_size(BATCH_ROWS);
+            cfg.options_mut().execution.morsel_mode = datafusion::config::MorselMode::Off;
+            let ctx = SessionContext::new_with_config(cfg);
+            ctx.register_table("t", Arc::clone(&skewed_table) as _)?;
+            ctx.sql(sql).await?.collect().await?
+        };
+        const SKEW_BUDGET: usize = 18 * 1024 * 1024;
+        let skew_pool = Arc::new(PeakTrackingGreedyPool::new(SKEW_BUDGET));
+        let ctx =
+            make_non_spilling_morsel_ctx(Arc::clone(&skew_pool) as _, skewed_table)?;
+        let plan = physical(&ctx, sql).await?;
+        let actual = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+        assert_eq!(
+            metric(plan.as_ref(), "shared_radix_activations"),
+            1,
+            "skewed: expected lazy SharedRadixAggState activation"
+        );
+        assert!(skew_pool.peak_reserved() <= SKEW_BUDGET);
+        assert_eq!(skew_pool.reserved(), 0, "skewed: leaked memory");
+        assert_eq!(
+            sorted_rows(&expected_skew)?,
+            sorted_rows(&actual)?,
+            "skewed"
+        );
     }
 
     Ok(())
