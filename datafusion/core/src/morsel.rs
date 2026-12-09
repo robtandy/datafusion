@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use arrow::array::{BooleanArray, RecordBatch, UInt32Array};
 use arrow::compute::{filter_record_batch, take_record_batch};
@@ -23,7 +23,7 @@ use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::utils::memory::get_record_batch_memory_size;
 use datafusion_common::{Result, exec_datafusion_err, internal_err, plan_err};
 use datafusion_common_runtime::{JoinSet, SpawnedTask};
-use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use datafusion_execution::memory_pool::{MemoryConsumer, MemoryLimit, MemoryReservation};
 use datafusion_execution::spill_file::SpillFile;
 use datafusion_execution::{SendableRecordBatchStream, TaskContext};
 use datafusion_expr::{Expr, LogicalPlan, Operator as ExprOperator};
@@ -1920,6 +1920,20 @@ async fn cancel_union_runner(runner: &mut Option<UnionRunner>) {
     if let Some(r) = runner.as_mut() {
         r.cancel_and_drain().await;
     }
+}
+
+async fn wait_shared_radix_activated(notify: &Option<(Arc<AtomicBool>, Arc<Notify>)>) {
+    let Some((activated, notify)) = notify else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    let notified = notify.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    if activated.load(Ordering::Acquire) {
+        return;
+    }
+    notified.await;
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -3854,13 +3868,13 @@ impl Pipeline {
             let res = MemoryConsumer::new("MorselAggregate")
                 .with_can_spill(targets.sink_spill.is_some())
                 .register(context.memory_pool());
-            if targets.sink_spill.is_none() {
-                let shared = targets
-                    .combined_agg
-                    .as_deref()
-                    .and_then(|o| o.as_ref())
-                    .and_then(AggregateState::shared_radix);
-                Some(WorkerSinkMemory::SharedAggregateRadix(res, shared))
+            if let Some(shared) = targets
+                .combined_agg
+                .as_deref()
+                .and_then(|o| o.as_ref())
+                .and_then(AggregateState::shared_radix)
+            {
+                Some(WorkerSinkMemory::SharedAggregateRadix(res, Some(shared)))
             } else {
                 Some(WorkerSinkMemory::SpillableReservation(
                     res,
@@ -6196,12 +6210,14 @@ impl Pipeline {
             }
             _ => None,
         };
+        let enable_lazy_shared_radix = sink_spill.is_none()
+            && !matches!(context.memory_pool().memory_limit(), MemoryLimit::Infinite);
         let mut combined_group = match &self.sink {
             Sink::GroupCount { sink, .. } => {
                 let res = MemoryConsumer::new("MorselGroupCount")
                     .with_can_spill(sink_spill.is_some())
                     .register(context.memory_pool());
-                if sink_spill.is_none() {
+                if enable_lazy_shared_radix {
                     let shared = sink.new_shared_radix(context.memory_pool());
                     Some(sink.new_state_with_shared_radix(res, shared))
                 } else {
@@ -6215,7 +6231,7 @@ impl Pipeline {
                 let res = MemoryConsumer::new("MorselAggregate")
                     .with_can_spill(sink_spill.is_some())
                     .register(context.memory_pool());
-                if sink_spill.is_none() {
+                if enable_lazy_shared_radix {
                     let shared = sink.new_shared_radix(context.memory_pool());
                     Some(sink.new_state_with_shared_radix(res, shared)?)
                 } else {
@@ -6376,10 +6392,10 @@ impl Pipeline {
                     let res = MemoryConsumer::new("MorselAggregate")
                         .with_can_spill(sink_spill.is_some())
                         .register(context.memory_pool());
-                    if sink_spill.is_none() {
+                    if let Some(shared) = &shared_agg_radix {
                         Some(WorkerSinkMemory::SharedAggregateRadix(
                             res,
-                            shared_agg_radix.clone(),
+                            Some(shared.clone()),
                         ))
                     } else {
                         Some(WorkerSinkMemory::SpillableReservation(
@@ -6641,6 +6657,15 @@ impl Pipeline {
             }
             drop(shared_group_radix);
             drop(shared_agg_radix);
+            let combined_shared_radix_notify: Option<(Arc<AtomicBool>, Arc<Notify>)> =
+                combined_group
+                    .as_ref()
+                    .and_then(GroupCountState::shared_radix_notify)
+                    .or_else(|| {
+                        combined_agg
+                            .as_ref()
+                            .and_then(AggregateState::shared_radix_notify)
+                    });
             loop {
                 let result = tokio::select! {
                     biased;
@@ -6675,6 +6700,39 @@ impl Pipeline {
                         drop(shared_sort_memory);
                         drop(finalized_tables);
                         return Ok(());
+                    }
+                    _ = wait_shared_radix_activated(&combined_shared_radix_notify),
+                        if combined_group
+                            .as_ref()
+                            .is_some_and(GroupCountState::has_undrained_radix_with_shared)
+                            || combined_agg
+                                .as_ref()
+                                .is_some_and(AggregateState::has_undrained_radix_with_shared) =>
+                    {
+                        let drain_res = if let Some(combined) = combined_group.as_mut() {
+                            combined.drain_radix_if_shared_active(&cancel_tx)
+                        } else if let Some(combined) = combined_agg.as_mut() {
+                            combined.drain_radix_if_shared_active(&cancel_tx)
+                        } else {
+                            Ok(())
+                        };
+                        if let Err(err) = drain_res {
+                            if let Some(n) = &union_stop_notify {
+                                n.notify_waiters();
+                            }
+                            drop(combined_group);
+                            drop(combined_agg);
+                            drop(combined_window);
+                            drop(combined_limited_agg);
+                            drop(sorted_runs);
+                            abort_and_drain(&mut tasks).await;
+                            cancel_union_runner(&mut union_runner).await;
+                            drop(sink_reservation);
+                            drop(shared_sort_memory);
+                            drop(finalized_tables);
+                            return Err(err);
+                        }
+                        continue;
                     }
                     branch_res = next_union_branch_result(&mut union_runner) => {
                         match branch_res {
@@ -7167,10 +7225,11 @@ impl Pipeline {
                         && let Some(combined) = combined_group.take()
                     {
                         let finalized = sink.finalize(combined);
+                        let shared_radix_flag = finalized.shared_radix_activated_flag();
                         MetricBuilder::new(metrics)
                             .counter("group_count_finalizations", 0)
                             .add(1);
-                        if post_sort.is_some() {
+                        let emit_res = if post_sort.is_some() {
                             self.run_post_sort_stage(
                                 FinalizedAggOutput::GroupCount(Box::new(finalized)),
                                 output.batch_size,
@@ -7179,7 +7238,7 @@ impl Pipeline {
                                 tx,
                                 measurement,
                             )
-                            .await?;
+                            .await
                         } else {
                             finalized
                                 .emit(
@@ -7190,8 +7249,17 @@ impl Pipeline {
                                     tx,
                                     measurement.cloned(),
                                 )
-                                .await?;
+                                .await
+                        };
+                        if shared_radix_flag
+                            .as_ref()
+                            .is_some_and(|f| f.load(Ordering::Acquire))
+                        {
+                            MetricBuilder::new(metrics)
+                                .counter("shared_radix_activations", 0)
+                                .add(1);
                         }
+                        emit_res?;
                     }
                 }
             }
@@ -7208,10 +7276,11 @@ impl Pipeline {
                         && let Some(combined) = combined_agg.take()
                     {
                         let finalized = sink.finalize(combined);
+                        let shared_radix_flag = finalized.shared_radix_activated_flag();
                         MetricBuilder::new(metrics)
                             .counter("aggregate_finalizations", 0)
                             .add(1);
-                        if post_sort.is_some() {
+                        let emit_res = if post_sort.is_some() {
                             self.run_post_sort_stage(
                                 FinalizedAggOutput::Aggregate(Box::new(finalized)),
                                 output.batch_size,
@@ -7220,7 +7289,7 @@ impl Pipeline {
                                 tx,
                                 measurement,
                             )
-                            .await?;
+                            .await
                         } else {
                             finalized
                                 .emit(
@@ -7231,8 +7300,17 @@ impl Pipeline {
                                     tx,
                                     measurement.cloned(),
                                 )
-                                .await?;
+                                .await
+                        };
+                        if shared_radix_flag
+                            .as_ref()
+                            .is_some_and(|f| f.load(Ordering::Acquire))
+                        {
+                            MetricBuilder::new(metrics)
+                                .counter("shared_radix_activations", 0)
+                                .add(1);
                         }
+                        emit_res?;
                     }
                 }
             }

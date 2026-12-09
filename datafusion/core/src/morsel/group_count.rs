@@ -4,6 +4,7 @@
 
 use std::hash::Hash;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use arrow::array::types::{
     Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type,
@@ -21,16 +22,16 @@ use datafusion_execution::memory_pool::{MemoryPool, MemoryReservation};
 use datafusion_expr::logical_plan::Aggregate;
 use datafusion_expr::{ColumnarValue, Expr};
 use datafusion_physical_expr::PhysicalExpr;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 use super::batch::{BatchView, Selection};
 use super::count::count_overflow;
 use super::hash_join::mix_u64;
 use super::metrics::{self, RunMetrics};
 use super::radix_agg::{
-    NULL_GROUP_HASH, PREAGG_FLUSH_GROUPS, RADIX_TRANSITION_GROUPS, RadixFinalizeConfig,
-    RadixGroupMerger, RadixPartitionStore, ResultOpsRef, SharedRadixAggState,
-    finalize_and_emit_radix,
+    NULL_GROUP_HASH, PREAGG_FLUSH_GROUPS, PushPartialOutcome, RADIX_TRANSITION_GROUPS,
+    RadixFinalizeConfig, RadixGroupMerger, RadixPartitionStore, ResultOpsRef,
+    SharedRadixAggState, SharedRadixWorkerTicket, finalize_and_emit_radix,
 };
 use super::spill::SpillContext;
 use super::{Operator, apply_operators, filter_batch};
@@ -899,6 +900,7 @@ pub(super) struct GroupCountState {
     key_type: IntKeyType,
     partial_schema: SchemaRef,
     radix: Option<RadixPartitionStore>,
+    radix_ticket: Option<SharedRadixWorkerTicket>,
     shared_radix: Option<SharedGroupCountRadix>,
     worker_id: usize,
     spill: Option<SpillContext>,
@@ -920,6 +922,7 @@ impl GroupCountState {
             key_type,
             partial_schema: group_count_partial_schema(key_type),
             radix: None,
+            radix_ticket: None,
             shared_radix: None,
             worker_id: 0,
             spill,
@@ -937,6 +940,7 @@ impl GroupCountState {
             key_type,
             partial_schema: group_count_partial_schema(key_type),
             radix: None,
+            radix_ticket: None,
             shared_radix: Some(shared_radix),
             worker_id,
             spill: None,
@@ -945,6 +949,24 @@ impl GroupCountState {
 
     pub(super) fn shared_radix(&self) -> Option<SharedGroupCountRadix> {
         self.shared_radix.clone()
+    }
+
+    pub(super) fn has_undrained_radix_with_shared(&self) -> bool {
+        self.radix.is_some() && self.shared_radix.is_some()
+    }
+
+    pub(super) fn shared_radix_notify(&self) -> Option<(Arc<AtomicBool>, Arc<Notify>)> {
+        self.shared_radix.as_ref().map(|s| s.0.activated_notify())
+    }
+
+    pub(super) fn drain_radix_if_shared_active(
+        &mut self,
+        tx: &mpsc::Sender<RecordBatch>,
+    ) -> Result<()> {
+        if self.is_shared_radix_active() {
+            self.drain_radix_to_shared(tx)?;
+        }
+        Ok(())
     }
 
     #[inline]
@@ -1116,22 +1138,111 @@ impl GroupCountState {
         .await
     }
 
+    fn drain_radix_to_shared(&mut self, tx: &mpsc::Sender<RecordBatch>) -> Result<()> {
+        let Some(store) = self.radix.take() else {
+            self.radix_ticket = None;
+            return Ok(());
+        };
+        let Some(shared) = &self.shared_radix else {
+            self.radix = Some(store);
+            return Ok(());
+        };
+        self.radix_ticket = None;
+        let extra = self.map.tracked_bytes();
+        let res = self.map.reservation();
+        shared
+            .0
+            .drain_radix_store(store, extra, res, self.worker_id, tx)
+    }
+
+    fn activate_and_flush_to_shared_radix(
+        &mut self,
+        tx: &mpsc::Sender<RecordBatch>,
+    ) -> Result<()> {
+        let Some(shared) = self.shared_radix.clone() else {
+            return Err(DataFusionError::ResourcesExhausted(
+                "GroupCount spilling is disabled".into(),
+            ));
+        };
+        self.radix_ticket = None;
+        shared.0.activate();
+
+        // Drain the L2 map first so its reservation is released before draining
+        // `self.radix` and pushing into `shared`.
+        let pending = if !self.map.is_empty() {
+            Some(self.map.drain_to_partial_batch(&self.partial_schema)?)
+        } else {
+            None
+        };
+
+        if let Some(store) = self.radix.take() {
+            let extra = self.map.tracked_bytes();
+            let res = self.map.reservation();
+            shared
+                .0
+                .drain_radix_store(store, extra, res, self.worker_id, tx)?;
+        }
+
+        if let Some((partial, hashes)) = pending {
+            shared
+                .0
+                .push_partial_batch(partial, &hashes, self.worker_id, tx)?;
+        }
+        Ok(())
+    }
+
     fn flush_map_to_radix(&mut self, tx: &mpsc::Sender<RecordBatch>) -> Result<()> {
+        if self.is_shared_radix_active() {
+            return self.activate_and_flush_to_shared_radix(tx);
+        }
         if self.map.is_empty() {
             return Ok(());
         }
         let (partial, hashes) = self.map.drain_to_partial_batch(&self.partial_schema)?;
-        if let Some(shared) = &self.shared_radix {
-            return shared
-                .0
-                .push_partial_batch(partial, &hashes, self.worker_id, tx);
-        }
+        let shared = self.shared_radix.as_ref();
         let radix = self
             .radix
             .get_or_insert_with(RadixPartitionStore::new_default);
         let extra = self.map.tracked_bytes();
         let res = self.map.reservation();
-        radix.push_partial_batch(partial, &hashes, extra, res, self.spill.as_ref(), tx)
+        match radix.push_partial_batch_with_fallback(
+            partial,
+            &hashes,
+            extra,
+            res,
+            self.spill.as_ref(),
+            shared.is_some(),
+            |incoming| shared.is_some_and(|s| s.0.should_activate_for_pressure(incoming)),
+            || shared.is_some_and(|s| s.0.is_activated()),
+            tx,
+        )? {
+            PushPartialOutcome::Stored => {
+                if let Some(shared) = &self.shared_radix
+                    && self.radix_ticket.is_none()
+                {
+                    self.radix_ticket = Some(shared.0.register_radix_worker());
+                }
+                Ok(())
+            }
+            PushPartialOutcome::NeedsSharedRadix { permuted, ranges } => {
+                let shared = self
+                    .shared_radix
+                    .clone()
+                    .expect("NeedsSharedRadix requires shared_radix");
+                self.radix_ticket = None;
+                shared.0.activate();
+                if let Some(store) = self.radix.take() {
+                    let extra = self.map.tracked_bytes();
+                    let res = self.map.reservation();
+                    shared
+                        .0
+                        .drain_radix_store(store, extra, res, self.worker_id, tx)?;
+                }
+                shared
+                    .0
+                    .push_permuted_batch(permuted, &ranges, self.worker_id, tx)
+            }
+        }
     }
 
     fn maybe_flush_preagg(&mut self, tx: &mpsc::Sender<RecordBatch>) -> Result<()> {
@@ -1201,6 +1312,9 @@ impl GroupCountState {
         est_rows: usize,
         tx: &mpsc::Sender<RecordBatch>,
     ) -> Result<()> {
+        if self.radix.is_some() && self.is_shared_radix_active() {
+            self.activate_and_flush_to_shared_radix(tx)?;
+        }
         if self.spill.is_some() && !self.map.is_empty() {
             let est_bytes = est_rows.saturating_mul(24);
             let probe = self.map.reservation().new_empty();
@@ -1223,7 +1337,7 @@ impl GroupCountState {
         if self.spill.is_some() {
             self.spill_on_oom(tx)
         } else if self.shared_radix.is_some() {
-            self.flush_map_to_radix(tx)
+            self.activate_and_flush_to_shared_radix(tx)
         } else {
             Err(DataFusionError::ResourcesExhausted(
                 "GroupCount spilling is disabled".into(),
@@ -1633,10 +1747,21 @@ impl GroupCountState {
             if tx.is_closed() {
                 return Ok(false);
             }
+            if self.is_shared_radix_active() {
+                self.drain_radix_to_shared(tx)?;
+                other.drain_radix_to_shared(tx)?;
+                return Ok(true);
+            }
             if let Some(other_radix) = other.radix.take() {
                 let radix = self
                     .radix
                     .get_or_insert_with(RadixPartitionStore::new_default);
+                if self.radix_ticket.is_none()
+                    && let Some(shared) = &self.shared_radix
+                {
+                    self.radix_ticket = Some(shared.0.register_radix_worker());
+                }
+                other.radix_ticket = None;
                 let transferred = other.map.reservation().free();
                 self.map.reservation().grow(transferred);
                 radix.combine_from(other_radix);
@@ -1832,6 +1957,13 @@ impl FinalizedGroupCounts {
         self.state.radix.as_ref().is_some_and(|r| r.spilled)
     }
 
+    pub(super) fn shared_radix_activated_flag(&self) -> Option<Arc<AtomicBool>> {
+        self.state
+            .shared_radix
+            .as_ref()
+            .map(|r| r.0.activated_flag())
+    }
+
     pub(super) async fn emit(
         mut self,
         result_operators: ResultOpsRef,
@@ -1841,17 +1973,16 @@ impl FinalizedGroupCounts {
         tx: mpsc::Sender<RecordBatch>,
         measurement: Option<Arc<RunMetrics>>,
     ) -> Result<()> {
-        if self.state.is_shared_radix_active() {
+        if self.state.radix.is_some() || self.state.is_shared_radix_active() {
             self.state.flush_map_to_radix(&tx)?;
-            let shared = self.state.shared_radix.take().expect("shared radix");
-            drop(self.state);
-            return shared
-                .0
-                .emit_all(workers, batch_size, result_operators, tx, measurement)
-                .await;
-        }
-        if self.state.radix.is_some() {
-            self.state.flush_map_to_radix(&tx)?;
+            if self.state.is_shared_radix_active() {
+                let shared = self.state.shared_radix.take().expect("shared radix");
+                drop(self.state);
+                return shared
+                    .0
+                    .emit_all(workers, batch_size, result_operators, tx, measurement)
+                    .await;
+            }
             let store = self.state.radix.take().expect("radix store");
             let spill = self.state.spill.take();
             let key_type = self.state.key_type;

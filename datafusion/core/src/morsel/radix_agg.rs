@@ -16,7 +16,9 @@ use datafusion_common::hash_utils::{RandomState, create_hashes};
 use datafusion_common::utils::memory::get_record_batch_memory_size;
 use datafusion_common::{DataFusionError, Result, exec_datafusion_err, float_semantics};
 use datafusion_common_runtime::JoinSet;
-use datafusion_execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+use datafusion_execution::memory_pool::{
+    MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
+};
 use datafusion_execution::spill_file::SpillFile;
 use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_expr::{LexOrdering, PhysicalSortExpr};
@@ -26,7 +28,7 @@ use datafusion_physical_plan::sorts::streaming_merge::{
 };
 use futures::StreamExt;
 use parking_lot::Mutex;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 use super::metrics::{self, RunMetrics};
 use super::radix::{
@@ -101,6 +103,38 @@ pub(super) fn hash_group_columns(
     Ok(())
 }
 
+/// RAII ticket tracking a worker (or coordinator) that currently holds
+/// undrained `RadixPartitionStore::mem_chunks` while a lazy
+/// [`SharedRadixAggState`] is attached.
+///
+/// Created once when `radix` transitions `None -> Some` and dropped as soon as
+/// the worker begins draining its `mem_chunks` (or combines/drops them).
+pub(super) struct SharedRadixWorkerTicket {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for SharedRadixWorkerTicket {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Outcome of pushing a partial aggregate batch into a worker-local
+/// [`RadixPartitionStore`] when a lazy [`SharedRadixAggState`] fallback is
+/// available for non-spilling bounded memory pools.
+pub(super) enum PushPartialOutcome {
+    /// Stored lock-free in `mem_chunks` (or spilled to disk when spilling is enabled).
+    Stored,
+    /// Non-spilling memory pressure detected (either proactive finite-pool
+    /// high-water mark or reactive `ResourcesExhausted` on `try_resize`).
+    /// Returns the already-permuted batch and partition ranges so the caller
+    /// can activate and drain into `SharedRadixAggState` without re-permuting.
+    NeedsSharedRadix {
+        permuted: RecordBatch,
+        ranges: Vec<(usize, usize)>,
+    },
+}
+
 /// Worker-local (and later combined) radix-partitioned store of partial
 /// aggregate state batches and spill files.
 pub(super) struct RadixPartitionStore {
@@ -157,8 +191,42 @@ impl RadixPartitionStore {
         spill: Option<&SpillContext>,
         tx: &mpsc::Sender<RecordBatch>,
     ) -> Result<()> {
+        let _ = self.push_partial_batch_with_fallback(
+            partial_batch,
+            hashes,
+            extra_bytes,
+            reservation,
+            spill,
+            false,
+            |_| false,
+            || false,
+            tx,
+        )?;
+        Ok(())
+    }
+
+    /// Variant of [`Self::push_partial_batch`] that supports lazy fallback to
+    /// [`SharedRadixAggState`] when `spill` is `None` and `has_shared_fallback`
+    /// is `true`: if `proactive_shared(batch_bytes)` returns `true` or
+    /// `reservation.try_resize` fails with `ResourcesExhausted` (or if
+    /// `is_shared_active()` became `true` concurrently during resize), returns
+    /// [`PushPartialOutcome::NeedsSharedRadix`] carrying the already-permuted
+    /// batch and partition ranges instead of failing or discarding work.
+    #[expect(clippy::too_many_arguments)]
+    pub(super) fn push_partial_batch_with_fallback(
+        &mut self,
+        partial_batch: RecordBatch,
+        hashes: &[u64],
+        extra_bytes: usize,
+        reservation: &MemoryReservation,
+        spill: Option<&SpillContext>,
+        has_shared_fallback: bool,
+        proactive_shared: impl FnOnce(usize) -> bool,
+        is_shared_active: impl Fn() -> bool,
+        tx: &mpsc::Sender<RecordBatch>,
+    ) -> Result<PushPartialOutcome> {
         if partial_batch.num_rows() == 0 {
-            return Ok(());
+            return Ok(PushPartialOutcome::Stored);
         }
         let (perm, ranges) = radix_permute_indices(hashes, self.shift, self.radix_bits);
         let permuted = take_record_batch(&partial_batch, &perm)?;
@@ -166,10 +234,13 @@ impl RadixPartitionStore {
 
         // If we are already spilling (or trying to grow fails), spill cleanly.
         let batch_bytes = get_record_batch_memory_size(&permuted);
-        let target_bytes = self
-            .total_mem_bytes
-            .saturating_add(batch_bytes)
-            .saturating_add(extra_bytes);
+
+        if has_shared_fallback && spill.is_none() && proactive_shared(batch_bytes) {
+            return Ok(PushPartialOutcome::NeedsSharedRadix { permuted, ranges });
+        }
+
+        let prev_bytes = self.total_mem_bytes.saturating_add(extra_bytes);
+        let target_bytes = prev_bytes.saturating_add(batch_bytes);
 
         // Buffer in memory until `try_resize` actually hits the pool ceiling
         // (or buffered bytes reach 16 MiB while in spill mode) so spilled runs
@@ -181,9 +252,21 @@ impl RadixPartitionStore {
                 >= SPILLED_FLUSH_CAP_BYTES;
         if !should_spill && let Err(err) = reservation.try_resize(target_bytes) {
             if spill.is_none() {
+                if has_shared_fallback
+                    && matches!(err, DataFusionError::ResourcesExhausted(_))
+                {
+                    return Ok(PushPartialOutcome::NeedsSharedRadix { permuted, ranges });
+                }
                 return Err(err);
             }
             should_spill = true;
+        }
+        if !should_spill && has_shared_fallback && spill.is_none() && is_shared_active() {
+            // A sibling worker activated SharedRadixAggState concurrently while
+            // we were resizing; release the reservation we just grabbed so we do
+            // not starve its transition, and route this batch into shared radix.
+            reservation.resize(prev_bytes);
+            return Ok(PushPartialOutcome::NeedsSharedRadix { permuted, ranges });
         }
         if should_spill {
             let Some(spill_ctx) = spill else {
@@ -204,7 +287,7 @@ impl RadixPartitionStore {
                 if tx.is_closed() {
                     self.clear_mem_batches();
                     reservation.resize(extra_bytes);
-                    return Ok(());
+                    return Ok(PushPartialOutcome::Stored);
                 }
                 let mut to_spill = Vec::new();
                 if self.part_non_empty[p] {
@@ -227,7 +310,7 @@ impl RadixPartitionStore {
             self.total_mem_bytes = 0;
             drop(permuted);
             reservation.resize(extra_bytes);
-            return Ok(());
+            return Ok(PushPartialOutcome::Stored);
         }
 
         let total_rows = permuted.num_rows().max(1);
@@ -243,7 +326,7 @@ impl RadixPartitionStore {
         self.mem_chunks
             .push(RadixChunk::from_permuted(permuted, &ranges));
         self.total_mem_bytes = self.total_mem_bytes.saturating_add(batch_bytes);
-        Ok(())
+        Ok(PushPartialOutcome::Stored)
     }
 
     /// Spill all currently buffered in-memory chunks in this store and reset
@@ -347,23 +430,27 @@ pub(super) trait RadixGroupMerger: Send + Sync + 'static {
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
 }
 
-/// Shared 64-way lock-striped radix partition tables used when disk spilling is
-/// disabled (`SpillContext` is `None`).
+/// Shared 64-way lock-striped radix partition tables used lazily under memory
+/// pressure when disk spilling is disabled (`SpillContext` is `None`).
 ///
-/// Instead of accumulating unbounded un-merged partial [`RadixChunk`]s per
-/// worker until Phase 2, workers scatter each flushed L2 pre-agg batch into
-/// `2^DEFAULT_RADIX_BITS` (64) slices and merge each non-empty slice directly
-/// into `partitions[p]` in worker-rotated order `(worker_id * 17 + i) % 64`,
-/// immediately dropping the temporary batch afterwards.
+/// Workers start on the lock-free [`RadixPartitionStore::mem_chunks`] path with
+/// zero mutex contention. Only when memory pressure occurs (crossing 75% of a
+/// finite pool or hitting `ResourcesExhausted`) does a worker activate this
+/// shared state, drain its buffered `mem_chunks` chunk-by-chunk (shrinking
+/// reservation before growing shared tables), and route subsequent L2 flushes
+/// directly into `partitions[p]` in worker-rotated order `(worker_id * 17 + i) % 64`.
 ///
-/// Low-cardinality queries (`<= RADIX_TRANSITION_GROUPS`) never touch any
-/// partition mutex because partition tables are lazily allocated on first push.
+/// Queries that fit in RAM (including all `UnboundedMemoryPool` queries and
+/// in-RAM finite-pool queries) never activate this state and execute Phase 2
+/// on the lock-free parallel `finalize_and_emit_radix` path.
 pub(super) struct SharedRadixAggState<M: RadixGroupMerger> {
     merger: Arc<M>,
     radix_bits: u32,
     shift: u32,
     partitions: Vec<Mutex<Option<M::Table>>>,
-    activated: AtomicBool,
+    activated: Arc<AtomicBool>,
+    activated_notify: Arc<Notify>,
+    unstarted_radix_workers: Arc<AtomicUsize>,
     next_worker_id: AtomicUsize,
     memory_pool: Arc<dyn MemoryPool>,
     consumer_name: &'static str,
@@ -383,10 +470,19 @@ impl<M: RadixGroupMerger> SharedRadixAggState<M> {
             radix_bits,
             shift,
             partitions: (0..num_parts).map(|_| Mutex::new(None)).collect(),
-            activated: AtomicBool::new(false),
+            activated: Arc::new(AtomicBool::new(false)),
+            activated_notify: Arc::new(Notify::new()),
+            unstarted_radix_workers: Arc::new(AtomicUsize::new(0)),
             next_worker_id: AtomicUsize::new(0),
             memory_pool,
             consumer_name,
+        }
+    }
+
+    pub(super) fn register_radix_worker(&self) -> SharedRadixWorkerTicket {
+        self.unstarted_radix_workers.fetch_add(1, Ordering::AcqRel);
+        SharedRadixWorkerTicket {
+            counter: Arc::clone(&self.unstarted_radix_workers),
         }
     }
 
@@ -395,9 +491,110 @@ impl<M: RadixGroupMerger> SharedRadixAggState<M> {
         self.activated.load(Ordering::Acquire)
     }
 
+    /// Lazily activate shared lock-striped deduplication and wake any
+    /// coordinator holding earlier workers' buffered `mem_chunks`.
+    #[inline]
+    pub(super) fn activate(&self) {
+        if !self.activated.swap(true, Ordering::AcqRel) {
+            self.activated_notify.notify_waiters();
+        }
+    }
+
+    pub(super) fn activated_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.activated)
+    }
+
+    pub(super) fn activated_notify(&self) -> (Arc<AtomicBool>, Arc<Notify>) {
+        (
+            Arc::clone(&self.activated),
+            Arc::clone(&self.activated_notify),
+        )
+    }
+
+    /// Returns `true` if shared radix deduplication is already active or if
+    /// adding `incoming_bytes` would cross the 75% high-water mark of a finite
+    /// memory pool (leaving 25% headroom for concurrent workers to transition
+    /// cleanly without spuriously tripping `ResourcesExhausted`).
+    ///
+    /// Always returns `false` on `MemoryLimit::Infinite` and `MemoryLimit::Unknown`
+    /// (the latter falls back reactively on `ResourcesExhausted`).
+    #[inline]
+    pub(super) fn should_activate_for_pressure(&self, incoming_bytes: usize) -> bool {
+        if self.is_activated() {
+            return true;
+        }
+        match self.memory_pool.memory_limit() {
+            MemoryLimit::Finite(limit) if limit > 0 => {
+                let threshold = limit - (limit / 4);
+                self.memory_pool.reserved().saturating_add(incoming_bytes) >= threshold
+            }
+            MemoryLimit::Infinite | MemoryLimit::Unknown | MemoryLimit::Finite(_) => {
+                false
+            }
+        }
+    }
+
     #[inline]
     pub(super) fn next_worker_id(&self) -> usize {
         self.next_worker_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Wait briefly if sibling workers still hold undrained `mem_chunks` and
+    /// the memory pool lacks headroom for the next partition table growth.
+    ///
+    /// Fast path (once all workers have started draining): single atomic load,
+    /// zero allocations, zero waiting.
+    fn wait_for_transition_headroom(
+        &self,
+        est_bytes: usize,
+        tx: &mpsc::Sender<RecordBatch>,
+    ) {
+        if self.unstarted_radix_workers.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let probe = MemoryConsumer::new(self.consumer_name)
+            .with_can_spill(false)
+            .register(&self.memory_pool);
+        if probe.try_grow(est_bytes).is_ok() {
+            return;
+        }
+        // Pool is tight while sibling workers still have undrained mem_chunks
+        // (e.g. reactive OOM activation on a MemoryLimit::Unknown pool). Yield
+        // briefly so sibling workers finish their current batch and drain.
+        for _ in 0..250 {
+            if tx.is_closed()
+                || self.unstarted_radix_workers.load(Ordering::Acquire) == 0
+                || probe.try_grow(est_bytes).is_ok()
+            {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+    }
+
+    fn merge_slice_into_partition(
+        &self,
+        p: usize,
+        batch: &RecordBatch,
+        offset: usize,
+        len: usize,
+        tx: &mpsc::Sender<RecordBatch>,
+    ) -> Result<()> {
+        if self.unstarted_radix_workers.load(Ordering::Acquire) > 0 {
+            let est = len.saturating_mul(64).max(16 * 1024);
+            self.wait_for_transition_headroom(est, tx);
+        }
+        let mut guard = self.partitions[p].lock();
+        let table = match guard.as_mut() {
+            Some(table) => table,
+            None => {
+                let res = MemoryConsumer::new(self.consumer_name)
+                    .with_can_spill(false)
+                    .register(&self.memory_pool);
+                guard.insert(self.merger.new_table(res)?)
+            }
+        };
+        self.merger.merge_partial_slice(table, batch, offset, len)
     }
 
     /// Permute a flushed partial-state batch into 64 radix slices and merge
@@ -413,11 +610,26 @@ impl<M: RadixGroupMerger> SharedRadixAggState<M> {
         if partial_batch.num_rows() == 0 || tx.is_closed() {
             return Ok(());
         }
-        self.activated.store(true, Ordering::Release);
         let (perm, ranges) = radix_permute_indices(hashes, self.shift, self.radix_bits);
         let permuted = take_record_batch(&partial_batch, &perm)?;
         drop(partial_batch);
+        self.push_permuted_batch(permuted, &ranges, worker_id, tx)
+    }
 
+    /// Merge an already-permuted batch with its radix partition `ranges`
+    /// directly into the 64 lock-striped shared partition tables in
+    /// worker-rotated order, dropping the batch immediately afterwards.
+    pub(super) fn push_permuted_batch(
+        &self,
+        permuted: RecordBatch,
+        ranges: &[(usize, usize)],
+        worker_id: usize,
+        tx: &mpsc::Sender<RecordBatch>,
+    ) -> Result<()> {
+        if permuted.num_rows() == 0 || tx.is_closed() {
+            return Ok(());
+        }
+        self.activate();
         let num_parts = self.partitions.len();
         let start = worker_id.wrapping_mul(17) % num_parts;
         for i in 0..num_parts {
@@ -429,21 +641,79 @@ impl<M: RadixGroupMerger> SharedRadixAggState<M> {
             if len == 0 {
                 continue;
             }
-            let mut guard = self.partitions[p].lock();
-            let table = match guard.as_mut() {
-                Some(table) => table,
-                None => {
-                    let res = MemoryConsumer::new(self.consumer_name)
-                        .with_can_spill(false)
-                        .register(&self.memory_pool);
-                    guard.insert(self.merger.new_table(res)?)
-                }
-            };
-            self.merger
-                .merge_partial_slice(table, &permuted, offset, len)?;
+            self.merge_slice_into_partition(p, &permuted, offset, len, tx)?;
         }
         drop(permuted);
         Ok(())
+    }
+
+    /// Activate shared radix mode and drain all buffered `mem_chunks` from
+    /// `store` into the 64 lock-striped shared partition tables chunk-by-chunk.
+    ///
+    /// Releases each chunk's portion of `reservation` *before* merging its
+    /// slices into the shared partition tables and immediately drops the chunk
+    /// afterwards so transitioning under a tight `GreedyMemoryPool` only
+    /// requires the net delta rather than double-counting `mem_chunks` against
+    /// the shared tables. Preserves `extra_bytes` in `reservation` on success,
+    /// cancellation, or error.
+    pub(super) fn drain_radix_store(
+        &self,
+        mut store: RadixPartitionStore,
+        extra_bytes: usize,
+        reservation: &MemoryReservation,
+        worker_id: usize,
+        tx: &mpsc::Sender<RecordBatch>,
+    ) -> Result<()> {
+        debug_assert!(!store.spilled);
+        debug_assert_eq!(store.radix_bits, self.radix_bits);
+        debug_assert_eq!(store.shift, self.shift);
+        self.activate();
+
+        let chunks = std::mem::take(&mut store.mem_chunks);
+        store.clear_mem_batches();
+        drop(store);
+
+        let num_parts = self.partitions.len();
+        let start = worker_id.wrapping_mul(17) % num_parts;
+
+        let mut result = Ok(());
+        for chunk in chunks {
+            let chunk_bytes = get_record_batch_memory_size(&chunk.batch);
+            let releasable = reservation.size().saturating_sub(extra_bytes);
+            let shrink_by = chunk_bytes.min(releasable);
+            if shrink_by > 0 {
+                reservation.shrink(shrink_by);
+            }
+            if tx.is_closed() {
+                drop(chunk);
+                break;
+            }
+            for i in 0..num_parts {
+                if tx.is_closed() {
+                    break;
+                }
+                let p = (start + i) % num_parts;
+                let (offset, len) = chunk.part_range(p);
+                if len == 0 {
+                    continue;
+                }
+                if let Err(err) =
+                    self.merge_slice_into_partition(p, &chunk.batch, offset, len, tx)
+                {
+                    result = Err(err);
+                    break;
+                }
+            }
+            drop(chunk);
+            if result.is_err() || tx.is_closed() {
+                break;
+            }
+        }
+
+        if reservation.size() > extra_bytes {
+            reservation.resize(extra_bytes);
+        }
+        result
     }
 
     /// Parallel Phase-2 emit: all 64 partition tables are already deduplicated
@@ -709,7 +979,17 @@ pub(super) async fn finalize_and_emit_radix<M: RadixGroupMerger>(
     let mem_part_bytes = Arc::new(mem_part_bytes);
     let input_reservation = Arc::new(Mutex::new(input_reservation));
     let next_part = Arc::new(AtomicUsize::new(0));
-    let worker_count = cfg.workers.min(non_empty).max(1);
+    let mut worker_count = cfg.workers.min(non_empty).max(1);
+    if cfg.spill.is_none()
+        && let MemoryLimit::Finite(limit) = cfg.memory_pool.memory_limit()
+    {
+        let avail = limit.saturating_sub(cfg.memory_pool.reserved());
+        let per_part_est = (total_mem_bytes / non_empty.max(1))
+            .saturating_mul(2)
+            .max(64 * 1024);
+        let affordable = (avail / per_part_est).max(1);
+        worker_count = worker_count.min(affordable);
+    }
     let mut tasks: JoinSet<Result<()>> = JoinSet::new();
 
     for _ in 0..worker_count {
@@ -1683,6 +1963,107 @@ mod tests {
             assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
         }
         assert_eq!(tiny_pool.reserved(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shared_radix_drain_store_under_tight_pool_and_pressure_thresholds()
+    -> Result<()> {
+        use datafusion_execution::memory_pool::{GreedyMemoryPool, UnboundedMemoryPool};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let merger = Arc::new(TestIntSumMerger {
+            schema: Arc::clone(&schema),
+        });
+
+        // 1. UnboundedMemoryPool never triggers proactive activation.
+        let unbounded: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let shared_unbounded = SharedRadixAggState::new(
+            Arc::clone(&merger),
+            Arc::clone(&unbounded),
+            "TestUnbounded",
+        );
+        assert!(!shared_unbounded.should_activate_for_pressure(usize::MAX / 2));
+        assert!(!shared_unbounded.is_activated());
+
+        // 2. Populate RadixPartitionStore with repeated chunks up to ~76% of a
+        //    tight GreedyMemoryPool, then transition into SharedRadixAggState
+        //    via `drain_radix_store` without spuriously tripping OOM.
+        //    Each batch of 2048 Int64 pairs is ~32 KiB; 4 chunks = ~128 KiB raw,
+        //    while deduplicated table footprint is 2048 * 32 = 64 KiB.
+        //    Pool budget = 168 KiB (cannot hold both 128 KiB mem_chunks AND
+        //    64 KiB shared tables simultaneously = 192 KiB!).
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(168 * 1024));
+        let shared = Arc::new(SharedRadixAggState::new(
+            Arc::clone(&merger),
+            Arc::clone(&pool),
+            "TestTightDrain",
+        ));
+        let res = MemoryConsumer::new("WorkerMemChunks").register(&pool);
+        let mut store = RadixPartitionStore::new_default();
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut hashes = Vec::new();
+        for _ in 0..4 {
+            let ks: Vec<i64> = (0..2048i64).collect();
+            let vs = vec![1i64; 2048];
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(ks)),
+                    Arc::new(Int64Array::from(vs)),
+                ],
+            )?;
+            hash_group_columns(&batch.columns()[..1], false, &mut hashes)?;
+            store.push_partial_batch(batch, &hashes, 0, &res, None, &tx)?;
+        }
+        assert!(!shared.is_activated());
+        let raw_reserved = res.size();
+        assert!(
+            raw_reserved >= 120 * 1024,
+            "expected ~128 KiB raw chunks, got {raw_reserved}"
+        );
+        // Verify double-counting would exceed the 168 KiB pool:
+        assert!(raw_reserved + 2048 * 32 > 168 * 1024);
+
+        // Transitioning via chunk-by-chunk drain MUST succeed cleanly!
+        shared.drain_radix_store(store, 0, &res, 0, &tx)?;
+        assert!(shared.is_activated());
+        assert_eq!(res.size(), 0);
+        assert_eq!(pool.reserved(), 2048 * 32);
+
+        // Push a 5th batch via push_partial_batch and verify exact emitted totals.
+        let ks: Vec<i64> = (0..2048i64).collect();
+        let vs = vec![1i64; 2048];
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(ks)),
+                Arc::new(Int64Array::from(vs)),
+            ],
+        )?;
+        hash_group_columns(&batch.columns()[..1], false, &mut hashes)?;
+        shared.push_partial_batch(batch, &hashes, 0, &tx)?;
+        assert_eq!(pool.reserved(), 2048 * 32);
+
+        let emit_task = tokio::spawn(async move {
+            shared.emit_all(4, 256, ResultOpsRef::Empty, tx, None).await
+        });
+        let mut emitted = std::collections::HashMap::new();
+        while let Some(b) = rx.recv().await {
+            let ks = b.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+            let vs = b.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
+            for (&k, &v) in ks.values().iter().zip(vs.values().iter()) {
+                assert!(emitted.insert(k, v).is_none());
+            }
+        }
+        emit_task.await.unwrap()?;
+        assert_eq!(emitted.len(), 2048);
+        assert!(emitted.values().all(|&v| v == 5));
+        drop(res);
+        assert_eq!(pool.reserved(), 0);
         Ok(())
     }
 }
