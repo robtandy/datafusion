@@ -150,4 +150,10 @@ impl GroupValues for GroupValuesBoolean {
         self.true_group = None;
         self.null_group = None;
     }
+
+    fn clear_keeping_capacity(&mut self) {
+        self.false_group = None;
+        self.true_group = None;
+        self.null_group = None;
+    }
 }

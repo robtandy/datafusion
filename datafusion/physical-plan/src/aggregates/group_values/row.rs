@@ -266,6 +266,20 @@ impl GroupValues for GroupValuesRows {
         self.hashes_buffer.clear();
         self.hashes_buffer.shrink_to(num_rows);
     }
+
+    fn clear_keeping_capacity(&mut self) {
+        if let Some(rows) = self.group_values.as_mut() {
+            rows.clear();
+        }
+        self.map.clear();
+        self.map_size = self.map.capacity() * size_of::<(u64, usize)>();
+        self.hashes_buffer.clear();
+    }
+
+    fn reserve(&mut self, additional: usize) {
+        self.map.reserve(additional, |(hash, _)| *hash);
+        self.map_size = self.map.capacity() * size_of::<(u64, usize)>();
+    }
 }
 
 /// Re-apply dictionary / run-end encoding to `array` so it matches `expected`.
