@@ -263,29 +263,33 @@ where
     fn new_with_capacity(
         reservation: MemoryReservation,
         estimated_groups: usize,
-    ) -> Self {
+    ) -> (Self, bool) {
         if estimated_groups == 0 {
-            return Self::new(reservation);
+            return (Self::new(reservation), false);
         }
         let est_bytes = estimated_groups
             .next_power_of_two()
             .saturating_mul(size_of::<(T::Native, i64)>().saturating_add(2));
         if reservation.try_grow(est_bytes).is_err() {
-            return Self::new(reservation);
+            return (Self::new(reservation), false);
         }
         reservation.shrink(est_bytes);
         let counts = HashMap::with_capacity(estimated_groups);
         let actual = counts.allocation_size();
         if actual > 0 && reservation.try_grow(actual).is_err() {
             drop(counts);
-            return Self::new(reservation);
+            return (Self::new(reservation), false);
         }
-        Self {
-            counts,
-            null_count: None,
-            tracked_bytes: actual,
-            reservation,
-        }
+        let presized = counts.capacity() >= estimated_groups;
+        (
+            Self {
+                counts,
+                null_count: None,
+                tracked_bytes: actual,
+                reservation,
+            },
+            presized,
+        )
     }
 
     fn len(&self) -> usize {
@@ -903,47 +907,55 @@ fn group_count_partial_schema(key_type: IntKeyType) -> SchemaRef {
 
 impl GroupCountMapKind {
     fn new(key_type: IntKeyType, reservation: MemoryReservation) -> Self {
-        Self::new_with_capacity(key_type, reservation, 0)
+        Self::new_with_capacity(key_type, reservation, 0).0
     }
 
     fn new_with_capacity(
         key_type: IntKeyType,
         reservation: MemoryReservation,
         estimated_groups: usize,
-    ) -> Self {
+    ) -> (Self, bool) {
         match key_type {
-            IntKeyType::Int8 => Self::Int8(GroupCountMap::new_with_capacity(
-                reservation,
-                estimated_groups,
-            )),
-            IntKeyType::Int16 => Self::Int16(GroupCountMap::new_with_capacity(
-                reservation,
-                estimated_groups,
-            )),
-            IntKeyType::Int32 => Self::Int32(GroupCountMap::new_with_capacity(
-                reservation,
-                estimated_groups,
-            )),
-            IntKeyType::Int64 => Self::Int64(GroupCountMap::new_with_capacity(
-                reservation,
-                estimated_groups,
-            )),
-            IntKeyType::UInt8 => Self::UInt8(GroupCountMap::new_with_capacity(
-                reservation,
-                estimated_groups,
-            )),
-            IntKeyType::UInt16 => Self::UInt16(GroupCountMap::new_with_capacity(
-                reservation,
-                estimated_groups,
-            )),
-            IntKeyType::UInt32 => Self::UInt32(GroupCountMap::new_with_capacity(
-                reservation,
-                estimated_groups,
-            )),
-            IntKeyType::UInt64 => Self::UInt64(GroupCountMap::new_with_capacity(
-                reservation,
-                estimated_groups,
-            )),
+            IntKeyType::Int8 => {
+                let (m, ok) =
+                    GroupCountMap::new_with_capacity(reservation, estimated_groups);
+                (Self::Int8(m), ok)
+            }
+            IntKeyType::Int16 => {
+                let (m, ok) =
+                    GroupCountMap::new_with_capacity(reservation, estimated_groups);
+                (Self::Int16(m), ok)
+            }
+            IntKeyType::Int32 => {
+                let (m, ok) =
+                    GroupCountMap::new_with_capacity(reservation, estimated_groups);
+                (Self::Int32(m), ok)
+            }
+            IntKeyType::Int64 => {
+                let (m, ok) =
+                    GroupCountMap::new_with_capacity(reservation, estimated_groups);
+                (Self::Int64(m), ok)
+            }
+            IntKeyType::UInt8 => {
+                let (m, ok) =
+                    GroupCountMap::new_with_capacity(reservation, estimated_groups);
+                (Self::UInt8(m), ok)
+            }
+            IntKeyType::UInt16 => {
+                let (m, ok) =
+                    GroupCountMap::new_with_capacity(reservation, estimated_groups);
+                (Self::UInt16(m), ok)
+            }
+            IntKeyType::UInt32 => {
+                let (m, ok) =
+                    GroupCountMap::new_with_capacity(reservation, estimated_groups);
+                (Self::UInt32(m), ok)
+            }
+            IntKeyType::UInt64 => {
+                let (m, ok) =
+                    GroupCountMap::new_with_capacity(reservation, estimated_groups);
+                (Self::UInt64(m), ok)
+            }
         }
     }
 
@@ -1214,6 +1226,7 @@ impl GroupCountState {
                         result_operators: ResultOpsRef::Empty,
                         measurement: meas_clone,
                         presized_partitions: None,
+                        presized_groups: None,
                     },
                     lim_tx,
                 )
@@ -2147,7 +2160,7 @@ impl RadixGroupMerger for GroupCountRadixMerger {
         &self,
         reservation: MemoryReservation,
         estimated_groups: usize,
-    ) -> Result<Self::Table> {
+    ) -> Result<(Self::Table, bool)> {
         Ok(GroupCountMapKind::new_with_capacity(
             self.key_type,
             reservation,
@@ -2279,6 +2292,7 @@ impl GroupCountSink {
             schema: Arc::clone(&self.schema),
             state: combined,
             presized_partitions: Arc::new(AtomicUsize::new(0)),
+            presized_groups: Arc::new(AtomicUsize::new(0)),
         }
     }
 }
@@ -2287,6 +2301,7 @@ pub(super) struct FinalizedGroupCounts {
     schema: SchemaRef,
     state: GroupCountState,
     presized_partitions: Arc<AtomicUsize>,
+    presized_groups: Arc<AtomicUsize>,
 }
 
 impl FinalizedGroupCounts {
@@ -2311,6 +2326,10 @@ impl FinalizedGroupCounts {
 
     pub(super) fn presized_partitions_counter(&self) -> Arc<AtomicUsize> {
         Arc::clone(&self.presized_partitions)
+    }
+
+    pub(super) fn presized_groups_counter(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.presized_groups)
     }
 
     pub(super) async fn emit(
@@ -2356,6 +2375,7 @@ impl FinalizedGroupCounts {
                     result_operators,
                     measurement,
                     presized_partitions: Some(self.presized_partitions),
+                    presized_groups: Some(self.presized_groups),
                 },
                 tx,
             )

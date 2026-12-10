@@ -2469,6 +2469,7 @@ impl AggregateSink {
             direct_grouped: self.direct_grouped.as_deref().cloned(),
             state: combined,
             presized_partitions: Arc::new(AtomicUsize::new(0)),
+            presized_groups: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -7891,20 +7892,23 @@ where
         spec: &DirectGroupedSpec,
         reservation: MemoryReservation,
         estimated_groups: usize,
-    ) -> Self {
+    ) -> (Self, bool) {
         if estimated_groups == 0 {
-            return Self {
-                key_index: spec.key_index,
-                map: HashMap::new(),
-                null_gid: None,
-                keys: Vec::new(),
-                aggs: spec.aggs.iter().map(DirectAggState::from_spec).collect(),
-                output_plan: spec.output_plan.clone(),
-                count_star_idx: spec.count_star_idx,
-                group_indices: Vec::new(),
-                table_tracked_bytes: 0,
-                reservation,
-            };
+            return (
+                Self {
+                    key_index: spec.key_index,
+                    map: HashMap::new(),
+                    null_gid: None,
+                    keys: Vec::new(),
+                    aggs: spec.aggs.iter().map(DirectAggState::from_spec).collect(),
+                    output_plan: spec.output_plan.clone(),
+                    count_star_idx: spec.count_star_idx,
+                    group_indices: Vec::new(),
+                    table_tracked_bytes: 0,
+                    reservation,
+                },
+                false,
+            );
         }
         let est_bytes = estimated_groups
             .next_power_of_two()
@@ -7930,12 +7934,15 @@ where
             table_tracked_bytes: 0,
             reservation,
         };
-        if s.update_reservation().is_err() {
+        let presized = if s.update_reservation().is_err() {
             s.map = HashMap::new();
             s.keys = Vec::new();
             s.table_tracked_bytes = 0;
-        }
-        s
+            false
+        } else {
+            s.map.capacity() >= estimated_groups
+        };
+        (s, presized)
     }
 
     fn release_capacity(&mut self) {
@@ -8456,55 +8463,79 @@ macro_rules! dispatch_direct_kind {
 
 impl DirectGroupedKind {
     fn new(spec: &DirectGroupedSpec, reservation: MemoryReservation) -> Self {
-        Self::new_with_capacity(spec, reservation, 0)
+        Self::new_with_capacity(spec, reservation, 0).0
     }
 
     fn new_with_capacity(
         spec: &DirectGroupedSpec,
         reservation: MemoryReservation,
         estimated_groups: usize,
-    ) -> Self {
+    ) -> (Self, bool) {
         match spec.key_type {
-            IntKeyType::Int8 => Self::Int8(DirectIntGroupMap::new_with_capacity(
-                spec,
-                reservation,
-                estimated_groups,
-            )),
-            IntKeyType::Int16 => Self::Int16(DirectIntGroupMap::new_with_capacity(
-                spec,
-                reservation,
-                estimated_groups,
-            )),
-            IntKeyType::Int32 => Self::Int32(DirectIntGroupMap::new_with_capacity(
-                spec,
-                reservation,
-                estimated_groups,
-            )),
-            IntKeyType::Int64 => Self::Int64(DirectIntGroupMap::new_with_capacity(
-                spec,
-                reservation,
-                estimated_groups,
-            )),
-            IntKeyType::UInt8 => Self::UInt8(DirectIntGroupMap::new_with_capacity(
-                spec,
-                reservation,
-                estimated_groups,
-            )),
-            IntKeyType::UInt16 => Self::UInt16(DirectIntGroupMap::new_with_capacity(
-                spec,
-                reservation,
-                estimated_groups,
-            )),
-            IntKeyType::UInt32 => Self::UInt32(DirectIntGroupMap::new_with_capacity(
-                spec,
-                reservation,
-                estimated_groups,
-            )),
-            IntKeyType::UInt64 => Self::UInt64(DirectIntGroupMap::new_with_capacity(
-                spec,
-                reservation,
-                estimated_groups,
-            )),
+            IntKeyType::Int8 => {
+                let (m, ok) = DirectIntGroupMap::new_with_capacity(
+                    spec,
+                    reservation,
+                    estimated_groups,
+                );
+                (Self::Int8(m), ok)
+            }
+            IntKeyType::Int16 => {
+                let (m, ok) = DirectIntGroupMap::new_with_capacity(
+                    spec,
+                    reservation,
+                    estimated_groups,
+                );
+                (Self::Int16(m), ok)
+            }
+            IntKeyType::Int32 => {
+                let (m, ok) = DirectIntGroupMap::new_with_capacity(
+                    spec,
+                    reservation,
+                    estimated_groups,
+                );
+                (Self::Int32(m), ok)
+            }
+            IntKeyType::Int64 => {
+                let (m, ok) = DirectIntGroupMap::new_with_capacity(
+                    spec,
+                    reservation,
+                    estimated_groups,
+                );
+                (Self::Int64(m), ok)
+            }
+            IntKeyType::UInt8 => {
+                let (m, ok) = DirectIntGroupMap::new_with_capacity(
+                    spec,
+                    reservation,
+                    estimated_groups,
+                );
+                (Self::UInt8(m), ok)
+            }
+            IntKeyType::UInt16 => {
+                let (m, ok) = DirectIntGroupMap::new_with_capacity(
+                    spec,
+                    reservation,
+                    estimated_groups,
+                );
+                (Self::UInt16(m), ok)
+            }
+            IntKeyType::UInt32 => {
+                let (m, ok) = DirectIntGroupMap::new_with_capacity(
+                    spec,
+                    reservation,
+                    estimated_groups,
+                );
+                (Self::UInt32(m), ok)
+            }
+            IntKeyType::UInt64 => {
+                let (m, ok) = DirectIntGroupMap::new_with_capacity(
+                    spec,
+                    reservation,
+                    estimated_groups,
+                );
+                (Self::UInt64(m), ok)
+            }
         }
     }
 
@@ -9015,14 +9046,14 @@ impl RadixGroupMerger for GroupedRadixMerger {
     }
 
     fn new_table(&self, reservation: MemoryReservation) -> Result<Self::Table> {
-        self.new_table_with_capacity(reservation, 0)
+        Ok(self.new_table_with_capacity(reservation, 0)?.0)
     }
 
     fn new_table_with_capacity(
         &self,
         reservation: MemoryReservation,
         estimated_groups: usize,
-    ) -> Result<Self::Table> {
+    ) -> Result<(Self::Table, bool)> {
         let group_values = FastGroupValues::new(Arc::clone(&self.group_schema))?;
         let accumulators = self
             .plan
@@ -9036,6 +9067,7 @@ impl RadixGroupMerger for GroupedRadixMerger {
             group_indices: Vec::new(),
             reservation,
         };
+        let mut presized = false;
         if estimated_groups > 0 {
             let est_bytes = estimated_groups.next_power_of_two().saturating_mul(32);
             if table.reservation.try_grow(est_bytes).is_ok() {
@@ -9045,10 +9077,12 @@ impl RadixGroupMerger for GroupedRadixMerger {
                 if table.reservation.try_resize(bytes).is_err() {
                     table.group_values.clear_shrink(0);
                     table.reservation.resize(0);
+                } else {
+                    presized = true;
                 }
             }
         }
-        Ok(table)
+        Ok((table, presized))
     }
 
     fn merge_partial_batch(
@@ -9177,7 +9211,7 @@ impl RadixGroupMerger for DirectGroupedRadixMerger {
         &self,
         reservation: MemoryReservation,
         estimated_groups: usize,
-    ) -> Result<Self::Table> {
+    ) -> Result<(Self::Table, bool)> {
         Ok(DirectGroupedKind::new_with_capacity(
             &self.spec,
             reservation,
@@ -9241,6 +9275,7 @@ pub(super) struct FinalizedAggregate {
     direct_grouped: Option<DirectGroupedSpec>,
     state: AggregateState,
     presized_partitions: Arc<AtomicUsize>,
+    presized_groups: Arc<AtomicUsize>,
 }
 
 impl FinalizedAggregate {
@@ -9284,6 +9319,10 @@ impl FinalizedAggregate {
 
     pub(super) fn presized_partitions_counter(&self) -> Arc<AtomicUsize> {
         Arc::clone(&self.presized_partitions)
+    }
+
+    pub(super) fn presized_groups_counter(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.presized_groups)
     }
 
     pub(super) async fn emit(
@@ -9351,6 +9390,7 @@ impl FinalizedAggregate {
                             result_operators,
                             measurement,
                             presized_partitions: Some(self.presized_partitions),
+                            presized_groups: Some(self.presized_groups),
                         },
                         tx,
                     )
@@ -9412,6 +9452,7 @@ impl FinalizedAggregate {
                             result_operators,
                             measurement,
                             presized_partitions: Some(self.presized_partitions),
+                            presized_groups: Some(self.presized_groups),
                         },
                         tx,
                     )
@@ -9703,6 +9744,7 @@ impl LimitedDistinctSink {
                         result_operators: ResultOpsRef::Empty,
                         measurement: meas_clone,
                         presized_partitions: None,
+                        presized_groups: None,
                     },
                     lim_tx,
                 )
@@ -9844,14 +9886,14 @@ impl RadixGroupMerger for DistinctRadixMerger {
     }
 
     fn new_table(&self, reservation: MemoryReservation) -> Result<Self::Table> {
-        self.new_table_with_capacity(reservation, 0)
+        Ok(self.new_table_with_capacity(reservation, 0)?.0)
     }
 
     fn new_table_with_capacity(
         &self,
         reservation: MemoryReservation,
         estimated_groups: usize,
-    ) -> Result<Self::Table> {
+    ) -> Result<(Self::Table, bool)> {
         let mut table = DistinctPartitionTable {
             group_values: new_group_values(
                 Arc::clone(&self.schema),
@@ -9861,6 +9903,7 @@ impl RadixGroupMerger for DistinctRadixMerger {
             tracked_bytes: 0,
             reservation,
         };
+        let mut presized = false;
         if estimated_groups > 0 {
             let est_bytes = estimated_groups.next_power_of_two().saturating_mul(32);
             if table.reservation.try_grow(est_bytes).is_ok() {
@@ -9870,10 +9913,12 @@ impl RadixGroupMerger for DistinctRadixMerger {
                     table.group_values.clear_shrink(0);
                     table.reservation.resize(0);
                     table.tracked_bytes = 0;
+                } else {
+                    presized = true;
                 }
             }
         }
-        Ok(table)
+        Ok((table, presized))
     }
 
     fn merge_partial_batch(
@@ -13834,6 +13879,7 @@ impl LimitedAggregateCombiner {
                         result_operators: ResultOpsRef::Empty,
                         measurement: meas_clone,
                         presized_partitions: None,
+                        presized_groups: None,
                     },
                     lim_tx,
                 )

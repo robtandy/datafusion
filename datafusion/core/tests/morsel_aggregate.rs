@@ -5317,3 +5317,281 @@ async fn high_cardinality_group_by_reuses_capacity_bypasses_preagg_presizes_phas
 
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn phase2_presizing_uses_distinct_estimate_not_row_count_and_respects_denied_probes()
+-> Result<()> {
+    const WORKERS: usize = 4;
+    const DISTINCT_KEYS: usize = 50_000;
+    const ROUNDS_PER_WORKER: usize = 4;
+    const BATCH_ROWS: usize = 4_096;
+    // 4 workers * 4 rounds * 50,000 = 800,000 total rows, but only 50,000 distinct keys
+    // (16x repetition across rounds & workers). Each 50,000-row round has 100% unique keys
+    // within a flush window, so raw bypass fires and pushes ~800K rows into mem_chunks.
+    // Phase-2 HLL pre-sizing must size tables to ~50K distinct groups, NOT ~800K rows.
+    const TOTAL_ROWS: usize = WORKERS * ROUNDS_PER_WORKER * DISTINCT_KEYS;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("k2", DataType::Int32, false),
+        Field::new("s", DataType::Utf8View, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let distinct_strings: Vec<String> = (0..DISTINCT_KEYS)
+        .map(|i| format!("key-payload-{i:08}-view"))
+        .collect();
+
+    let mut parts: Vec<Vec<RecordBatch>> = Vec::with_capacity(WORKERS);
+    for w in 0..WORKERS {
+        let mut batches = Vec::new();
+        for r in 0..ROUNDS_PER_WORKER {
+            let mut cursor = 0usize;
+            while cursor < DISTINCT_KEYS {
+                let len = (DISTINCT_KEYS - cursor).min(BATCH_ROWS);
+                let mut ks = Vec::with_capacity(len);
+                let mut k2s = Vec::with_capacity(len);
+                let mut ss = Vec::with_capacity(len);
+                let mut vs = Vec::with_capacity(len);
+                for off in 0..len {
+                    let id = cursor + off;
+                    ks.push(id as i64);
+                    k2s.push((id % 7) as i32);
+                    ss.push(distinct_strings[id].as_str());
+                    vs.push(((w + r + id) % 97) as i64);
+                }
+                batches.push(RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int64Array::from(ks)),
+                        Arc::new(Int32Array::from(k2s)),
+                        Arc::new(StringViewArray::from(ss)),
+                        Arc::new(Int64Array::from(vs)),
+                    ],
+                )?);
+                cursor += len;
+            }
+        }
+        parts.push(batches);
+    }
+    let table = Arc::new(MemTable::try_new(Arc::clone(&schema), parts)?);
+
+    let stock_ctx = {
+        let mut cfg = SessionConfig::new()
+            .with_target_partitions(WORKERS)
+            .with_batch_size(BATCH_ROWS);
+        cfg.options_mut().execution.morsel_mode = datafusion::config::MorselMode::Off;
+        let ctx = SessionContext::new_with_config(cfg);
+        ctx.register_table("t", Arc::clone(&table) as _)?;
+        ctx
+    };
+
+    let make_ctx = |pool: Arc<dyn MemoryPool>| -> Result<SessionContext> {
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(pool)
+            .with_disk_manager_builder(
+                DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
+            )
+            .build_arc()?;
+        let mut cfg = SessionConfig::new()
+            .with_target_partitions(WORKERS)
+            .with_batch_size(BATCH_ROWS);
+        cfg.options_mut().execution.morsel_mode =
+            datafusion::config::MorselMode::Required;
+        let state = SessionStateBuilder::new_with_default_features()
+            .with_config(cfg)
+            .with_runtime_env(runtime)
+            .with_query_planner(Arc::new(MorselQueryPlanner::new(
+                NonZeroUsize::new(WORKERS).unwrap(),
+            )))
+            .build();
+        let ctx = SessionContext::new_with_state(state);
+        ctx.register_table("t", Arc::clone(&table) as _)?;
+        Ok(ctx)
+    };
+
+    let queries = [
+        (
+            "direct_grouped",
+            "SELECT k, COUNT(*) AS c, SUM(v) AS sv FROM t GROUP BY k ORDER BY k LIMIT 25",
+        ),
+        (
+            "group_count",
+            "SELECT k, COUNT(*) AS c FROM t GROUP BY k ORDER BY k LIMIT 25",
+        ),
+        (
+            "packed_multi_int",
+            "SELECT k, k2, COUNT(*) AS c, SUM(v) AS sv FROM t GROUP BY k, k2 ORDER BY k, k2 LIMIT 25",
+        ),
+        (
+            "utf8view",
+            "SELECT s, COUNT(*) AS c FROM t GROUP BY s ORDER BY s LIMIT 25",
+        ),
+    ];
+
+    let unbounded_ctx = make_ctx(Arc::new(UnboundedMemoryPool::default()))?;
+    for (label, sql) in queries {
+        let expected = stock_ctx.sql(sql).await?.collect().await?;
+        let plan = physical(&unbounded_ctx, sql).await?;
+        assert_eq!(plan.name(), "MorselExec", "{label}");
+        let actual = collect(Arc::clone(&plan), unbounded_ctx.task_ctx()).await?;
+        assert_eq!(sorted_rows(&actual)?, sorted_rows(&expected)?, "{label}");
+
+        // Confirm raw bypass pushed repeated rows into mem_chunks.
+        assert!(
+            metric(plan.as_ref(), "direct_scatter_rows") > 0,
+            "{label}: expected raw bypass to engage across 50K-key rounds"
+        );
+        let presized_parts = metric(plan.as_ref(), "phase2_presized_partitions");
+        let presized_groups = metric(plan.as_ref(), "phase2_presized_groups");
+        assert_eq!(
+            presized_parts, 64,
+            "{label}: expected all 64 non-empty partitions to pre-size on unbounded pool"
+        );
+        // Total pre-sized groups across all 64 partitions must track ~50,000 distinct
+        // groups (HLL + 10% headroom), NOT ~800,000 total incoming rows!
+        assert!(
+            (30_000..=90_000).contains(&presized_groups),
+            "{label}: phase2_presized_groups={presized_groups} should track ~{DISTINCT_KEYS} distinct groups, not {TOTAL_ROWS} rows"
+        );
+        assert!(
+            presized_groups * 8 < TOTAL_ROWS,
+            "{label}: phase2_presized_groups={presized_groups} must be far below total_rows={TOTAL_ROWS}"
+        );
+    }
+
+    // Verify `phase2_presized_partitions` is NOT incremented when a tight pool
+    // denies pre-sizing probes (tables fall back cleanly to capacity 0).
+    {
+        // 100,000 unique rows (~1,562 distinct per partition, ~64 rows per chunk
+        // slice). Phase-2 pre-size probes request >= 36 KiB at `reservation.size() == 0`,
+        // while incremental chunk merges and output batches start well under 32 KiB.
+        const PROBE_ROWS: usize = 100_000;
+        let single_schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let mut s_batches = Vec::new();
+        let mut cursor = 0usize;
+        while cursor < PROBE_ROWS {
+            let len = (PROBE_ROWS - cursor).min(BATCH_ROWS);
+            s_batches.push(RecordBatch::try_new(
+                Arc::clone(&single_schema),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(
+                        (cursor..cursor + len).map(|i| i as i64),
+                    )),
+                    Arc::new(Int64Array::from_iter_values(
+                        (cursor..cursor + len).map(|i| (i % 10) as i64),
+                    )),
+                ],
+            )?);
+            cursor += len;
+        }
+        let s_table = Arc::new(MemTable::try_new(single_schema, vec![s_batches])?);
+
+        #[derive(Debug)]
+        struct DenyFinalizeProbePool {
+            inner: GreedyMemoryPool,
+            denied_probes: std::sync::atomic::AtomicUsize,
+        }
+        impl std::fmt::Display for DenyFinalizeProbePool {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "DenyFinalizeProbePool({})", self.inner)
+            }
+        }
+        impl MemoryPool for DenyFinalizeProbePool {
+            fn name(&self) -> &str {
+                "DenyFinalizeProbePool"
+            }
+            fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+                self.inner.grow(reservation, additional)
+            }
+            fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
+                self.inner.shrink(reservation, shrink)
+            }
+            fn try_grow(
+                &self,
+                reservation: &MemoryReservation,
+                additional: usize,
+            ) -> Result<()> {
+                if reservation.size() == 0
+                    && reservation.consumer().name().ends_with("Finalize")
+                    && additional >= 32_768
+                {
+                    self.denied_probes
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return Err(DataFusionError::ResourcesExhausted(
+                        "simulated denied Phase-2 pre-size probe".into(),
+                    ));
+                }
+                self.inner.try_grow(reservation, additional)
+            }
+            fn reserved(&self) -> usize {
+                self.inner.reserved()
+            }
+            fn memory_limit(&self) -> MemoryLimit {
+                MemoryLimit::Infinite
+            }
+        }
+
+        let deny_pool = Arc::new(DenyFinalizeProbePool {
+            inner: GreedyMemoryPool::new(64 * 1024 * 1024),
+            denied_probes: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&deny_pool) as _)
+            .with_disk_manager_builder(
+                DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
+            )
+            .build_arc()?;
+        let mut cfg = SessionConfig::new()
+            .with_target_partitions(1)
+            .with_batch_size(512);
+        cfg.options_mut().execution.morsel_mode =
+            datafusion::config::MorselMode::Required;
+        let state = SessionStateBuilder::new_with_default_features()
+            .with_config(cfg)
+            .with_runtime_env(runtime)
+            .with_query_planner(Arc::new(MorselQueryPlanner::new(
+                NonZeroUsize::new(1).unwrap(),
+            )))
+            .build();
+        let ctx = SessionContext::new_with_state(state);
+        ctx.register_table("s", Arc::clone(&s_table) as _)?;
+
+        for sql in [
+            "SELECT k, COUNT(*) AS c FROM s GROUP BY k",
+            "SELECT k, COUNT(*) AS c, SUM(v) AS sv FROM s GROUP BY k",
+            "SELECT k, v, COUNT(*) AS c FROM s GROUP BY k, v",
+        ] {
+            let before_denied = deny_pool
+                .denied_probes
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let plan = physical(&ctx, sql).await?;
+            let out = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+            let total_rows: usize = out.iter().map(RecordBatch::num_rows).sum();
+            assert_eq!(total_rows, PROBE_ROWS, "{sql}");
+            let after_denied = deny_pool
+                .denied_probes
+                .load(std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(
+                after_denied - before_denied,
+                64,
+                "{sql}: expected all 64 partition pre-size probes to be denied"
+            );
+            assert_eq!(
+                metric(plan.as_ref(), "phase2_presized_partitions"),
+                0,
+                "{sql}: denied pre-size probes must NOT increment phase2_presized_partitions"
+            );
+            assert_eq!(
+                metric(plan.as_ref(), "phase2_presized_groups"),
+                0,
+                "{sql}: denied pre-size probes must NOT increment phase2_presized_groups"
+            );
+            assert_eq!(deny_pool.reserved(), 0, "{sql}: leaked memory");
+        }
+    }
+
+    Ok(())
+}
