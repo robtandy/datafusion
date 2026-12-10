@@ -4854,3 +4854,412 @@ async fn shared_radix_stays_inactive_when_in_ram_and_activates_lazily_on_pressur
 
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn high_cardinality_group_by_reuses_capacity_bypasses_preagg_presizes_phase2_and_packs_multi_int()
+-> Result<()> {
+    const WORKERS: usize = 2;
+    const BATCH_ROWS: usize = 4_096;
+    // 10 batches per worker = 40,960 rows per worker:
+    // - batch 0..1 crosses RADIX_TRANSITION_GROUPS (4,096)
+    // - batch 2..5 crosses PREAGG_FLUSH_GROUPS (16,384) -> triggers adaptive bypass on r >= 0.75
+    // - batch 6..9 executes direct radix scatter without touching worker-local hash table!
+    const BATCHES_PER_WORKER: usize = 10;
+
+    let make_unique_table =
+        |nullable: bool, inject_nulls: bool, rounds: usize| -> Result<Arc<MemTable>> {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("watch_id", DataType::Int64, nullable),
+                Field::new("client_ip", DataType::Int32, nullable),
+                Field::new("is_refresh", DataType::Int32, false),
+                Field::new("res_width", DataType::Int64, false),
+                Field::new("tag", DataType::Utf8, false),
+            ]));
+            let mut parts: Vec<Vec<RecordBatch>> = Vec::with_capacity(WORKERS);
+            for w in 0..WORKERS {
+                let mut batches = Vec::with_capacity(BATCHES_PER_WORKER * rounds);
+                for _ in 0..rounds {
+                    for b in 0..BATCHES_PER_WORKER {
+                        let base = (w * BATCHES_PER_WORKER + b) * BATCH_ROWS;
+                        let watch_ids: ArrayRef = if inject_nulls {
+                            Arc::new(Int64Array::from_iter((0..BATCH_ROWS).map(|i| {
+                                let id = (base + i) as i64;
+                                if id % 1009 == 0 {
+                                    None
+                                } else {
+                                    Some(id * 3 - 500_000)
+                                }
+                            })))
+                        } else {
+                            Arc::new(Int64Array::from_iter_values(
+                                (0..BATCH_ROWS)
+                                    .map(|i| ((base + i) as i64) * 3 - 500_000),
+                            ))
+                        };
+                        let client_ips: ArrayRef = if inject_nulls {
+                            Arc::new(Int32Array::from_iter((0..BATCH_ROWS).map(|i| {
+                                let id = base + i;
+                                if id % 1511 == 0 {
+                                    None
+                                } else {
+                                    Some(((id * 7) as i32).wrapping_sub(100_000))
+                                }
+                            })))
+                        } else {
+                            Arc::new(Int32Array::from_iter_values((0..BATCH_ROWS).map(
+                                |i| (((base + i) * 7) as i32).wrapping_sub(100_000),
+                            )))
+                        };
+                        let is_refresh: ArrayRef =
+                            Arc::new(Int32Array::from_iter_values(
+                                (0..BATCH_ROWS).map(|i| ((base + i) % 5) as i32),
+                            ));
+                        let res_width: ArrayRef = Arc::new(Int64Array::from_iter_values(
+                            (0..BATCH_ROWS).map(|i| (1000 + (base + i) % 920) as i64),
+                        ));
+                        let tag: ArrayRef = Arc::new(StringArray::from_iter_values(
+                            (0..BATCH_ROWS).map(|i| format!("t{}", (base + i) % 13)),
+                        ));
+                        batches.push(RecordBatch::try_new(
+                            Arc::clone(&schema),
+                            vec![watch_ids, client_ips, is_refresh, res_width, tag],
+                        )?);
+                    }
+                }
+                parts.push(batches);
+            }
+            Ok(Arc::new(MemTable::try_new(schema, parts)?))
+        };
+
+    let make_ctx = |pool: Arc<dyn MemoryPool>,
+                    enable_spill: bool,
+                    table: Arc<MemTable>|
+     -> Result<SessionContext> {
+        let mut rt_builder = RuntimeEnvBuilder::new().with_memory_pool(pool);
+        if !enable_spill {
+            rt_builder = rt_builder.with_disk_manager_builder(
+                DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
+            );
+        }
+        let runtime = rt_builder.build_arc()?;
+        let mut cfg = SessionConfig::new()
+            .with_target_partitions(WORKERS)
+            .with_batch_size(BATCH_ROWS);
+        cfg.options_mut().execution.morsel_mode =
+            datafusion::config::MorselMode::Required;
+        let state = SessionStateBuilder::new_with_default_features()
+            .with_config(cfg)
+            .with_runtime_env(runtime)
+            .with_query_planner(Arc::new(MorselQueryPlanner::new(
+                NonZeroUsize::new(WORKERS).unwrap(),
+            )))
+            .build();
+        let ctx = SessionContext::new_with_state(state);
+        ctx.register_table("t", table)?;
+        Ok(ctx)
+    };
+
+    let make_stock_ctx = |table: Arc<MemTable>| -> Result<SessionContext> {
+        let mut cfg = SessionConfig::new()
+            .with_target_partitions(WORKERS)
+            .with_batch_size(BATCH_ROWS);
+        cfg.options_mut().execution.morsel_mode = datafusion::config::MorselMode::Off;
+        let ctx = SessionContext::new_with_config(cfg);
+        ctx.register_table("t", table)?;
+        Ok(ctx)
+    };
+
+    // 1. Q33-style unique (r = 1.0) multi-int GROUP BY on non-null, nullable zero-null,
+    //    and nullable with injected NULLs (testing optimistic PackedMultiInt promotion).
+    let q33_sql = "SELECT watch_id, client_ip, COUNT(*) AS c, SUM(is_refresh) AS sr, \
+                   AVG(res_width) AS ar, MIN(res_width) AS mn, MAX(res_width) AS mx \
+                   FROM t GROUP BY watch_id, client_ip \
+                   ORDER BY watch_id, client_ip LIMIT 50";
+    let group_count_sql = "SELECT watch_id, COUNT(*) AS c FROM t GROUP BY watch_id ORDER BY watch_id LIMIT 50";
+    let non_bypass_sql = "SELECT watch_id, client_ip, STDDEV_SAMP(res_width) AS sd FROM t \
+         GROUP BY watch_id, client_ip ORDER BY watch_id, client_ip LIMIT 50";
+
+    for (label, nullable, inject_nulls) in [
+        ("non_nullable", false, false),
+        ("nullable_no_nulls", true, false),
+        ("nullable_with_nulls", true, true),
+    ] {
+        let table = make_unique_table(nullable, inject_nulls, 1)?;
+        let stock = make_stock_ctx(Arc::clone(&table))?;
+        let unbounded: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let ctx = make_ctx(Arc::clone(&unbounded), false, Arc::clone(&table))?;
+
+        // Q33-style multi-column GROUP BY: capacity reuse + direct scatter + Phase-2 pre-sizing.
+        let plan = physical(&ctx, q33_sql).await?;
+        assert_eq!(plan.name(), "MorselExec", "{label}/q33");
+        let actual = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+        let expected = stock.sql(q33_sql).await?.collect().await?;
+        assert_eq!(
+            sorted_rows(&actual)?,
+            sorted_rows(&expected)?,
+            "{label}/q33"
+        );
+        assert!(
+            metric(plan.as_ref(), "preagg_reused_flushes") >= 1,
+            "{label}/q33: expected worker-local preagg capacity reuse"
+        );
+        assert!(
+            metric(plan.as_ref(), "direct_scatter_rows") > 0,
+            "{label}/q33: expected adaptive low-dedup bypass to engage on r = 1.0"
+        );
+        assert!(
+            metric(plan.as_ref(), "phase2_presized_partitions") > 0,
+            "{label}/q33: expected Phase-2 partition pre-sizing"
+        );
+
+        // GroupCountSink on unique int64 keys: capacity reuse + direct scatter + Phase-2 pre-sizing.
+        let gc_plan = physical(&ctx, group_count_sql).await?;
+        assert_eq!(gc_plan.name(), "MorselExec", "{label}/gc");
+        let gc_actual = collect(Arc::clone(&gc_plan), ctx.task_ctx()).await?;
+        let gc_expected = stock.sql(group_count_sql).await?.collect().await?;
+        assert_eq!(
+            sorted_rows(&gc_actual)?,
+            sorted_rows(&gc_expected)?,
+            "{label}/gc"
+        );
+        assert!(
+            metric(gc_plan.as_ref(), "preagg_reused_flushes") >= 1,
+            "{label}/gc: expected capacity reuse"
+        );
+        assert!(
+            metric(gc_plan.as_ref(), "direct_scatter_rows") > 0,
+            "{label}/gc: expected adaptive bypass on r = 1.0"
+        );
+        assert!(
+            metric(gc_plan.as_ref(), "phase2_presized_partitions") > 0,
+            "{label}/gc: expected Phase-2 pre-sizing"
+        );
+
+        // Non-bypassable accumulator (STDDEV_SAMP): bypass MUST stay off, capacity still reused.
+        let nb_plan = physical(&ctx, non_bypass_sql).await?;
+        assert_eq!(nb_plan.name(), "MorselExec", "{label}/stddev");
+        let nb_actual = collect(Arc::clone(&nb_plan), ctx.task_ctx()).await?;
+        let nb_expected = stock.sql(non_bypass_sql).await?.collect().await?;
+        assert_eq!(
+            sorted_rows(&nb_actual)?,
+            sorted_rows(&nb_expected)?,
+            "{label}/stddev"
+        );
+        assert_eq!(
+            metric(nb_plan.as_ref(), "direct_scatter_rows"),
+            0,
+            "{label}/stddev: STDDEV_SAMP must not raw-bypass"
+        );
+        assert!(
+            metric(nb_plan.as_ref(), "preagg_reused_flushes") >= 1,
+            "{label}/stddev: expected preagg capacity reuse"
+        );
+    }
+
+    // 2. Skewed workload (r < 0.75): pre-aggregation MUST remain active (direct_scatter_rows == 0)
+    //    while reusing capacity across flushes and pre-sizing Phase 2.
+    {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("watch_id", DataType::Int64, false),
+            Field::new("client_ip", DataType::Int32, false),
+            Field::new("is_refresh", DataType::Int32, false),
+            Field::new("res_width", DataType::Int64, false),
+        ]));
+        // 17,000 distinct keys repeated 4 times across each worker -> r ≈ 0.25 (< 0.75)
+        // after RADIX_TRANSITION_GROUPS (4,096) and PREAGG_FLUSH_GROUPS (16,384).
+        let distinct_per_worker = 17_000usize;
+        let total_per_worker = distinct_per_worker * 4;
+        let mut parts: Vec<Vec<RecordBatch>> = Vec::with_capacity(WORKERS);
+        for w in 0..WORKERS {
+            let mut batches = Vec::new();
+            let mut cursor = 0usize;
+            while cursor < total_per_worker {
+                let len = (total_per_worker - cursor).min(BATCH_ROWS);
+                let mut wids = Vec::with_capacity(len);
+                let mut ips = Vec::with_capacity(len);
+                let mut refr = Vec::with_capacity(len);
+                let mut resw = Vec::with_capacity(len);
+                for off in 0..len {
+                    let row = cursor + off;
+                    // Repeat each group 4 times within the flush window so r = 0.25.
+                    let k = (row / 4) + w * 1_000;
+                    wids.push(k as i64);
+                    ips.push((k % 10_000) as i32);
+                    refr.push((row % 3) as i32);
+                    resw.push((800 + row % 400) as i64);
+                }
+                batches.push(RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int64Array::from(wids)),
+                        Arc::new(Int32Array::from(ips)),
+                        Arc::new(Int32Array::from(refr)),
+                        Arc::new(Int64Array::from(resw)),
+                    ],
+                )?);
+                cursor += len;
+            }
+            parts.push(batches);
+        }
+        let skewed_table = Arc::new(MemTable::try_new(schema, parts)?);
+        let stock = make_stock_ctx(Arc::clone(&skewed_table))?;
+        let unbounded: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let ctx = make_ctx(unbounded, false, Arc::clone(&skewed_table))?;
+
+        for (label, sql) in [("skewed_q33", q33_sql), ("skewed_gc", group_count_sql)] {
+            let plan = physical(&ctx, sql).await?;
+            let actual = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+            let expected = stock.sql(sql).await?.collect().await?;
+            assert_eq!(sorted_rows(&actual)?, sorted_rows(&expected)?, "{label}");
+            assert_eq!(
+                metric(plan.as_ref(), "direct_scatter_rows"),
+                0,
+                "{label}: skewed r = 0.25 must keep worker-local pre-aggregation active"
+            );
+            assert!(
+                metric(plan.as_ref(), "preagg_reused_flushes") >= 1,
+                "{label}: expected capacity reuse across pre-agg flushes"
+            );
+            assert!(
+                metric(plan.as_ref(), "phase2_presized_partitions") > 0,
+                "{label}: expected Phase-2 pre-sizing"
+            );
+        }
+    }
+
+    // 3. Bounded-memory spilling + bounded-memory non-spilling SharedRadixAggState
+    //    on unique multi-int (i64, i32) keys: exact parity and 0 leaked bytes.
+    {
+        let table = make_unique_table(false, false, 1)?;
+        let stock = make_stock_ctx(Arc::clone(&table))?;
+        let expected_q33 = stock.sql(q33_sql).await?.collect().await?;
+        let expected_gc = stock.sql(group_count_sql).await?.collect().await?;
+
+        // 3a. Tight GreedyMemoryPool WITH spilling enabled (2 MiB): spills cleanly.
+        let spill_pool = Arc::new(PeakTrackingGreedyPool::new(2 * 1024 * 1024));
+        let spill_ctx = make_ctx(Arc::clone(&spill_pool) as _, true, Arc::clone(&table))?;
+        for (label, sql, expected) in [
+            ("spill_q33", q33_sql, &expected_q33),
+            ("spill_gc", group_count_sql, &expected_gc),
+        ] {
+            let plan = physical(&spill_ctx, sql).await?;
+            let actual = collect(Arc::clone(&plan), spill_ctx.task_ctx()).await?;
+            assert_eq!(sorted_rows(&actual)?, sorted_rows(expected)?, "{label}");
+            assert_eq!(spill_pool.reserved(), 0, "{label}: leaked memory");
+        }
+
+        // 3b. Tight GreedyMemoryPool WITHOUT spilling (12 MiB) over 4 rounds of keys:
+        //     mem_chunks exceed 75% of pool, lazily activating SharedRadixAggState
+        //     cleanly with direct_scatter_rows == 0 and 0 leaked bytes.
+        let dup_table = make_unique_table(false, false, 4)?;
+        let dup_stock = make_stock_ctx(Arc::clone(&dup_table))?;
+        let expected_dup_q33 = dup_stock.sql(q33_sql).await?.collect().await?;
+        let shared_pool = Arc::new(PeakTrackingGreedyPool::new(12 * 1024 * 1024));
+        let shared_ctx =
+            make_ctx(Arc::clone(&shared_pool) as _, false, Arc::clone(&dup_table))?;
+        let plan = physical(&shared_ctx, q33_sql).await?;
+        let actual = collect(Arc::clone(&plan), shared_ctx.task_ctx()).await?;
+        assert_eq!(
+            sorted_rows(&actual)?,
+            sorted_rows(&expected_dup_q33)?,
+            "shared_q33"
+        );
+        assert_eq!(
+            metric(plan.as_ref(), "shared_radix_activations"),
+            1,
+            "shared_q33: expected SharedRadixAggState activation under tight non-spilling pool"
+        );
+        assert_eq!(
+            metric(plan.as_ref(), "direct_scatter_rows"),
+            0,
+            "shared_q33: direct scatter must stay disabled under SharedRadixAggState"
+        );
+        assert_eq!(shared_pool.reserved(), 0, "shared_q33: leaked memory");
+
+        // 3c. Too-small non-spilling pool (1 MiB): returns ResourcesExhausted with 0 leaked bytes.
+        let oom_pool = Arc::new(PeakTrackingGreedyPool::new(1024 * 1024));
+        let oom_ctx = make_ctx(Arc::clone(&oom_pool) as _, false, Arc::clone(&table))?;
+        let oom_plan = physical(&oom_ctx, q33_sql).await?;
+        let oom_err = collect(oom_plan, oom_ctx.task_ctx())
+            .await
+            .expect_err("expected ResourcesExhausted on 1 MiB non-spilling pool");
+        assert!(
+            matches!(oom_err, DataFusionError::ResourcesExhausted(_)),
+            "expected ResourcesExhausted, got {oom_err}"
+        );
+        assert_eq!(oom_pool.reserved(), 0, "oom_q33: leaked memory");
+    }
+
+    // 4. All packed multi-int SQL key type combinations <= 16 bytes (including dates,
+    //    timestamps with timezone, signed negative/MIN/MAX values, and 3-column keys).
+    {
+        let ts_utc = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k_i8", DataType::Int8, false),
+            Field::new("k_u16", DataType::UInt16, false),
+            Field::new("k_i32", DataType::Int32, false),
+            Field::new("k_i64", DataType::Int64, false),
+            Field::new("k_u64", DataType::UInt64, false),
+            Field::new("k_d32", DataType::Date32, false),
+            Field::new("k_ts", ts_utc.clone(), false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let n = 6_000usize;
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int8Array::from_iter_values((0..n).map(|i| match i % 5 {
+                    0 => i8::MIN,
+                    1 => -1,
+                    2 => 0,
+                    3 => 42,
+                    _ => i8::MAX,
+                }))),
+                Arc::new(UInt16Array::from_iter_values(
+                    (0..n).map(|i| (i % 700) as u16),
+                )),
+                Arc::new(Int32Array::from_iter_values(
+                    (0..n).map(|i| (i as i32) - 3_000),
+                )),
+                Arc::new(Int64Array::from_iter_values(
+                    (0..n).map(|i| ((i as i64) - 3_000) * 1_000_000_000),
+                )),
+                Arc::new(UInt64Array::from_iter_values(
+                    (0..n).map(|i| u64::MAX - (i as u64) * 17),
+                )),
+                Arc::new(Date32Array::from_iter_values(
+                    (0..n).map(|i| 19_000 + (i % 365) as i32),
+                )),
+                Arc::new(
+                    TimestampMicrosecondArray::from_iter_values(
+                        (0..n).map(|i| 1_700_000_000_000_000i64 + (i % 500) as i64),
+                    )
+                    .with_data_type(ts_utc),
+                ),
+                Arc::new(Int64Array::from_iter_values((0..n).map(|i| i as i64))),
+            ],
+        )?;
+        let table = Arc::new(MemTable::try_new(
+            Arc::clone(&schema),
+            vec![vec![batch.slice(0, 3_000)], vec![batch.slice(3_000, 3_000)]],
+        )?);
+        let stock = make_stock_ctx(Arc::clone(&table))?;
+        let unbounded: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let ctx = make_ctx(unbounded, false, Arc::clone(&table))?;
+
+        for sql in [
+            "SELECT k_i8, k_u16, k_i32, COUNT(*), SUM(v) FROM t GROUP BY k_i8, k_u16, k_i32",
+            "SELECT k_i32, k_d32, COUNT(*), SUM(v) FROM t GROUP BY k_i32, k_d32",
+            "SELECT k_i64, k_u64, COUNT(*), SUM(v) FROM t GROUP BY k_i64, k_u64",
+            "SELECT k_ts, k_d32, k_i32, COUNT(*), SUM(v) FROM t GROUP BY k_ts, k_d32, k_i32",
+        ] {
+            let plan = physical(&ctx, sql).await?;
+            assert_eq!(plan.name(), "MorselExec", "{sql}");
+            let actual = collect(plan, ctx.task_ctx()).await?;
+            let expected = stock.sql(sql).await?.collect().await?;
+            assert_eq!(sorted_rows(&actual)?, sorted_rows(&expected)?, "{sql}");
+        }
+    }
+
+    Ok(())
+}
