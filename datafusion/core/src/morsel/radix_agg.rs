@@ -47,6 +47,48 @@ pub(super) const RADIX_TRANSITION_GROUPS: usize = 4_096;
 pub(super) const PREAGG_FLUSH_GROUPS: usize = 16_384;
 pub(super) const PREAGG_FLUSH_BYTES: usize = 4 * 1024 * 1024;
 
+/// Minimum batch size for adaptive direct radix scatter so tiny filtered views
+/// still accumulate in the worker-local table instead of fragmenting `mem_chunks`.
+pub(super) const MIN_DIRECT_SCATTER_ROWS: usize = 1_024;
+
+/// Number of bypassed rows after which adaptive direct radix scatter pauses for
+/// one pre-aggregation flush window to re-probe distinct ratio in case input
+/// key distribution changed from unique to skewed.
+pub(super) const DIRECT_SCATTER_REPROBE_ROWS: usize = 524_288;
+
+/// Conservative upper bound on Phase-2 hash table pre-sizing per partition.
+pub(super) const MAX_PHASE2_PRESIZE_ROWS: usize = 4 * 1024 * 1024;
+
+/// Return `true` when `groups / rows >= 0.75` (low pre-aggregation reduction).
+#[inline]
+pub(super) fn is_low_dedup_ratio(groups: usize, rows: usize) -> bool {
+    rows > 0 && groups.saturating_mul(4) >= rows.saturating_mul(3)
+}
+
+/// Compute a conservative Phase-2 partition hash table pre-size hint from the
+/// known incoming partition row count while respecting `memory_pool` headroom.
+pub(super) fn compute_phase2_presize_hint(
+    part_rows: usize,
+    worker_count: usize,
+    pool: &Arc<dyn MemoryPool>,
+) -> usize {
+    if part_rows == 0 {
+        return 0;
+    }
+    let capped = part_rows.min(MAX_PHASE2_PRESIZE_ROWS);
+    match pool.memory_limit() {
+        MemoryLimit::Infinite => capped,
+        MemoryLimit::Finite(limit) => {
+            const EST_BYTES_PER_GROUP: usize = 64;
+            let avail = limit.saturating_sub(pool.reserved());
+            let worker_budget = avail / worker_count.max(1).saturating_mul(2);
+            let affordable = worker_budget / EST_BYTES_PER_GROUP;
+            capped.min(affordable)
+        }
+        MemoryLimit::Unknown => capped.min(65_536),
+    }
+}
+
 /// Fixed seed shared across all workers and recursive levels for `GROUP BY`
 /// radix hashing.
 const GROUP_HASH_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
@@ -398,6 +440,13 @@ pub(super) trait RadixGroupMerger: Send + Sync + 'static {
     fn partial_schema(&self) -> &SchemaRef;
     fn num_group_cols(&self) -> usize;
     fn new_table(&self, reservation: MemoryReservation) -> Result<Self::Table>;
+    fn new_table_with_capacity(
+        &self,
+        reservation: MemoryReservation,
+        _estimated_groups: usize,
+    ) -> Result<Self::Table> {
+        self.new_table(reservation)
+    }
     fn merge_partial_batch(
         &self,
         table: &mut Self::Table,
@@ -509,6 +558,24 @@ impl<M: RadixGroupMerger> SharedRadixAggState<M> {
             Arc::clone(&self.activated),
             Arc::clone(&self.activated_notify),
         )
+    }
+
+    /// Returns `true` if workers may retain worker-local pre-agg hash table
+    /// capacity across `flush_to_radix` calls without risking starving a
+    /// reactive `mem_chunks -> SharedRadixAggState` transition.
+    #[inline]
+    pub(super) fn allow_keep_preagg_capacity(&self, retained_bytes: usize) -> bool {
+        if self.is_activated() {
+            return false;
+        }
+        match self.memory_pool.memory_limit() {
+            MemoryLimit::Infinite => true,
+            MemoryLimit::Finite(limit) if limit > 0 => {
+                let half = limit / 2;
+                self.memory_pool.reserved().saturating_add(retained_bytes) < half
+            }
+            MemoryLimit::Unknown | MemoryLimit::Finite(_) => false,
+        }
     }
 
     /// Returns `true` if shared radix deduplication is already active or if
@@ -849,6 +916,7 @@ pub(super) struct RadixFinalizeConfig<'a> {
     pub(super) consumer_name: &'static str,
     pub(super) result_operators: ResultOpsRef,
     pub(super) measurement: Option<Arc<RunMetrics>>,
+    pub(super) presized_partitions: Option<Arc<AtomicUsize>>,
 }
 
 /// Parallelize partition finalization when in-memory, or stream-replay spilled
@@ -1006,6 +1074,7 @@ pub(super) async fn finalize_and_emit_radix<M: RadixGroupMerger>(
         let batch_size = cfg.batch_size;
         let tx = tx.clone();
         let measurement = cfg.measurement.clone();
+        let presized_partitions = cfg.presized_partitions.clone();
 
         tasks.spawn(async move {
             loop {
@@ -1020,10 +1089,19 @@ pub(super) async fn finalize_and_emit_radix<M: RadixGroupMerger>(
                     continue;
                 }
                 let est = mem_part_bytes[p];
+                let part_rows: usize =
+                    mem_chunks.iter().map(|chunk| chunk.part_range(p).1).sum();
+                let presize_hint =
+                    compute_phase2_presize_hint(part_rows, worker_count, &pool);
+                if presize_hint > 0
+                    && let Some(counter) = presized_partitions.as_ref()
+                {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
                 let part_res = MemoryConsumer::new(consumer_name)
                     .with_can_spill(spill.is_some())
                     .register(&pool);
-                let mut table = merger.new_table(part_res)?;
+                let mut table = merger.new_table_with_capacity(part_res, presize_hint)?;
                 let mut merge_err = None;
                 for chunk in mem_chunks.iter() {
                     let (off, len) = chunk.part_range(p);
