@@ -119,6 +119,10 @@ pub(in crate::morsel) struct BulkFilterPlan {
     pub(in crate::morsel) compiled_filter: Option<CompiledFilter>,
     pub(in crate::morsel) bulk_to_output: Option<Vec<usize>>,
     pub(in crate::morsel) output_schema: SchemaRef,
+    /// True when the inner `FileSource` returned `PushedDown::No` for static
+    /// filters so a residual `Operator::Filter` still runs downstream in
+    /// `consume_view`.
+    pub(in crate::morsel) has_residual_scan_filter: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1254,12 +1258,12 @@ impl ParquetScan {
     }
 
     /// Returns `true` for a static-only scan where multi-column fixed-width
-    /// predicates already decode >= 75% of the projected row width and every
-    /// remaining non-predicate payload column is narrow fixed-width (e.g.
-    /// TPC-H Q06 / Q19 fixed-width scans). Returns `false` when any predicate
-    /// column is variable-length (strings/binaries), because Parquet
-    /// `RowFilter` predicate chaining avoids decoding expensive variable-length
-    /// columns on pruned rows.
+    /// non-equality predicates already decode > 75% of the projected row width
+    /// and every remaining non-predicate payload column is narrow fixed-width.
+    /// Returns `false` when any predicate column is variable-length
+    /// (strings/binaries), because Parquet `RowFilter` predicate chaining
+    /// avoids decoding expensive variable-length columns on pruned rows (e.g.
+    /// ClickBench Q23).
     fn should_force_bulk_narrow_static_payload(&self, parquet: &ParquetSource) -> bool {
         if self.bulk_scan_plan.is_none() && !self.has_inexact_static_row_filter {
             return false;
@@ -1358,20 +1362,16 @@ impl ParquetScan {
         {
             return true;
         }
-        let mut non_pred_payload_cols = 0usize;
-        let mut has_varlen_non_pred = false;
-        for field in self.schema.fields() {
-            if !pred_cols.contains(field.name()) {
-                non_pred_payload_cols += 1;
-                if fixed_type_byte_width(field.data_type()).is_none() {
-                    has_varlen_non_pred = true;
-                }
-            }
+        if pred_cols.len() != 1 {
+            return false;
         }
-        if has_varlen_non_pred || non_pred_payload_cols >= 3 {
-            return true;
-        }
-        if pred_cols.len() != 1 || non_pred_payload_cols < 2 {
+        let non_pred_payload_cols = self
+            .schema
+            .fields()
+            .iter()
+            .filter(|f| !pred_cols.contains(f.name()))
+            .count();
+        if non_pred_payload_cols < 2 {
             return false;
         }
         let (interval_sel, remaining) = self.analyze_interval_selectivity(&[]);
@@ -1703,6 +1703,7 @@ impl ParquetScan {
                 compiled_filter,
                 bulk_to_output,
                 output_schema: Arc::clone(&self.schema),
+                has_residual_scan_filter: self.has_inexact_static_row_filter,
             }))
         } else {
             None
@@ -1778,6 +1779,11 @@ impl ParquetScan {
         } else {
             read_ahead
         };
+        let track_output_selectivity = !pushed_dynamic_filter
+            && !self.has_inexact_static_row_filter
+            && bulk_filter_plan
+                .as_ref()
+                .is_some_and(|p| p.compiled_filter.is_some());
         let (publish, phase2, ready) = ready::channel(
             ready_capacity,
             measurement.cloned(),
@@ -1800,7 +1806,8 @@ impl ParquetScan {
                 &self.metrics,
             )
             .with_prefer_rf_wave1(prefer_rf_wave1)
-            .with_skip_bulk_probe(skip_bulk_probe);
+            .with_skip_bulk_probe(skip_bulk_probe)
+            .with_track_output_selectivity(track_output_selectivity);
             if let Some(skip) = row_filter_skip {
                 ctx = ctx.with_row_filter_skip(skip);
             }

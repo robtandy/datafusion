@@ -2790,9 +2790,9 @@ impl Pipeline {
             // Dynamic join scans and inexact-wrapper scans still include
             // downstream execution because the filter/probe runs there.
             let time_downstream = join_state.is_some()
-                || bulk_plan
-                    .as_ref()
-                    .is_none_or(|p| p.compiled_filter.is_none());
+                || bulk_plan.as_ref().is_none_or(|p| {
+                    p.compiled_filter.is_none() || p.has_residual_scan_filter
+                });
             let mut rg_cpu_ns: u64 = 0;
             let mut rg_output_rows: u64 = 0;
             while let Some(batch) = {

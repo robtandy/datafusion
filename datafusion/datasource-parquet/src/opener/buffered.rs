@@ -228,11 +228,13 @@ struct ProbeWindowStats {
     rf_samples: usize,
     rf_cost_ns: u128,
     rf_rows: u128,
+    rf_output_samples: usize,
     rf_output_rows: u128,
     rf_output_tracked_rows: u128,
     bulk_samples: usize,
     bulk_cost_ns: u128,
     bulk_rows: u128,
+    bulk_output_samples: usize,
     bulk_output_rows: u128,
     bulk_output_tracked_rows: u128,
 }
@@ -250,7 +252,14 @@ impl ProbeWindowStats {
         self.bulk_cost_ns as f64 / self.bulk_rows.max(1) as f64
     }
 
+    /// Observed surviving-row fraction only when every sample in this probe
+    /// window reported `output_rows`, preventing partial-reporting bias.
     fn observed_surviving_ratio(&self) -> Option<f64> {
+        if self.rf_output_samples != self.rf_samples
+            || self.bulk_output_samples != self.bulk_samples
+        {
+            return None;
+        }
         let tracked_in = self
             .rf_output_tracked_rows
             .saturating_add(self.bulk_output_tracked_rows);
@@ -282,6 +291,7 @@ struct ControllerState {
     phase: ControllerPhase,
     epoch: u64,
     stats: ProbeWindowStats,
+    last_observed_surviving_ratio: Option<f64>,
 }
 
 type CandidateSignature = Arc<Vec<String>>;
@@ -543,6 +553,7 @@ pub struct AdaptiveRowFilterContext {
     skip_row_filter_conjunct: Option<RowFilterSkipPredicate>,
     prefer_rf_wave1: bool,
     skip_bulk_probe: bool,
+    track_output_selectivity: bool,
     alt_seq: AtomicUsize,
     controller: Mutex<ControllerState>,
     rf_orders: Mutex<HashMap<CandidateSignature, RowFilterOrderBandit>>,
@@ -588,6 +599,7 @@ impl AdaptiveRowFilterContext {
             skip_row_filter_conjunct: None,
             prefer_rf_wave1: false,
             skip_bulk_probe: false,
+            track_output_selectivity: false,
             alt_seq: AtomicUsize::new(0),
             controller: Mutex::new(ControllerState {
                 phase: ControllerPhase::InitialProbe {
@@ -596,6 +608,7 @@ impl AdaptiveRowFilterContext {
                 },
                 epoch: 1,
                 stats: ProbeWindowStats::default(),
+                last_observed_surviving_ratio: None,
             }),
             rf_orders: Mutex::new(HashMap::new()),
             metrics,
@@ -618,6 +631,26 @@ impl AdaptiveRowFilterContext {
     pub fn with_skip_bulk_probe(mut self, skip: bool) -> Self {
         self.skip_bulk_probe = skip;
         self
+    }
+
+    #[doc(hidden)]
+    pub fn with_track_output_selectivity(mut self, track: bool) -> Self {
+        self.track_output_selectivity = track;
+        self
+    }
+
+    fn is_observed_high_pruning(&self) -> bool {
+        self.controller
+            .lock()
+            .last_observed_surviving_ratio
+            .is_some_and(|sel| sel <= 0.25)
+    }
+
+    fn is_high_pruning_or_initial(&self) -> bool {
+        self.controller
+            .lock()
+            .last_observed_surviving_ratio
+            .is_none_or(|sel| sel <= 0.25)
     }
 
     pub(crate) fn analyzer(&self) -> Option<&ConjunctAnalyzer> {
@@ -707,6 +740,7 @@ impl AdaptiveRowFilterContext {
                         phase,
                         epoch: state_epoch,
                         stats,
+                        ..
                     } = &mut *guard;
                     let (chosen, epoch) = match phase {
                         ControllerPhase::InitialProbe {
@@ -916,6 +950,7 @@ impl AdaptiveRowFilterContext {
                 state.stats.rf_rows =
                     state.stats.rf_rows.saturating_add(input_rows as u128);
                 if let Some(out) = output_rows {
+                    state.stats.rf_output_samples += 1;
                     state.stats.rf_output_rows =
                         state.stats.rf_output_rows.saturating_add(out as u128);
                     state.stats.rf_output_tracked_rows = state
@@ -931,6 +966,7 @@ impl AdaptiveRowFilterContext {
                 state.stats.bulk_rows =
                     state.stats.bulk_rows.saturating_add(input_rows as u128);
                 if let Some(out) = output_rows {
+                    state.stats.bulk_output_samples += 1;
                     state.stats.bulk_output_rows =
                         state.stats.bulk_output_rows.saturating_add(out as u128);
                     state.stats.bulk_output_tracked_rows = state
@@ -945,6 +981,9 @@ impl AdaptiveRowFilterContext {
                 if state.stats.rf_samples >= probe_target
                     && state.stats.bulk_samples >= probe_target
                 {
+                    if let Some(sel) = state.stats.observed_surviving_ratio() {
+                        state.last_observed_surviving_ratio = Some(sel);
+                    }
                     let rf_cost = state.stats.rf_cost_per_row();
                     let bulk_cost = state.stats.bulk_cost_per_row();
                     let (winner, ratio) = if bulk_cost < rf_cost {
@@ -966,6 +1005,10 @@ impl AdaptiveRowFilterContext {
                 if state.stats.rf_samples >= ADAPTIVE_REPROBE_RGS_PER_MODE
                     && state.stats.bulk_samples >= ADAPTIVE_REPROBE_RGS_PER_MODE
                 {
+                    let observed_sel = state.stats.observed_surviving_ratio();
+                    if let Some(sel) = observed_sel {
+                        state.last_observed_surviving_ratio = Some(sel);
+                    }
                     let rf_cost = state.stats.rf_cost_per_row();
                     let bulk_cost = state.stats.bulk_cost_per_row();
                     // 5% hysteresis margin avoids thrashing on measurement noise.
@@ -976,10 +1019,7 @@ impl AdaptiveRowFilterContext {
                     // scans (> 50% passing) still switch cleanly at 5%.
                     let rf_to_bulk_margin =
                         if self.config.test_mode_costs_ns_per_row.is_none()
-                            && state
-                                .stats
-                                .observed_surviving_ratio()
-                                .is_some_and(|sel| sel <= 0.25)
+                            && observed_sel.is_some_and(|sel| sel <= 0.25)
                         {
                             0.75
                         } else {
@@ -1079,6 +1119,15 @@ impl RgProbeHandle {
     pub fn add_output_rows(&mut self, rows: u64) {
         self.has_output_rows = true;
         self.output_rows = self.output_rows.saturating_add(rows);
+    }
+
+    /// Record zero surviving rows on reader-side empty row groups only when
+    /// worker-side non-empty row groups also report output rows (avoiding
+    /// selectivity bias on dynamic-join or residual-filter scans).
+    fn record_zero_output_rows_if_tracked(&mut self) {
+        if self.controller.track_output_selectivity {
+            self.add_output_rows(0);
+        }
     }
 
     fn add_cpu_ns(&mut self, ns: u64) {
@@ -5364,6 +5413,29 @@ impl FilteredBufferedReaders {
         wide_column_count || dominant_payload_bytes
     }
 
+    fn has_chained_varlen_predicates(&self) -> bool {
+        if self.row_filter_context.num_predicates() < 2 {
+            return false;
+        }
+        let schema_descr = self.reader_metadata.parquet_schema();
+        (0..schema_descr.num_columns()).any(|leaf_idx| {
+            self.row_filter_context.reads_leaf(leaf_idx)
+                && schema_descr.column(leaf_idx).physical_type()
+                    == PhysicalType::BYTE_ARRAY
+        })
+    }
+
+    fn has_non_pred_varlen_payload(&self) -> bool {
+        let proj_mask = self.projection.projection_mask();
+        let schema_descr = self.reader_metadata.parquet_schema();
+        (0..schema_descr.num_columns()).any(|leaf_idx| {
+            proj_mask.leaf_included(leaf_idx)
+                && !self.row_filter_context.reads_leaf(leaf_idx)
+                && schema_descr.column(leaf_idx).physical_type()
+                    == PhysicalType::BYTE_ARRAY
+        })
+    }
+
     fn should_disable_predicate_cache_for_chained_varlen(&self) -> bool {
         if self.row_filter_context.num_predicates() < 2 {
             return false;
@@ -5393,15 +5465,19 @@ impl FilteredBufferedReaders {
             &[selection],
             self.reader_metadata.metadata(),
         );
-        if self.force_filter_selections
-            || (install_filter && self.adaptive_context.is_some())
-        {
-            // When AdaptiveRowFilterContext is active, BulkDecode already
-            // handles the decode-all-then-filter regime cleanly in one hop.
-            // Use Selectors in RowFilter mode so scattered high-pruning scans
-            // (e.g. ~88% pruned `SearchPhrase <> ''`) actually skip decoding
-            // and UTF-8-validating pruned rows instead of `Auto { threshold: 32 }`
-            // falling back to full-page Mask decoding.
+        let static_adaptive_ctx = install_filter
+            .then_some(self.adaptive_context.as_deref())
+            .flatten()
+            .filter(|ctx| !ctx.has_dynamic_join_filter());
+        let use_varlen_selectors = static_adaptive_ctx.is_some_and(|ctx| {
+            (self.has_chained_varlen_predicates() && ctx.is_high_pruning_or_initial())
+                || (self.has_non_pred_varlen_payload() && ctx.is_observed_high_pruning())
+        });
+        if self.force_filter_selections || use_varlen_selectors {
+            // Narrowly use `Selectors` on static high-pruning variable-length
+            // RowFilter scans so skipped string rows bypass UTF-8 validation
+            // and view decoding without altering dynamic-join Bloom, TopN,
+            // fixed-width, or high-selectivity scans (which keep `Auto`).
             builder = builder.with_row_selection_policy(RowSelectionPolicy::Selectors);
         }
         if install_filter {
@@ -5424,14 +5500,17 @@ impl FilteredBufferedReaders {
             builder = builder.with_row_filter(row_filter);
             if let Some(cap) = self.max_predicate_cache_size {
                 builder = builder.with_max_predicate_cache_size(cap);
-            } else if self.should_disable_predicate_cache_for_chained_varlen() {
+            } else if static_adaptive_ctx
+                .is_some_and(AdaptiveRowFilterContext::is_high_pruning_or_initial)
+                && self.should_disable_predicate_cache_for_chained_varlen()
+            {
                 // `parquet::CachedArrayReader::fetch_batch` decodes entire
                 // `batch_size`-aligned windows (ignoring `RowSelection`) for
                 // columns present in both `RowFilter` and the output
-                // projection. When chaining >= 2 predicates over projected
-                // variable-length columns (e.g. `SearchPhrase <> '' AND URL
-                // LIKE '%google%'`), disabling the predicate cache lets later
-                // predicates skip decoding and UTF-8-validating pruned rows.
+                // projection. On static multi-predicate variable-length scans
+                // (during initial probe or when pruning is high), disabling the
+                // predicate cache lets later predicates skip decoding and UTF-8
+                // validation on pruned rows.
                 builder = builder.with_max_predicate_cache_size(0);
             }
         }
@@ -5790,7 +5869,7 @@ impl FilteredBufferedReaders {
                         DecodeResult::Finished => {
                             if let Some(mut handle) = rg_handle.take() {
                                 handle.add_bytes_fetched(fetched_bytes as u64);
-                                handle.add_output_rows(0);
+                                handle.record_zero_output_rows_if_tracked();
                                 handle.finish(0);
                             }
                             if let Some(meta) = split_meta {
@@ -6216,7 +6295,7 @@ impl FilteredBufferedReaders {
                         }
                         DecodeResult::Finished => {
                             if let Some(mut handle) = rg_handle {
-                                handle.add_output_rows(0);
+                                handle.record_zero_output_rows_if_tracked();
                                 handle.finish(0);
                             }
                             self.byte_progress.credit(entry.bytes);
@@ -6411,7 +6490,7 @@ impl MorselPlanner for FilteredRowGroupPlanner {
                         self.row_groups_pruned_dynamic.add(1);
                     }
                     if let Some(mut handle) = self.rg_handle.take() {
-                        handle.add_output_rows(0);
+                        handle.record_zero_output_rows_if_tracked();
                         handle.finish(0);
                     }
                     return Ok(None);
@@ -6439,7 +6518,7 @@ impl MorselPlanner for FilteredRowGroupPlanner {
                         }
                         self.cache_metrics.copy_to_gauges();
                         if let Some(mut handle) = self.rg_handle.take() {
-                            handle.add_output_rows(0);
+                            handle.record_zero_output_rows_if_tracked();
                             handle.finish(0);
                         }
                         Ok(None)
@@ -6505,7 +6584,7 @@ impl MorselPlanner for FilteredRowGroupPlanner {
                     DecodeResult::Finished => {
                         self.cache_metrics.copy_to_gauges();
                         if let Some(mut handle) = self.rg_handle.take() {
-                            handle.add_output_rows(0);
+                            handle.record_zero_output_rows_if_tracked();
                             handle.finish(0);
                         }
                         Ok(None)
@@ -8711,8 +8790,11 @@ mod tests {
         };
         let ctx = Arc::new(
             AdaptiveRowFilterContext::new(cfg, 1, false, None, None, &metrics)
-                .with_prefer_rf_wave1(true),
+                .with_prefer_rf_wave1(true)
+                .with_track_output_selectivity(true),
         );
+        assert!(ctx.is_high_pruning_or_initial());
+        assert!(!ctx.is_observed_high_pruning());
 
         // Initial probe: RowFilter wins cleanly (50k vs 70k, 1.4x -> interval stays 4).
         let mut p0 = ctx.assign_rg(true, false, 40, 1000);
@@ -8732,6 +8814,8 @@ mod tests {
         p2.finish(50_000);
         p3.add_output_rows(100);
         p3.finish(70_000);
+        assert!(ctx.is_observed_high_pruning());
+        assert!(ctx.is_high_pruning_or_initial());
 
         for _ in 0..4 {
             assert_eq!(
@@ -8759,7 +8843,8 @@ mod tests {
         }
 
         // Reprobe #2 when selectivity rises to 95% passing: a 10% faster BulkDecode
-        // sample (90k vs 100k) cleanly switches RowFilter -> BulkDecode.
+        // sample (90k vs 100k) cleanly switches RowFilter -> BulkDecode and clears
+        // the observed high-pruning flag.
         let mut r2 = ctx.assign_rg(true, false, 40, 1000);
         let mut r3 = ctx.assign_rg(true, false, 40, 1000);
         assert_eq!(r2.mode(), RgFilterMode::BulkDecode);
@@ -8768,9 +8853,52 @@ mod tests {
         r3.add_output_rows(950);
         r2.finish(90_000);
         r3.finish(100_000);
+        assert!(!ctx.is_observed_high_pruning());
+        assert!(!ctx.is_high_pruning_or_initial());
 
         assert_eq!(
             ctx.assign_rg(true, false, 40, 1000).mode(),
+            RgFilterMode::BulkDecode
+        );
+
+        // Partial selectivity reporting must never bias reprobe hysteresis: when
+        // `track_output_selectivity` is false (e.g. dynamic-join or inexact-wrapper
+        // scans), reader-side empty RGs must not trigger the 25% high-pruning margin.
+        let m_untracked = ExecutionPlanMetricsSet::new();
+        let ctx_untracked = Arc::new(AdaptiveRowFilterContext::new(
+            AdaptiveRowFilterConfig {
+                mode: AdaptiveRowFilterMode::Adaptive,
+                probe_rgs_per_mode: 1,
+                reprobe_interval: 2,
+                test_mode_costs_ns_per_row: None,
+            },
+            1,
+            true,
+            None,
+            None,
+            &m_untracked,
+        ));
+        let mut u0 = ctx_untracked.assign_rg(true, false, 40, 1000);
+        let u1 = ctx_untracked.assign_rg(true, false, 40, 1000);
+        u0.record_zero_output_rows_if_tracked();
+        u0.finish(50_000);
+        u1.finish(70_000);
+        assert!(!ctx_untracked.is_observed_high_pruning());
+        for _ in 0..2 {
+            assert_eq!(
+                ctx_untracked.assign_rg(true, false, 40, 1000).mode(),
+                RgFilterMode::RowFilter
+            );
+        }
+        // Even if only 1 of the 2 reprobe samples reports 0 output rows, the
+        // window is incomplete so standard 5% hysteresis applies (85k < 95k -> BulkDecode).
+        let u2 = ctx_untracked.assign_rg(true, false, 40, 1000); // BulkDecode
+        let mut u3 = ctx_untracked.assign_rg(true, false, 40, 1000); // RowFilter
+        u3.add_output_rows(0);
+        u2.finish(85_000);
+        u3.finish(100_000);
+        assert_eq!(
+            ctx_untracked.assign_rg(true, false, 40, 1000).mode(),
             RgFilterMode::BulkDecode
         );
     }

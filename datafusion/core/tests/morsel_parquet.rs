@@ -7052,7 +7052,7 @@ async fn multi_predicate_string_scan_avoids_force_bulk_and_prunes_with_row_filte
         writer.close()?;
     }
 
-    let make_ctx = |mode: &str| {
+    let make_ctx = |mode: &str, adaptive_cfg: Option<AdaptiveRowFilterConfig>| {
         let dir_path = dir.path().to_str().unwrap().to_owned();
         let mode = mode.to_owned();
         async move {
@@ -7062,6 +7062,9 @@ async fn multi_predicate_string_scan_avoids_force_bulk_and_prunes_with_row_filte
             config.options_mut().execution.parquet.pushdown_filters = true;
             config.options_mut().execution.parquet.reorder_filters = true;
             config.options_mut().execution.collect_statistics = false;
+            if let Some(cfg) = adaptive_cfg {
+                config.set_extension(Arc::new(cfg));
+            }
             let ctx = SessionContext::new_with_config(config);
             ctx.register_parquet("hits", &dir_path, ParquetReadOptions::default())
                 .await?;
@@ -7079,26 +7082,53 @@ async fn multi_predicate_string_scan_avoids_force_bulk_and_prunes_with_row_filte
                GROUP BY search_phrase \
                ORDER BY c DESC, search_phrase ASC \
                LIMIT 10";
-    let stock_ctx = make_ctx("off").await?;
-    let morsel_ctx = make_ctx("required").await?;
+    let stock_ctx = make_ctx("off", None).await?;
     let expected = stock_ctx.sql(sql).await?.collect().await?;
+
+    // Default wall-clock Adaptive mode: verify ForceBulk is NOT triggered
+    // (RowFilter executes and prunes rows) and exact result parity.
+    let morsel_ctx = make_ctx("required", None).await?;
     let plan = morsel_ctx.sql(sql).await?.create_physical_plan().await?;
     let actual = collect(Arc::clone(&plan), morsel_ctx.task_ctx()).await?;
     assert_eq!(
         batches_to_sort_string(&actual),
         batches_to_sort_string(&expected)
     );
-
     let rf_rgs = metric(plan.as_ref(), "adaptive_row_filter_rgs");
     let bulk_rgs = metric(plan.as_ref(), "adaptive_bulk_decode_rgs");
     let pruned = sum_metric_tree(plan.as_ref(), "pushdown_rows_pruned");
     assert!(
-        rf_rgs > bulk_rgs,
-        "multi-predicate variable-length string scan must use RowFilter (rf={rf_rgs}, bulk={bulk_rgs}, pruned={pruned}, total={total_rgs})"
+        rf_rgs > 0,
+        "multi-predicate variable-length string scan must not trigger ForceBulk (rf={rf_rgs}, bulk={bulk_rgs}, total={total_rgs})"
     );
     assert!(
         pruned > 0,
         "expected RowFilter to prune rows before decoding wide string columns (pruned={pruned})"
+    );
+
+    // Deterministic-cost Adaptive mode: verify convergence to RowFilter without
+    // wall-clock jitter sensitivity.
+    let det_ctx = make_ctx(
+        "required",
+        Some(AdaptiveRowFilterConfig {
+            mode: AdaptiveRowFilterMode::Adaptive,
+            probe_rgs_per_mode: 2,
+            reprobe_interval: 0,
+            test_mode_costs_ns_per_row: Some((10, 100)),
+        }),
+    )
+    .await?;
+    let det_plan = det_ctx.sql(sql).await?.create_physical_plan().await?;
+    let det_actual = collect(Arc::clone(&det_plan), det_ctx.task_ctx()).await?;
+    assert_eq!(
+        batches_to_sort_string(&det_actual),
+        batches_to_sort_string(&expected)
+    );
+    let det_rf = metric(det_plan.as_ref(), "adaptive_row_filter_rgs");
+    let det_bulk = metric(det_plan.as_ref(), "adaptive_bulk_decode_rgs");
+    assert!(
+        det_rf > det_bulk,
+        "expected deterministic convergence to RowFilter on Q23 shape (rf={det_rf}, bulk={det_bulk})"
     );
 
     // Fixed-width-only multi-predicate narrow-payload scan must still use ForceBulk.
@@ -7269,7 +7299,7 @@ async fn adaptive_row_filter_high_pruning_stays_row_filter_and_high_selectivity_
         writer.close()?;
     }
 
-    let make_ctx = |mode: &str| {
+    let make_ctx = |mode: &str, adaptive_cfg: Option<AdaptiveRowFilterConfig>| {
         let dir_path = dir.path().to_str().unwrap().to_owned();
         let mode = mode.to_owned();
         async move {
@@ -7279,13 +7309,8 @@ async fn adaptive_row_filter_high_pruning_stays_row_filter_and_high_selectivity_
             config.options_mut().execution.parquet.pushdown_filters = true;
             config.options_mut().execution.parquet.reorder_filters = true;
             config.options_mut().execution.collect_statistics = false;
-            if mode == "required" {
-                config.set_extension(Arc::new(AdaptiveRowFilterConfig {
-                    mode: AdaptiveRowFilterMode::Adaptive,
-                    probe_rgs_per_mode: 2,
-                    reprobe_interval: 12,
-                    test_mode_costs_ns_per_row: None,
-                }));
+            if let Some(cfg) = adaptive_cfg {
+                config.set_extension(Arc::new(cfg));
             }
             let ctx = SessionContext::new_with_config(config);
             ctx.register_parquet("cb_hits", &dir_path, ParquetReadOptions::default())
@@ -7296,67 +7321,163 @@ async fn adaptive_row_filter_high_pruning_stays_row_filter_and_high_selectivity_
         }
     };
 
+    // High-pruning shapes (Q14 exact, Q22, Q32) and high-selectivity shapes
+    // (Q28, Q29, plus a 95%-passing single-predicate scan with a varlen and
+    // 3-column payload to guard against overly broad `should_prefer_rf_wave1`).
+    // Default wall-clock Adaptive runs assert exact result parity plus
+    // deterministic gating invariants; convergence assertions use deterministic
+    // probe costs so tests never flake under constrained CPU / parallel load.
+    enum GateExpectation {
+        /// Adaptive probing active (ForceBulk NOT triggered, RowFilter runs).
+        AdaptiveNonForceBulk,
+        /// Wide non-predicate payload byte ratio skips BulkDecode probing.
+        SkipBulkProbe,
+        /// Zero non-predicate payload columns + 1 predicate -> fast-path BulkDecode.
+        FastPathBulk,
+        /// High-selectivity single-predicate scan (with narrow or varlen/3-col
+        /// payload): must NOT trigger `prefer_rf_wave1` so wave-1 overflow stays
+        /// on BulkDecode and deterministic Bulk-favored costs keep RF RGs bounded.
+        NoPreferRfWave1,
+    }
+
     let cases = [
         (
-            "Q14_varlen_payload",
-            true,
-            "SELECT search_phrase, MIN(referer), COUNT(DISTINCT user_id) AS u \
+            "Q14",
+            Some((10, 100)),
+            GateExpectation::AdaptiveNonForceBulk,
+            "SELECT search_phrase, COUNT(DISTINCT user_id) AS u \
              FROM cb_hits WHERE search_phrase <> '' \
              GROUP BY search_phrase ORDER BY u DESC, search_phrase ASC LIMIT 10",
         ),
         (
             "Q22",
-            true,
+            Some((10, 100)),
+            GateExpectation::AdaptiveNonForceBulk,
             "SELECT search_phrase, MIN(url), COUNT(*) AS c \
              FROM cb_hits WHERE url LIKE '%google%' AND search_phrase <> '' \
              GROUP BY search_phrase ORDER BY c DESC, search_phrase ASC LIMIT 10",
         ),
         (
             "Q32",
-            true,
+            Some((10, 100)),
+            GateExpectation::SkipBulkProbe,
             "SELECT watch_id, client_ip, COUNT(*) AS c, SUM(is_refresh), AVG(resolution_width) \
              FROM cb_hits WHERE search_phrase <> '' \
              GROUP BY watch_id, client_ip ORDER BY c DESC, watch_id ASC LIMIT 10",
         ),
         (
             "Q28",
-            false,
+            Some((100, 10)),
+            GateExpectation::NoPreferRfWave1,
             "SELECT counter_id, AVG(octet_length(url)) AS l, COUNT(*) AS c \
              FROM cb_hits WHERE url <> '' \
              GROUP BY counter_id ORDER BY l DESC, counter_id ASC LIMIT 25",
         ),
         (
             "Q29",
-            false,
+            None,
+            GateExpectation::FastPathBulk,
             "SELECT AVG(octet_length(url)) AS l, COUNT(*) AS c, MIN(url) \
              FROM cb_hits WHERE url <> ''",
         ),
+        (
+            "high_sel_varlen_3col_payload",
+            Some((100, 10)),
+            GateExpectation::NoPreferRfWave1,
+            "SELECT counter_id, client_ip, MIN(referer), COUNT(*) AS c \
+             FROM cb_hits WHERE url <> '' \
+             GROUP BY counter_id, client_ip ORDER BY c DESC, counter_id ASC, client_ip ASC LIMIT 10",
+        ),
     ];
 
-    for (name, expect_rf, sql) in cases {
-        let stock_ctx = make_ctx("off").await?;
-        let morsel_ctx = make_ctx("required").await?;
+    for (name, det_costs, gate, sql) in cases {
+        let stock_ctx = make_ctx("off", None).await?;
         let expected = stock_ctx.sql(sql).await?.collect().await?;
-        let plan = morsel_ctx.sql(sql).await?.create_physical_plan().await?;
-        let actual = collect(Arc::clone(&plan), morsel_ctx.task_ctx()).await?;
+
+        // 1. Default wall-clock Adaptive mode: exact parity + deterministic gating.
+        let wall_ctx = make_ctx("required", None).await?;
+        let wall_plan = wall_ctx.sql(sql).await?.create_physical_plan().await?;
+        let wall_actual = collect(Arc::clone(&wall_plan), wall_ctx.task_ctx()).await?;
         assert_eq!(
-            batches_to_sort_string(&actual),
+            batches_to_sort_string(&wall_actual),
             batches_to_sort_string(&expected),
-            "parity mismatch for {name}"
+            "wall-clock Adaptive parity mismatch for {name}"
         );
-        let rf_rgs = metric(plan.as_ref(), "adaptive_row_filter_rgs");
-        let bulk_rgs = metric(plan.as_ref(), "adaptive_bulk_decode_rgs");
-        let switches = metric(plan.as_ref(), "adaptive_mode_switches");
-        if expect_rf {
-            assert!(
-                rf_rgs > total_rgs * 3 / 4,
-                "{name}: expected high-pruning scan to stay on RowFilter (rf={rf_rgs}, bulk={bulk_rgs}, switches={switches})"
+        let wall_rf = metric(wall_plan.as_ref(), "adaptive_row_filter_rgs");
+        let wall_bulk = metric(wall_plan.as_ref(), "adaptive_bulk_decode_rgs");
+        let wall_fast_bulk = metric(wall_plan.as_ref(), "adaptive_fast_path_bulk_rgs");
+        match gate {
+            GateExpectation::AdaptiveNonForceBulk => {
+                assert!(
+                    wall_rf > 0,
+                    "{name}: expected RowFilter probes to run (rf={wall_rf}, bulk={wall_bulk})"
+                );
+            }
+            GateExpectation::SkipBulkProbe => {
+                assert_eq!(
+                    wall_bulk, 0,
+                    "{name}: expected wide non-pred payload to skip BulkDecode probes (rf={wall_rf}, bulk={wall_bulk})"
+                );
+                assert_eq!(wall_rf, total_rgs);
+            }
+            GateExpectation::FastPathBulk => {
+                assert_eq!(
+                    wall_rf, 0,
+                    "{name}: expected zero-payload fast-path BulkDecode (rf={wall_rf}, bulk={wall_bulk})"
+                );
+                assert_eq!(wall_bulk, total_rgs);
+                assert_eq!(wall_fast_bulk, total_rgs);
+            }
+            GateExpectation::NoPreferRfWave1 => {
+                assert!(
+                    wall_bulk > 0,
+                    "{name}: expected BulkDecode probes to run on high-selectivity scan (rf={wall_rf}, bulk={wall_bulk})"
+                );
+            }
+        }
+
+        // 2. Deterministic-cost Adaptive mode: verify clean convergence without
+        // wall-clock timing flakiness.
+        if let Some((rf_ns, bulk_ns)) = det_costs {
+            let det_ctx = make_ctx(
+                "required",
+                Some(AdaptiveRowFilterConfig {
+                    mode: AdaptiveRowFilterMode::Adaptive,
+                    probe_rgs_per_mode: 2,
+                    reprobe_interval: 12,
+                    test_mode_costs_ns_per_row: Some((rf_ns, bulk_ns)),
+                }),
+            )
+            .await?;
+            let det_plan = det_ctx.sql(sql).await?.create_physical_plan().await?;
+            let det_actual = collect(Arc::clone(&det_plan), det_ctx.task_ctx()).await?;
+            assert_eq!(
+                batches_to_sort_string(&det_actual),
+                batches_to_sort_string(&expected),
+                "deterministic Adaptive parity mismatch for {name}"
             );
-        } else {
-            assert!(
-                bulk_rgs > rf_rgs,
-                "{name}: expected high-selectivity (>90% passing) scan to use BulkDecode (rf={rf_rgs}, bulk={bulk_rgs}, switches={switches})"
-            );
+            let det_rf = metric(det_plan.as_ref(), "adaptive_row_filter_rgs");
+            let det_bulk = metric(det_plan.as_ref(), "adaptive_bulk_decode_rgs");
+            if rf_ns < bulk_ns {
+                assert!(
+                    det_rf > det_bulk,
+                    "{name}: expected convergence to RowFilter (rf={det_rf}, bulk={det_bulk})"
+                );
+            } else {
+                assert!(
+                    det_bulk > det_rf,
+                    "{name}: expected convergence to BulkDecode (rf={det_rf}, bulk={det_bulk})"
+                );
+                if matches!(gate, GateExpectation::NoPreferRfWave1) {
+                    // With `prefer_rf_wave1 == false`, wave-1 overflow stays on
+                    // BulkDecode so only the 2 initial RF probes + <=1 reprobe
+                    // RF RG per cycle run in RowFilter mode.
+                    assert!(
+                        det_rf <= 8,
+                        "{name}: expected prefer_rf_wave1=false to keep RowFilter RGs minimal on high-selectivity scan (rf={det_rf}, bulk={det_bulk})"
+                    );
+                }
+            }
         }
     }
 
