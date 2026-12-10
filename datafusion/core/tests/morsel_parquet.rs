@@ -6973,3 +6973,392 @@ async fn parquet_wrapper_default_morselizer_fallback_respects_expr_adapter_facto
 
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_predicate_string_scan_avoids_force_bulk_and_prunes_with_row_filter()
+-> Result<()> {
+    use datafusion::parquet::basic::Compression;
+    use datafusion::parquet::file::properties::EnabledStatistics;
+
+    // ClickBench Q23 shape: 3 variable-length string predicate columns
+    // (`search_phrase`, `title`, `url`) + 1 narrow fixed-width non-predicate
+    // column (`user_id`: Int64). `search_phrase <> ''` prunes ~88% of rows,
+    // `title LIKE '%Google%'` prunes ~99.5%, and `url NOT LIKE '%.google.%'`
+    // filters the remainder.
+    let dir = TempDir::new()?;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("user_id", DataType::Int64, false),
+        Field::new("search_phrase", DataType::Utf8, false),
+        Field::new("title", DataType::Utf8, false),
+        Field::new("url", DataType::Utf8, false),
+    ]));
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(2048))
+        .set_data_page_size_limit(8 * 1024)
+        .set_dictionary_enabled(false)
+        .set_compression(Compression::ZSTD(Default::default()))
+        .set_statistics_enabled(EnabledStatistics::Chunk)
+        .build();
+    let title_pad = "t".repeat(120);
+    let url_pad = "u".repeat(240);
+    let num_files = 4usize;
+    let rgs_per_file = 8usize;
+    let rg_rows = 2048usize;
+    let total_rgs = num_files * rgs_per_file;
+
+    for file_idx in 0..num_files {
+        let total = rgs_per_file * rg_rows;
+        let mut user_ids = Vec::with_capacity(total);
+        let mut search_phrases = Vec::with_capacity(total);
+        let mut titles = Vec::with_capacity(total);
+        let mut urls = Vec::with_capacity(total);
+        for i in 0..total {
+            let gid = file_idx * total + i;
+            user_ids.push((gid % 100_000) as i64);
+            // ~12% non-empty search_phrase (~88% pruned)
+            if gid.is_multiple_of(8) {
+                search_phrases.push(format!("phrase_{}", gid % 37));
+            } else {
+                search_phrases.push(String::new());
+            }
+            // ~0.5% of rows contain "Google" in title
+            if gid.is_multiple_of(192) {
+                titles.push(format!("Result Google Page {gid:08} {title_pad}"));
+            } else {
+                titles.push(format!("Ordinary Article {gid:08} {title_pad}"));
+            }
+            // Half of matching titles have `.google.` in URL and half do not
+            if gid.is_multiple_of(384) {
+                urls.push(format!("https://docs.google.com/{gid:08}/{url_pad}"));
+            } else {
+                urls.push(format!("https://example.org/{gid:08}/{url_pad}"));
+            }
+        }
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(user_ids)),
+                Arc::new(StringArray::from(search_phrases)),
+                Arc::new(StringArray::from(titles)),
+                Arc::new(StringArray::from(urls)),
+            ],
+        )?;
+        let mut writer = ArrowWriter::try_new(
+            File::create(dir.path().join(format!("q23_{file_idx}.parquet")))?,
+            Arc::clone(&schema),
+            Some(props.clone()),
+        )?;
+        writer.write(&batch)?;
+        writer.close()?;
+    }
+
+    let make_ctx = |mode: &str| {
+        let dir_path = dir.path().to_str().unwrap().to_owned();
+        let mode = mode.to_owned();
+        async move {
+            let mut config = SessionConfig::new()
+                .with_target_partitions(4)
+                .with_repartition_file_scans(false);
+            config.options_mut().execution.parquet.pushdown_filters = true;
+            config.options_mut().execution.parquet.reorder_filters = true;
+            config.options_mut().execution.collect_statistics = false;
+            let ctx = SessionContext::new_with_config(config);
+            ctx.register_parquet("hits", &dir_path, ParquetReadOptions::default())
+                .await?;
+            ctx.sql(&format!("SET datafusion.execution.morsel_mode = '{mode}'"))
+                .await?;
+            Ok::<_, datafusion::error::DataFusionError>(ctx)
+        }
+    };
+
+    let sql = "SELECT search_phrase, MIN(url), MIN(title), COUNT(*) AS c, COUNT(DISTINCT user_id) \
+               FROM hits \
+               WHERE title LIKE '%Google%' \
+                 AND url NOT LIKE '%.google.%' \
+                 AND search_phrase <> '' \
+               GROUP BY search_phrase \
+               ORDER BY c DESC, search_phrase ASC \
+               LIMIT 10";
+    let stock_ctx = make_ctx("off").await?;
+    let morsel_ctx = make_ctx("required").await?;
+    let expected = stock_ctx.sql(sql).await?.collect().await?;
+    let plan = morsel_ctx.sql(sql).await?.create_physical_plan().await?;
+    let actual = collect(Arc::clone(&plan), morsel_ctx.task_ctx()).await?;
+    assert_eq!(
+        batches_to_sort_string(&actual),
+        batches_to_sort_string(&expected)
+    );
+
+    let rf_rgs = metric(plan.as_ref(), "adaptive_row_filter_rgs");
+    let bulk_rgs = metric(plan.as_ref(), "adaptive_bulk_decode_rgs");
+    let pruned = sum_metric_tree(plan.as_ref(), "pushdown_rows_pruned");
+    assert!(
+        rf_rgs > bulk_rgs,
+        "multi-predicate variable-length string scan must use RowFilter (rf={rf_rgs}, bulk={bulk_rgs}, pruned={pruned}, total={total_rgs})"
+    );
+    assert!(
+        pruned > 0,
+        "expected RowFilter to prune rows before decoding wide string columns (pruned={pruned})"
+    );
+
+    // Fixed-width-only multi-predicate narrow-payload scan must still use ForceBulk.
+    let fixed_dir = TempDir::new()?;
+    let fixed_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("a", DataType::Int64, false),
+        Field::new("b", DataType::Int64, false),
+        Field::new("c", DataType::Int64, false),
+    ]));
+    for file_idx in 0..num_files {
+        let total = rgs_per_file * rg_rows;
+        let batch = RecordBatch::try_new(
+            Arc::clone(&fixed_schema),
+            vec![
+                Arc::new(Int32Array::from_iter_values(
+                    (0..total).map(|i| (file_idx * total + i) as i32),
+                )),
+                Arc::new(Int64Array::from_iter_values(
+                    (0..total).map(|i| (i % 100) as i64),
+                )),
+                Arc::new(Int64Array::from_iter_values(
+                    (0..total).map(|i| (i % 50) as i64),
+                )),
+                Arc::new(Int64Array::from_iter_values(
+                    (0..total).map(|i| (i % 20) as i64),
+                )),
+            ],
+        )?;
+        let mut writer = ArrowWriter::try_new(
+            File::create(fixed_dir.path().join(format!("fixed_{file_idx}.parquet")))?,
+            Arc::clone(&fixed_schema),
+            Some(props.clone()),
+        )?;
+        writer.write(&batch)?;
+        writer.close()?;
+    }
+    let mut fixed_cfg = SessionConfig::new()
+        .with_target_partitions(4)
+        .with_repartition_file_scans(false);
+    fixed_cfg.options_mut().execution.parquet.pushdown_filters = true;
+    fixed_cfg.options_mut().execution.parquet.reorder_filters = true;
+    fixed_cfg.options_mut().execution.collect_statistics = false;
+    let fixed_ctx = SessionContext::new_with_config(fixed_cfg);
+    fixed_ctx
+        .register_parquet(
+            "fixed_narrow",
+            fixed_dir.path().to_str().unwrap(),
+            ParquetReadOptions::default(),
+        )
+        .await?;
+    fixed_ctx
+        .sql("SET datafusion.execution.morsel_mode = 'required'")
+        .await?;
+    let fixed_sql =
+        "SELECT id, a, b, c FROM fixed_narrow WHERE a >= 20 AND b < 25 AND c > 5";
+    let fixed_plan = fixed_ctx
+        .sql(fixed_sql)
+        .await?
+        .create_physical_plan()
+        .await?;
+    let _ = collect(Arc::clone(&fixed_plan), fixed_ctx.task_ctx()).await?;
+    let fixed_rf = metric(fixed_plan.as_ref(), "adaptive_row_filter_rgs");
+    let fixed_bulk = metric(fixed_plan.as_ref(), "adaptive_bulk_decode_rgs");
+    assert_eq!(
+        fixed_rf, 0,
+        "fixed-width-only multi-predicate narrow-payload scan must remain ForceBulk (rf={fixed_rf}, bulk={fixed_bulk})"
+    );
+    assert_eq!(fixed_bulk, total_rgs);
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adaptive_row_filter_high_pruning_stays_row_filter_and_high_selectivity_uses_bulk()
+-> Result<()> {
+    use datafusion::parquet::basic::Compression;
+    use datafusion::parquet::file::properties::EnabledStatistics;
+
+    // 4 files x 12 RGs = 48 RGs with 8192 rows/RG (enough for initial probe +
+    // multiple reprobe cycles with reprobe_interval=12).
+    let dir = TempDir::new()?;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("watch_id", DataType::Int64, false),
+        Field::new("user_id", DataType::Int64, false),
+        Field::new("client_ip", DataType::Int32, false),
+        Field::new("counter_id", DataType::Int32, false),
+        Field::new("is_refresh", DataType::Int16, false),
+        Field::new("resolution_width", DataType::Int16, false),
+        Field::new("search_phrase", DataType::Utf8, false),
+        Field::new("referer", DataType::Utf8, false),
+        Field::new("url", DataType::Utf8, false),
+    ]));
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(8192))
+        .set_write_batch_size(512)
+        .set_data_page_row_count_limit(512)
+        .set_data_page_size_limit(8 * 1024)
+        .set_dictionary_enabled(false)
+        .set_compression(Compression::ZSTD(Default::default()))
+        .set_statistics_enabled(EnabledStatistics::Chunk)
+        .build();
+    let url_pad = "x".repeat(180);
+    let ref_pad = "r".repeat(120);
+    let num_files = 4usize;
+    let rgs_per_file = 12usize;
+    let rg_rows = 8192usize;
+    let total_rgs = num_files * rgs_per_file;
+
+    for file_idx in 0..num_files {
+        let total = rgs_per_file * rg_rows;
+        let mut watch_ids = Vec::with_capacity(total);
+        let mut user_ids = Vec::with_capacity(total);
+        let mut client_ips = Vec::with_capacity(total);
+        let mut counter_ids = Vec::with_capacity(total);
+        let mut is_refresh = Vec::with_capacity(total);
+        let mut res_width = Vec::with_capacity(total);
+        let mut search_phrases = Vec::with_capacity(total);
+        let mut referers = Vec::with_capacity(total);
+        let mut urls = Vec::with_capacity(total);
+        for i in 0..total {
+            let gid = file_idx * total + i;
+            let row_in_rg = i % rg_rows;
+            watch_ids.push((gid as i64).wrapping_mul(6364136223846793005));
+            user_ids.push((gid as i64).wrapping_mul(2862933555777941757));
+            client_ips.push((gid % 65_536) as i32);
+            counter_ids.push((gid % 100) as i32);
+            is_refresh.push((gid % 2) as i16);
+            res_width.push((800 + (gid % 1200)) as i16);
+            // ~11% non-empty search_phrase (~89% pruned)
+            if row_in_rg < 900 {
+                search_phrases.push(format!("search_term_{}", gid % 2000));
+            } else {
+                search_phrases.push(String::new());
+            }
+            referers.push(format!("https://ref.example.org/{gid:08}/{ref_pad}"));
+            // 95% non-empty URL (high selectivity for Q28/Q29), ~0.5% contains "google" (Q22)
+            if gid.is_multiple_of(20) {
+                urls.push(String::new());
+            } else if gid.is_multiple_of(180) {
+                urls.push(format!(
+                    "https://www.google.com/search?q={gid:08}&p={url_pad}"
+                ));
+            } else {
+                urls.push(format!("https://site.example.net/path/{gid:08}/{url_pad}"));
+            }
+        }
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(watch_ids)),
+                Arc::new(Int64Array::from(user_ids)),
+                Arc::new(Int32Array::from(client_ips)),
+                Arc::new(Int32Array::from(counter_ids)),
+                Arc::new(arrow::array::Int16Array::from(is_refresh)),
+                Arc::new(arrow::array::Int16Array::from(res_width)),
+                Arc::new(StringArray::from(search_phrases)),
+                Arc::new(StringArray::from(referers)),
+                Arc::new(StringArray::from(urls)),
+            ],
+        )?;
+        let mut writer = ArrowWriter::try_new(
+            File::create(dir.path().join(format!("cb_{file_idx}.parquet")))?,
+            Arc::clone(&schema),
+            Some(props.clone()),
+        )?;
+        writer.write(&batch)?;
+        writer.close()?;
+    }
+
+    let make_ctx = |mode: &str| {
+        let dir_path = dir.path().to_str().unwrap().to_owned();
+        let mode = mode.to_owned();
+        async move {
+            let mut config = SessionConfig::new()
+                .with_target_partitions(4)
+                .with_repartition_file_scans(false);
+            config.options_mut().execution.parquet.pushdown_filters = true;
+            config.options_mut().execution.parquet.reorder_filters = true;
+            config.options_mut().execution.collect_statistics = false;
+            if mode == "required" {
+                config.set_extension(Arc::new(AdaptiveRowFilterConfig {
+                    mode: AdaptiveRowFilterMode::Adaptive,
+                    probe_rgs_per_mode: 2,
+                    reprobe_interval: 12,
+                    test_mode_costs_ns_per_row: None,
+                }));
+            }
+            let ctx = SessionContext::new_with_config(config);
+            ctx.register_parquet("cb_hits", &dir_path, ParquetReadOptions::default())
+                .await?;
+            ctx.sql(&format!("SET datafusion.execution.morsel_mode = '{mode}'"))
+                .await?;
+            Ok::<_, datafusion::error::DataFusionError>(ctx)
+        }
+    };
+
+    let cases = [
+        (
+            "Q14_varlen_payload",
+            true,
+            "SELECT search_phrase, MIN(referer), COUNT(DISTINCT user_id) AS u \
+             FROM cb_hits WHERE search_phrase <> '' \
+             GROUP BY search_phrase ORDER BY u DESC, search_phrase ASC LIMIT 10",
+        ),
+        (
+            "Q22",
+            true,
+            "SELECT search_phrase, MIN(url), COUNT(*) AS c \
+             FROM cb_hits WHERE url LIKE '%google%' AND search_phrase <> '' \
+             GROUP BY search_phrase ORDER BY c DESC, search_phrase ASC LIMIT 10",
+        ),
+        (
+            "Q32",
+            true,
+            "SELECT watch_id, client_ip, COUNT(*) AS c, SUM(is_refresh), AVG(resolution_width) \
+             FROM cb_hits WHERE search_phrase <> '' \
+             GROUP BY watch_id, client_ip ORDER BY c DESC, watch_id ASC LIMIT 10",
+        ),
+        (
+            "Q28",
+            false,
+            "SELECT counter_id, AVG(octet_length(url)) AS l, COUNT(*) AS c \
+             FROM cb_hits WHERE url <> '' \
+             GROUP BY counter_id ORDER BY l DESC, counter_id ASC LIMIT 25",
+        ),
+        (
+            "Q29",
+            false,
+            "SELECT AVG(octet_length(url)) AS l, COUNT(*) AS c, MIN(url) \
+             FROM cb_hits WHERE url <> ''",
+        ),
+    ];
+
+    for (name, expect_rf, sql) in cases {
+        let stock_ctx = make_ctx("off").await?;
+        let morsel_ctx = make_ctx("required").await?;
+        let expected = stock_ctx.sql(sql).await?.collect().await?;
+        let plan = morsel_ctx.sql(sql).await?.create_physical_plan().await?;
+        let actual = collect(Arc::clone(&plan), morsel_ctx.task_ctx()).await?;
+        assert_eq!(
+            batches_to_sort_string(&actual),
+            batches_to_sort_string(&expected),
+            "parity mismatch for {name}"
+        );
+        let rf_rgs = metric(plan.as_ref(), "adaptive_row_filter_rgs");
+        let bulk_rgs = metric(plan.as_ref(), "adaptive_bulk_decode_rgs");
+        let switches = metric(plan.as_ref(), "adaptive_mode_switches");
+        if expect_rf {
+            assert!(
+                rf_rgs > total_rgs * 3 / 4,
+                "{name}: expected high-pruning scan to stay on RowFilter (rf={rf_rgs}, bulk={bulk_rgs}, switches={switches})"
+            );
+        } else {
+            assert!(
+                bulk_rgs > rf_rgs,
+                "{name}: expected high-selectivity (>90% passing) scan to use BulkDecode (rf={rf_rgs}, bulk={bulk_rgs}, switches={switches})"
+            );
+        }
+    }
+
+    Ok(())
+}
