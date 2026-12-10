@@ -1004,11 +1004,14 @@ impl OptimizedRegex {
 }
 
 /// For anchored patterns like `^...(capture)....*$` where the replacement
-/// is `\1`, build a shorter regex (stripping trailing `.*$`) and use
+/// is `\1` or `$1`, build a shorter regex (stripping trailing `.*$`) and use
 /// `captures_read` with `CaptureLocations` for direct extraction — no
 /// `expand()`, no `String` allocation.
-/// This pattern appears in ClickBench Q28: which uses a regexp like
-/// `^https?://(?:www\.)?([^/]+)/.*$`
+///
+/// Structurally validates the pattern via HIR to ensure `^`, trailing greedy
+/// `.*`, and `$` apply to the whole pattern (rejecting top-level alternations
+/// such as `^(a)|b.*$`, inline multiline `(?m)`, escaped `\.*$`, ungreedy
+/// `(?U)`, and CRLF `(?R)`).
 fn try_build_short_extract_regex(pattern: &str, replacement: &str) -> Option<Regex> {
     if (replacement != "${1}" && replacement != "$1")
         || !pattern.starts_with('^')
@@ -1016,6 +1019,24 @@ fn try_build_short_extract_regex(pattern: &str, replacement: &str) -> Option<Reg
     {
         return None;
     }
+
+    let hir = regex_syntax::Parser::new().parse(pattern).ok()?;
+    if hir.properties().explicit_captures_len() != 1 {
+        return None;
+    }
+    let mut items = Vec::new();
+    flatten_concat(&hir, &mut items);
+    if items.len() < 3
+        || !matches!(items.first()?.kind(), HirKind::Look(Look::Start))
+        || !matches!(items.last()?.kind(), HirKind::Look(Look::End))
+        || !matches!(
+            parse_dot_repetition(items[items.len() - 2]),
+            Some((DotMode::ExceptLF | DotMode::Any, 0))
+        )
+    {
+        return None;
+    }
+
     let short = &pattern[..pattern.len() - 3];
     let re = Regex::new(short).ok()?;
     if re.captures_len() != 2 {
@@ -2418,6 +2439,105 @@ mod tests {
                 alt_opt.replacen(input, 1, "${1}").as_ref(),
                 alt_re.replacen(input, 1, "${1}").as_ref()
             );
+        }
+    }
+
+    #[test]
+    fn test_short_extract_regex_structural_anchor_regression() {
+        // Top-level alternation `^(a)|b.*$` starts with `^` and ends with `.*$`
+        // syntactically, but neither anchor applies to the whole pattern.
+        // Neither DirectExtractor nor ShortRegex may be enabled for it.
+        let unsafe_patterns = [
+            (r"^(a)|b.*$", &["ax", "zzbxx", "a", "b", "bxx", "xx"][..]),
+            (r"^(a)\.*$", &["a", "a.", "a..", "a.x", "ax"][..]),
+            (
+                r"^(?m)https?://([^/]+)/.*$",
+                &["http://x/path\nrest", "http://x/path"][..],
+            ),
+            (r"^(?R)(a).*$", &["a\r", "a\n", "ax"][..]),
+            (r"^(?U)(a).*$", &["ax", "a\nx", "a"][..]),
+        ];
+
+        for (pattern, inputs) in unsafe_patterns {
+            let re = Regex::new(pattern).unwrap();
+            for replacement in ["$1", "${1}"] {
+                let mut opt = OptimizedRegex::new(
+                    Regex::new(pattern).unwrap(),
+                    1,
+                    pattern,
+                    replacement,
+                );
+                assert!(
+                    opt.fast_path.is_none(),
+                    "expected no fast_path for unsafe pattern `{pattern}` with `{replacement}`"
+                );
+                for &input in inputs {
+                    assert_eq!(
+                        opt.replacen(input, 1, replacement).as_ref(),
+                        re.replacen(input, 1, replacement).as_ref(),
+                        "mismatch for `{pattern}` ({replacement}) on `{input:?}`"
+                    );
+                }
+            }
+        }
+
+        // End-to-end via specialize_regexp_replace for the exact reviewer cases
+        // (`$1` and `\1` replacements, Utf8 and Utf8View).
+        let inputs = vec!["ax", "zzbxx", "a", "bxx"];
+        let expected = vec!["ax", "zz", "a", ""];
+        for replacement in ["$1", r"\1"] {
+            let utf8_res = specialize_regexp_replace::<i32>(&[
+                ColumnarValue::Array(Arc::new(StringArray::from(inputs.clone()))),
+                ColumnarValue::Scalar(ScalarValue::Utf8(Some(r"^(a)|b.*$".to_string()))),
+                ColumnarValue::Scalar(ScalarValue::Utf8(Some(replacement.to_string()))),
+            ])
+            .unwrap();
+            assert_eq!(utf8_res.as_ref(), &StringArray::from(expected.clone()));
+
+            let view_res = specialize_regexp_replace::<i32>(&[
+                ColumnarValue::Array(Arc::new(StringViewArray::from(inputs.clone()))),
+                ColumnarValue::Scalar(ScalarValue::Utf8View(Some(
+                    r"^(a)|b.*$".to_string(),
+                ))),
+                ColumnarValue::Scalar(ScalarValue::Utf8View(Some(
+                    replacement.to_string(),
+                ))),
+            ])
+            .unwrap();
+            view_res.to_data().validate_full().unwrap();
+            assert_eq!(view_res.as_ref(), &StringViewArray::from(expected.clone()));
+        }
+
+        // Structurally valid whole-pattern anchored regex outside DirectExtractor
+        // (e.g. optional capture or positive class) still uses ShortRegex safely.
+        let valid_short_patterns = [
+            (r"^(a)?b.*$", &["bzzz", "abzzz", "b\nzzz", "zzz"][..]),
+            (
+                r"^foo([0-9]+)bar.*$",
+                &["foo123barbaz", "foo123bar\nbaz", "foobar"][..],
+            ),
+        ];
+        for (pattern, inputs) in valid_short_patterns {
+            let re = Regex::new(pattern).unwrap();
+            for replacement in ["$1", "${1}"] {
+                let mut opt = OptimizedRegex::new(
+                    Regex::new(pattern).unwrap(),
+                    1,
+                    pattern,
+                    replacement,
+                );
+                assert!(
+                    matches!(opt.fast_path, Some(ExtractFastPath::Short(_))),
+                    "expected ShortRegex for structurally anchored `{pattern}` with `{replacement}`"
+                );
+                for &input in inputs {
+                    assert_eq!(
+                        opt.replacen(input, 1, replacement).as_ref(),
+                        re.replacen(input, 1, replacement).as_ref(),
+                        "mismatch for `{pattern}` ({replacement}) on `{input:?}`"
+                    );
+                }
+            }
         }
     }
 }
