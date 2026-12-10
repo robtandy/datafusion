@@ -343,8 +343,9 @@ pub(super) fn estimate_conjunct_cost(
     if let Some(not) = expr.downcast_ref::<NotExpr>() {
         return estimate_conjunct_cost(not.arg(), schema).saturating_add(1);
     }
-    if expr.is::<LikeExpr>() {
-        return 200;
+    if let Some(like) = expr.downcast_ref::<LikeExpr>() {
+        // Positive `LIKE` is typically far more selective than `NOT LIKE`.
+        return if like.negated() { 240 } else { 200 };
     }
     if let Some(in_list) = expr.downcast_ref::<InListExpr>() {
         let weight = in_list

@@ -228,9 +228,13 @@ struct ProbeWindowStats {
     rf_samples: usize,
     rf_cost_ns: u128,
     rf_rows: u128,
+    rf_output_rows: u128,
+    rf_output_tracked_rows: u128,
     bulk_samples: usize,
     bulk_cost_ns: u128,
     bulk_rows: u128,
+    bulk_output_rows: u128,
+    bulk_output_tracked_rows: u128,
 }
 
 impl ProbeWindowStats {
@@ -244,6 +248,20 @@ impl ProbeWindowStats {
 
     fn bulk_cost_per_row(&self) -> f64 {
         self.bulk_cost_ns as f64 / self.bulk_rows.max(1) as f64
+    }
+
+    fn observed_surviving_ratio(&self) -> Option<f64> {
+        let tracked_in = self
+            .rf_output_tracked_rows
+            .saturating_add(self.bulk_output_tracked_rows);
+        if tracked_in == 0 {
+            return None;
+        }
+        let tracked_out = self
+            .rf_output_rows
+            .saturating_add(self.bulk_output_rows)
+            .min(tracked_in);
+        Some(tracked_out as f64 / tracked_in as f64)
     }
 }
 
@@ -313,18 +331,35 @@ fn build_file_row_filter_plan(
         return FileRowFilterPlan::FixedIdentity((0..n).collect());
     }
     let mut costs = Vec::with_capacity(n);
+    let mut tiers = Vec::with_capacity(n);
     for cand in candidates {
-        let (cand_infallible, cand_cost) = if let Some(analyze) = analyzer {
+        let (cand_infallible, cand_cost, cand_tier) = if let Some(analyze) = analyzer {
             let mut inf = true;
             let mut total_cost = 0u64;
+            let mut max_tier = 0u8;
             for expr in cand.physical_exprs() {
                 let (e_inf, e_cost) = analyze(expr, cand.projected_schema());
                 inf &= e_inf;
                 total_cost = total_cost.saturating_add(e_cost);
+                // Tier 0: cheap fixed-width / null / dynamic / Bloom filters
+                // Tier 1: non-pattern string/binary comparisons (`=`, `<>`, range, `IN`)
+                // Tier 2: expensive pattern predicates (`LIKE`, `NOT LIKE`, regex)
+                let e_tier = if e_cost < 25 {
+                    0
+                } else if e_cost < 150 {
+                    1
+                } else {
+                    2
+                };
+                max_tier = max_tier.max(e_tier);
             }
-            (inf, if total_cost == 0 { 100 } else { total_cost })
+            (
+                inf,
+                if total_cost == 0 { 100 } else { total_cost },
+                max_tier,
+            )
         } else {
-            (!cand.has_fallible(), cand.required_bytes() as u64)
+            (!cand.has_fallible(), cand.required_bytes() as u64, 0)
         };
         if !cand_infallible {
             // Exact DuckDB safety invariant: preserve left-to-right order
@@ -333,12 +368,22 @@ fn build_file_row_filter_plan(
             return FileRowFilterPlan::FixedIdentity((0..n).collect());
         }
         costs.push(cand_cost);
+        tiers.push(cand_tier);
     }
     let mut initial_order: Vec<usize> = (0..n).collect();
-    // Sort by decoded column size (`required_bytes`) first so narrow columns
-    // (e.g. Date32 `l_shipdate`) always decode before wide join keys, breaking
-    // ties by expression heuristic cost and original plan/join order (`idx`).
-    initial_order.sort_by_key(|&idx| (candidates[idx].required_bytes(), costs[idx], idx));
+    // Sort by expression cost tier first so cheap fixed-width comparisons and
+    // simple string comparisons (e.g. `SearchPhrase <> ''`) evaluate before
+    // expensive `LIKE`/regex predicates regardless of compression ratios; within
+    // a tier, decode smaller columns first (e.g. Date32 `l_shipdate` before
+    // wider join keys), breaking ties by expression cost and original order.
+    initial_order.sort_by_key(|&idx| {
+        (
+            tiers[idx],
+            candidates[idx].required_bytes(),
+            costs[idx],
+            idx,
+        )
+    });
     FileRowFilterPlan::Adaptive {
         signature: candidate_list_signature(candidates),
         initial_order,
@@ -694,13 +739,18 @@ impl AdaptiveRowFilterContext {
                                     } else {
                                         RgFilterMode::RowFilter
                                     }
+                                } else if self.has_dynamic_join_filter
+                                    || self.prefer_rf_wave1
+                                {
+                                    // Keep wave-1 overflow on RowFilter until both
+                                    // probe modes report samples so BulkDecode's
+                                    // 1-hop pipeline latency does not override the
+                                    // lower-regret RowFilter default.
+                                    RgFilterMode::RowFilter
                                 } else if stats.bulk_samples > 0 && stats.rf_samples == 0
                                 {
                                     RgFilterMode::BulkDecode
-                                } else if (stats.rf_samples > 0
-                                    && stats.bulk_samples == 0)
-                                    || self.has_dynamic_join_filter
-                                    || self.prefer_rf_wave1
+                                } else if stats.rf_samples > 0 && stats.bulk_samples == 0
                                 {
                                     RgFilterMode::RowFilter
                                 } else {
@@ -783,6 +833,8 @@ impl AdaptiveRowFilterContext {
             controller: Arc::clone(self),
             mode,
             input_rows,
+            output_rows: 0,
+            has_output_rows: false,
             cpu_ns: 0,
             bytes_fetched: 0,
             track_mode_epoch,
@@ -831,6 +883,7 @@ impl AdaptiveRowFilterContext {
         mode: RgFilterMode,
         epoch: u64,
         input_rows: u64,
+        output_rows: Option<u64>,
         total_cpu_ns: u64,
         bytes_fetched: u64,
     ) {
@@ -862,6 +915,14 @@ impl AdaptiveRowFilterContext {
                 state.stats.rf_cost_ns = state.stats.rf_cost_ns.saturating_add(cost_ns);
                 state.stats.rf_rows =
                     state.stats.rf_rows.saturating_add(input_rows as u128);
+                if let Some(out) = output_rows {
+                    state.stats.rf_output_rows =
+                        state.stats.rf_output_rows.saturating_add(out as u128);
+                    state.stats.rf_output_tracked_rows = state
+                        .stats
+                        .rf_output_tracked_rows
+                        .saturating_add(input_rows as u128);
+                }
             }
             RgFilterMode::BulkDecode => {
                 state.stats.bulk_samples += 1;
@@ -869,6 +930,14 @@ impl AdaptiveRowFilterContext {
                     state.stats.bulk_cost_ns.saturating_add(cost_ns);
                 state.stats.bulk_rows =
                     state.stats.bulk_rows.saturating_add(input_rows as u128);
+                if let Some(out) = output_rows {
+                    state.stats.bulk_output_rows =
+                        state.stats.bulk_output_rows.saturating_add(out as u128);
+                    state.stats.bulk_output_tracked_rows = state
+                        .stats
+                        .bulk_output_tracked_rows
+                        .saturating_add(input_rows as u128);
+                }
             }
         }
         match state.phase {
@@ -900,9 +969,25 @@ impl AdaptiveRowFilterContext {
                     let rf_cost = state.stats.rf_cost_per_row();
                     let bulk_cost = state.stats.bulk_cost_per_row();
                     // 5% hysteresis margin avoids thrashing on measurement noise.
+                    // When already committed to RowFilter on a high-pruning scan
+                    // (>= 75% rows pruned), require a stronger 25% win margin for
+                    // a 1-RG BulkDecode reprobe to overthrow RowFilter so cross-RG
+                    // skew does not spuriously flip mid-scan, while high-selectivity
+                    // scans (> 50% passing) still switch cleanly at 5%.
+                    let rf_to_bulk_margin =
+                        if self.config.test_mode_costs_ns_per_row.is_none()
+                            && state
+                                .stats
+                                .observed_surviving_ratio()
+                                .is_some_and(|sel| sel <= 0.25)
+                        {
+                            0.75
+                        } else {
+                            0.95
+                        };
                     let new_winner = match current_winner {
                         RgFilterMode::RowFilter => {
-                            if bulk_cost < rf_cost * 0.95 {
+                            if bulk_cost < rf_cost * rf_to_bulk_margin {
                                 RgFilterMode::BulkDecode
                             } else {
                                 RgFilterMode::RowFilter
@@ -967,6 +1052,8 @@ pub struct RgProbeHandle {
     controller: Arc<AdaptiveRowFilterContext>,
     mode: RgFilterMode,
     input_rows: u64,
+    output_rows: u64,
+    has_output_rows: bool,
     cpu_ns: u64,
     bytes_fetched: u64,
     track_mode_epoch: Option<u64>,
@@ -985,6 +1072,13 @@ impl RgProbeHandle {
 
     pub fn needs_worker_timing(&self) -> bool {
         self.track_mode_epoch.is_some() || self.rf_order_key.is_some()
+    }
+
+    /// Record post-filter surviving row count for this row group so
+    /// [`AdaptiveRowFilterContext`] can observe pruning selectivity.
+    pub fn add_output_rows(&mut self, rows: u64) {
+        self.has_output_rows = true;
+        self.output_rows = self.output_rows.saturating_add(rows);
     }
 
     fn add_cpu_ns(&mut self, ns: u64) {
@@ -1012,6 +1106,7 @@ impl RgProbeHandle {
                 self.mode,
                 epoch,
                 self.input_rows,
+                self.has_output_rows.then_some(self.output_rows),
                 total_cpu_ns,
                 self.bytes_fetched,
             );
@@ -2310,7 +2405,9 @@ fn plan_row_group_splits(
     let mut any_cached_leaf = false;
     let mut total_one_page_scratch: usize = 0;
     for &(leaf_idx, byte_width) in &read_leaves {
-        let Some(offset_index) = offset_indexes.get(rg_index).and_then(|cols| cols.get(leaf_idx))
+        let Some(offset_index) = offset_indexes
+            .get(rg_index)
+            .and_then(|cols| cols.get(leaf_idx))
         else {
             return Err(UnsplitReason::MissingOffsetIndex);
         };
@@ -3662,8 +3759,11 @@ impl BufferedReaders {
         if config.split_context.is_none()
             && let Some(store) = config.direct_store
         {
-            let surviving_rgs: Vec<usize> =
-                config.pending.iter().map(|(_, entry)| entry.rg_index).collect();
+            let surviving_rgs: Vec<usize> = config
+                .pending
+                .iter()
+                .map(|(_, entry)| entry.rg_index)
+                .collect();
             if let Some(prefetcher) = WorkUnitPrefetcher::try_new(
                 store,
                 config.file_location,
@@ -4681,7 +4781,8 @@ impl PrefetchModeController {
             s.ewma_read = read;
             s.ewma_total = total;
         } else {
-            s.ewma_read = (1.0 - PREFETCH_EWMA_ALPHA) * s.ewma_read + PREFETCH_EWMA_ALPHA * read;
+            s.ewma_read =
+                (1.0 - PREFETCH_EWMA_ALPHA) * s.ewma_read + PREFETCH_EWMA_ALPHA * read;
             s.ewma_total =
                 (1.0 - PREFETCH_EWMA_ALPHA) * s.ewma_total + PREFETCH_EWMA_ALPHA * total;
         }
@@ -4718,7 +4819,11 @@ struct PrefetchDynamicState {
     abort_handles: Vec<tokio::task::AbortHandle>,
 }
 
-fn coalesce_spans(mut raw: Vec<Range<u64>>, gap_bytes: u64, max_span_bytes: u64) -> Vec<Range<u64>> {
+fn coalesce_spans(
+    mut raw: Vec<Range<u64>>,
+    gap_bytes: u64,
+    max_span_bytes: u64,
+) -> Vec<Range<u64>> {
     raw.sort_unstable_by_key(|r| (r.start, r.end));
     raw.dedup();
     let mut coalesced: Vec<Range<u64>> = Vec::new();
@@ -4826,7 +4931,8 @@ impl WorkUnitPrefetcher {
                 .controller
                 .as_ref()
                 .map_or(PrefetchMode::Combined, |c| c.mode());
-            let use_phase1 = mode == PrefetchMode::Phase1Only && self.controller.is_some();
+            let use_phase1 =
+                mode == PrefetchMode::Phase1Only && self.controller.is_some();
             let eff_depth = if use_phase1 {
                 self.cfg.depth.min(2)
             } else {
@@ -4852,7 +4958,9 @@ impl WorkUnitPrefetcher {
             while st.next_rg < source.len() && rgs_packed < max_rgs {
                 let rg_ranges = &source[st.next_rg];
                 let rg_bytes: u64 = rg_ranges.iter().map(|r| r.end - r.start).sum();
-                if rgs_packed > 0 && est_bytes.saturating_add(rg_bytes) > self.cfg.chunk_bytes {
+                if rgs_packed > 0
+                    && est_bytes.saturating_add(rg_bytes) > self.cfg.chunk_bytes
+                {
                     break;
                 }
                 raw.extend(rg_ranges.iter().cloned());
@@ -4970,7 +5078,8 @@ impl WorkUnitPrefetcher {
             }
         }
 
-        let mut miss_results: HashMap<usize, Bytes> = HashMap::with_capacity(misses.len());
+        let mut miss_results: HashMap<usize, Bytes> =
+            HashMap::with_capacity(misses.len());
         if !misses.is_empty() {
             // Coalesce lazy Phase-2 misses using the same `gap_bytes` (default 256 KiB)
             // and `chunk_bytes` cap as Phase-1 prefetch, fetching disjoint spans in parallel.
@@ -5003,7 +5112,9 @@ impl WorkUnitPrefetcher {
                             .get_range(&location, span.clone())
                             .await
                             .map_err(|err| {
-                                DataFusionError::from(ParquetError::External(Box::new(err)))
+                                DataFusionError::from(ParquetError::External(Box::new(
+                                    err,
+                                )))
                             })?;
                         Ok::<_, DataFusionError>((span, bytes))
                     }
@@ -5052,7 +5163,10 @@ pub(super) struct PrefetchingAsyncFileReader {
 }
 
 impl AsyncFileReader for PrefetchingAsyncFileReader {
-    fn get_bytes(&mut self, range: Range<u64>) -> BoxFuture<'_, parquet::errors::Result<Bytes>> {
+    fn get_bytes(
+        &mut self,
+        range: Range<u64>,
+    ) -> BoxFuture<'_, parquet::errors::Result<Bytes>> {
         async move {
             let mut res = self.get_byte_ranges(vec![range]).await?;
             Ok(res.pop().unwrap_or_default())
@@ -5250,6 +5364,20 @@ impl FilteredBufferedReaders {
         wide_column_count || dominant_payload_bytes
     }
 
+    fn should_disable_predicate_cache_for_chained_varlen(&self) -> bool {
+        if self.row_filter_context.num_predicates() < 2 {
+            return false;
+        }
+        let proj_mask = self.projection.projection_mask();
+        let schema_descr = self.reader_metadata.parquet_schema();
+        (0..schema_descr.num_columns()).any(|leaf_idx| {
+            proj_mask.leaf_included(leaf_idx)
+                && self.row_filter_context.reads_leaf(leaf_idx)
+                && schema_descr.column(leaf_idx).physical_type()
+                    == PhysicalType::BYTE_ARRAY
+        })
+    }
+
     fn build_rg_decoder(
         &self,
         selection: RowGroupSelection,
@@ -5265,7 +5393,15 @@ impl FilteredBufferedReaders {
             &[selection],
             self.reader_metadata.metadata(),
         );
-        if self.force_filter_selections {
+        if self.force_filter_selections
+            || (install_filter && self.adaptive_context.is_some())
+        {
+            // When AdaptiveRowFilterContext is active, BulkDecode already
+            // handles the decode-all-then-filter regime cleanly in one hop.
+            // Use Selectors in RowFilter mode so scattered high-pruning scans
+            // (e.g. ~88% pruned `SearchPhrase <> ''`) actually skip decoding
+            // and UTF-8-validating pruned rows instead of `Auto { threshold: 32 }`
+            // falling back to full-page Mask decoding.
             builder = builder.with_row_selection_policy(RowSelectionPolicy::Selectors);
         }
         if install_filter {
@@ -5288,6 +5424,15 @@ impl FilteredBufferedReaders {
             builder = builder.with_row_filter(row_filter);
             if let Some(cap) = self.max_predicate_cache_size {
                 builder = builder.with_max_predicate_cache_size(cap);
+            } else if self.should_disable_predicate_cache_for_chained_varlen() {
+                // `parquet::CachedArrayReader::fetch_batch` decodes entire
+                // `batch_size`-aligned windows (ignoring `RowSelection`) for
+                // columns present in both `RowFilter` and the output
+                // projection. When chaining >= 2 predicates over projected
+                // variable-length columns (e.g. `SearchPhrase <> '' AND URL
+                // LIKE '%google%'`), disabling the predicate cache lets later
+                // predicates skip decoding and UTF-8-validating pruned rows.
+                builder = builder.with_max_predicate_cache_size(0);
             }
         }
         Ok(builder.build()?)
@@ -5446,7 +5591,8 @@ impl FilteredBufferedReaders {
                             None => (None, None, None, None),
                         };
                     let payload_total_bytes: u64 = {
-                        let rg = self.reader_metadata.metadata().row_group(entry.rg_index);
+                        let rg =
+                            self.reader_metadata.metadata().row_group(entry.rg_index);
                         let proj_mask = self.projection.projection_mask();
                         rg.columns()
                             .iter()
@@ -5644,6 +5790,7 @@ impl FilteredBufferedReaders {
                         DecodeResult::Finished => {
                             if let Some(mut handle) = rg_handle.take() {
                                 handle.add_bytes_fetched(fetched_bytes as u64);
+                                handle.add_output_rows(0);
                                 handle.finish(0);
                             }
                             if let Some(meta) = split_meta {
@@ -6068,7 +6215,8 @@ impl FilteredBufferedReaders {
                             return Ok(Some(self.publish_morsel(morsel)));
                         }
                         DecodeResult::Finished => {
-                            if let Some(handle) = rg_handle {
+                            if let Some(mut handle) = rg_handle {
+                                handle.add_output_rows(0);
                                 handle.finish(0);
                             }
                             self.byte_progress.credit(entry.bytes);
@@ -6262,7 +6410,8 @@ impl MorselPlanner for FilteredRowGroupPlanner {
                     if self.row_context.is_none() {
                         self.row_groups_pruned_dynamic.add(1);
                     }
-                    if let Some(handle) = self.rg_handle.take() {
+                    if let Some(mut handle) = self.rg_handle.take() {
+                        handle.add_output_rows(0);
                         handle.finish(0);
                     }
                     return Ok(None);
@@ -6289,7 +6438,8 @@ impl MorselPlanner for FilteredRowGroupPlanner {
                             }
                         }
                         self.cache_metrics.copy_to_gauges();
-                        if let Some(handle) = self.rg_handle.take() {
+                        if let Some(mut handle) = self.rg_handle.take() {
+                            handle.add_output_rows(0);
                             handle.finish(0);
                         }
                         Ok(None)
@@ -6354,7 +6504,8 @@ impl MorselPlanner for FilteredRowGroupPlanner {
                 match result {
                     DecodeResult::Finished => {
                         self.cache_metrics.copy_to_gauges();
-                        if let Some(handle) = self.rg_handle.take() {
+                        if let Some(mut handle) = self.rg_handle.take() {
+                            handle.add_output_rows(0);
                             handle.finish(0);
                         }
                         Ok(None)
@@ -7173,11 +7324,7 @@ mod tests {
         {
             let rg_meta = meta.metadata().row_group(0);
             let (s, _) = rg_meta.column(1).byte_range();
-            let locs = meta
-                .metadata()
-                .offset_index()
-                .unwrap()[0][1]
-                .page_locations();
+            let locs = meta.metadata().offset_index().unwrap()[0][1].page_locations();
             assert!(
                 dictionary_range(s, locs).is_some(),
                 "expected dict_col to have a dictionary page"
@@ -8102,7 +8249,7 @@ mod tests {
         assert!(r1.needs_worker_timing());
 
         // Stale epoch sample (epoch 1) is ignored and must not corrupt epoch 2 reprobe.
-        ctx.report_mode_sample(RgFilterMode::RowFilter, 1, 1000, 1, 0);
+        ctx.report_mode_sample(RgFilterMode::RowFilter, 1, 1000, None, 1, 0);
 
         // Hysteresis test: challenger only 3% faster (97k vs 100k, within 5% margin) -> keep BulkDecode.
         r0.finish(97_000);
@@ -8551,5 +8698,207 @@ mod tests {
             ctrl.observe(50_000, 1_000_000);
         }
         assert_eq!(ctrl.mode(), PrefetchMode::Phase1Only);
+    }
+
+    #[test]
+    fn adaptive_high_pruning_reprobe_hysteresis_and_high_selectivity_switch() {
+        let metrics = ExecutionPlanMetricsSet::new();
+        let cfg = AdaptiveRowFilterConfig {
+            mode: AdaptiveRowFilterMode::Adaptive,
+            probe_rgs_per_mode: 2,
+            reprobe_interval: 4,
+            test_mode_costs_ns_per_row: None,
+        };
+        let ctx = Arc::new(
+            AdaptiveRowFilterContext::new(cfg, 1, false, None, None, &metrics)
+                .with_prefer_rf_wave1(true),
+        );
+
+        // Initial probe: RowFilter wins cleanly (50k vs 70k, 1.4x -> interval stays 4).
+        let mut p0 = ctx.assign_rg(true, false, 40, 1000);
+        let mut p1 = ctx.assign_rg(true, false, 40, 1000);
+        let mut p2 = ctx.assign_rg(true, false, 40, 1000);
+        let mut p3 = ctx.assign_rg(true, false, 40, 1000);
+        // Even if one BulkDecode probe completes first, prefer_rf_wave1 keeps
+        // wave-1 overflow on RowFilter until both modes report samples.
+        p1.add_output_rows(100);
+        p1.finish(70_000);
+        let wave1 = ctx.assign_rg(true, false, 40, 1000);
+        assert_eq!(wave1.mode(), RgFilterMode::RowFilter);
+
+        p0.add_output_rows(100);
+        p0.finish(50_000);
+        p2.add_output_rows(100);
+        p2.finish(50_000);
+        p3.add_output_rows(100);
+        p3.finish(70_000);
+
+        for _ in 0..4 {
+            assert_eq!(
+                ctx.assign_rg(true, false, 40, 1000).mode(),
+                RgFilterMode::RowFilter
+            );
+        }
+
+        // Reprobe #1 with high pruning (10% surviving = 90% pruned): a 15% lower
+        // BulkDecode sample (85k vs 100k) must NOT flip away from RowFilter.
+        let mut r0 = ctx.assign_rg(true, false, 40, 1000); // BulkDecode challenger
+        let mut r1 = ctx.assign_rg(true, false, 40, 1000); // RowFilter incumbent
+        assert_eq!(r0.mode(), RgFilterMode::BulkDecode);
+        assert_eq!(r1.mode(), RgFilterMode::RowFilter);
+        r0.add_output_rows(100);
+        r1.add_output_rows(100);
+        r0.finish(85_000);
+        r1.finish(100_000);
+
+        for _ in 0..4 {
+            assert_eq!(
+                ctx.assign_rg(true, false, 40, 1000).mode(),
+                RgFilterMode::RowFilter
+            );
+        }
+
+        // Reprobe #2 when selectivity rises to 95% passing: a 10% faster BulkDecode
+        // sample (90k vs 100k) cleanly switches RowFilter -> BulkDecode.
+        let mut r2 = ctx.assign_rg(true, false, 40, 1000);
+        let mut r3 = ctx.assign_rg(true, false, 40, 1000);
+        assert_eq!(r2.mode(), RgFilterMode::BulkDecode);
+        assert_eq!(r3.mode(), RgFilterMode::RowFilter);
+        r2.add_output_rows(950);
+        r3.add_output_rows(950);
+        r2.finish(90_000);
+        r3.finish(100_000);
+
+        assert_eq!(
+            ctx.assign_rg(true, false, 40, 1000).mode(),
+            RgFilterMode::BulkDecode
+        );
+    }
+
+    #[test]
+    fn row_filter_plan_orders_cheaper_predicates_before_like_and_not_like() {
+        use crate::row_filter::prebuild_row_filter_candidates_with_grouping;
+        use datafusion_common::ScalarValue;
+        use datafusion_expr::Operator;
+        use datafusion_physical_expr::expressions::{
+            BinaryExpr, Column, LikeExpr, Literal,
+        };
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("search_phrase", DataType::Utf8, false),
+            Field::new("title", DataType::Utf8, false),
+            Field::new("url", DataType::Utf8, false),
+        ]));
+        let n = 512usize;
+        // Make `title` highly repetitive so it compresses to FEWER bytes than
+        // `search_phrase` and `id`, verifying that expression cost tiers still
+        // place fixed-width and `<> ''` ahead of `LIKE` / `NOT LIKE`.
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values(
+                    (0..n).map(|i| (i as i64).wrapping_mul(6364136223846793005)),
+                )),
+                Arc::new(StringArray::from_iter_values(
+                    (0..n).map(|i| format!("unique_search_phrase_value_{i:06}")),
+                )),
+                Arc::new(StringArray::from_iter_values((0..n).map(|_| "same_title"))),
+                Arc::new(StringArray::from_iter_values(
+                    (0..n).map(|i| format!("https://example.org/wide/url/path/{i:06}")),
+                )),
+            ],
+        )
+        .unwrap();
+        let data = write_parquet_bytes(&batch, WriterProperties::builder().build());
+        let meta = load_metadata(&data, false);
+
+        let pred_title_like: Arc<dyn PhysicalExpr> = Arc::new(LikeExpr::new(
+            false,
+            false,
+            Arc::new(Column::new("title", 2)),
+            Arc::new(Literal::new(ScalarValue::Utf8(Some(
+                "%Google%".to_string(),
+            )))),
+        ));
+        let pred_url_not_like: Arc<dyn PhysicalExpr> = Arc::new(LikeExpr::new(
+            true,
+            false,
+            Arc::new(Column::new("url", 3)),
+            Arc::new(Literal::new(ScalarValue::Utf8(Some(
+                "%.google.%".to_string(),
+            )))),
+        ));
+        let pred_sp_ne: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("search_phrase", 1)),
+            Operator::NotEq,
+            Arc::new(Literal::new(ScalarValue::Utf8(Some(String::new())))),
+        ));
+        let pred_id_gt: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("id", 0)),
+            Operator::Gt,
+            Arc::new(Literal::new(ScalarValue::Int64(Some(0)))),
+        ));
+
+        let combined: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(BinaryExpr::new(
+                pred_url_not_like,
+                Operator::And,
+                pred_title_like,
+            )),
+            Operator::And,
+            Arc::new(BinaryExpr::new(pred_sp_ne, Operator::And, pred_id_gt)),
+        ));
+        let analyzer: ConjunctAnalyzer = Arc::new(|expr, _schema| {
+            if let Some(like) = expr.downcast_ref::<LikeExpr>() {
+                (true, if like.negated() { 240 } else { 200 })
+            } else if let Some(bin) = expr.downcast_ref::<BinaryExpr>() {
+                let cost = match bin.op() {
+                    Operator::NotEq => 60,
+                    Operator::Gt => 8,
+                    _ => 50,
+                };
+                (true, cost)
+            } else {
+                (true, 100)
+            }
+        });
+        let candidates = prebuild_row_filter_candidates_with_grouping(
+            &combined,
+            &schema,
+            meta.metadata(),
+            true,
+            None,
+            Some(&analyzer),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(candidates.len(), 4);
+        // Verify test setup: `title` really is smaller in compressed bytes than `id` and `search_phrase`.
+        let by_col = |name: &str| {
+            candidates
+                .iter()
+                .position(|c| c.projected_schema().field(0).name() == name)
+                .unwrap()
+        };
+        let id_idx = by_col("id");
+        let sp_idx = by_col("search_phrase");
+        let title_idx = by_col("title");
+        let url_idx = by_col("url");
+        assert!(
+            candidates[title_idx].required_bytes() < candidates[sp_idx].required_bytes()
+        );
+
+        let FileRowFilterPlan::Adaptive { initial_order, .. } =
+            build_file_row_filter_plan(&candidates, Some(&analyzer))
+        else {
+            panic!("expected adaptive RowFilter plan");
+        };
+        assert_eq!(
+            initial_order,
+            vec![id_idx, sp_idx, title_idx, url_idx],
+            "expected id > 0 (tier 0) -> search_phrase <> '' (tier 1) -> title LIKE (tier 2, smaller) -> url NOT LIKE (tier 2, larger)"
+        );
     }
 }

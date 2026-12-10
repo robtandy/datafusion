@@ -1253,11 +1253,13 @@ impl ParquetScan {
         saw_binding
     }
 
-    /// Returns `true` for a static-only scan where multi-column predicates
-    /// already decode >= 75% of the projected row width and every remaining
-    /// non-predicate payload column is narrow fixed-width (e.g. TPC-H Q16
-    /// `part`, where `p_brand`/`p_type`/`p_size` are predicate columns and only
-    /// 8-byte `p_partkey` is skipped by `RowFilter`).
+    /// Returns `true` for a static-only scan where multi-column fixed-width
+    /// predicates already decode >= 75% of the projected row width and every
+    /// remaining non-predicate payload column is narrow fixed-width (e.g.
+    /// TPC-H Q06 / Q19 fixed-width scans). Returns `false` when any predicate
+    /// column is variable-length (strings/binaries), because Parquet
+    /// `RowFilter` predicate chaining avoids decoding expensive variable-length
+    /// columns on pruned rows.
     fn should_force_bulk_narrow_static_payload(&self, parquet: &ParquetSource) -> bool {
         if self.bulk_scan_plan.is_none() && !self.has_inexact_static_row_filter {
             return false;
@@ -1272,17 +1274,26 @@ impl ParquetScan {
         if pred_cols.len() < 2 || expr_contains_equality(&pred) {
             return false;
         }
+        let file_schema = self.file_schema();
+        for pred_col in &pred_cols {
+            let Some((_, field)) = file_schema.column_with_name(pred_col) else {
+                return false;
+            };
+            if fixed_type_byte_width(field.data_type()).is_none() {
+                return false;
+            }
+        }
         let mut pred_weight = 0usize;
         let mut non_pred_weight = 0usize;
         let mut non_pred_cols = 0usize;
         for field in self.schema.fields() {
             let dt = field.data_type();
+            let Some(w) = fixed_type_byte_width(dt) else {
+                return false;
+            };
             if pred_cols.contains(field.name()) {
-                pred_weight = pred_weight.saturating_add(estimated_col_weight(dt));
+                pred_weight = pred_weight.saturating_add(w);
             } else {
-                let Some(w) = fixed_type_byte_width(dt) else {
-                    return false;
-                };
                 non_pred_weight = non_pred_weight.saturating_add(w);
                 non_pred_cols += 1;
             }
@@ -1331,16 +1342,36 @@ impl ParquetScan {
             .into_iter()
             .map(|c| c.name().to_owned())
             .collect();
-        if pred_cols.len() != 1 {
+        if pred_cols.is_empty() {
             return false;
         }
-        let non_pred_payload_cols = self
-            .schema
-            .fields()
-            .iter()
-            .filter(|f| !pred_cols.contains(f.name()))
-            .count();
-        if non_pred_payload_cols < 2 {
+        let file_schema = self.file_schema();
+        // Multi-predicate scans with any variable-length predicate column
+        // (e.g. ClickBench Q22/Q23) benefit heavily from RowFilter predicate
+        // chaining; prefer RowFilter during wave-1 while initial probes run.
+        if pred_cols.len() >= 2
+            && pred_cols.iter().any(|name| {
+                file_schema
+                    .column_with_name(name)
+                    .is_some_and(|(_, f)| fixed_type_byte_width(f.data_type()).is_none())
+            })
+        {
+            return true;
+        }
+        let mut non_pred_payload_cols = 0usize;
+        let mut has_varlen_non_pred = false;
+        for field in self.schema.fields() {
+            if !pred_cols.contains(field.name()) {
+                non_pred_payload_cols += 1;
+                if fixed_type_byte_width(field.data_type()).is_none() {
+                    has_varlen_non_pred = true;
+                }
+            }
+        }
+        if has_varlen_non_pred || non_pred_payload_cols >= 3 {
+            return true;
+        }
+        if pred_cols.len() != 1 || non_pred_payload_cols < 2 {
             return false;
         }
         let (interval_sel, remaining) = self.analyze_interval_selectivity(&[]);
@@ -1889,10 +1920,6 @@ fn fixed_type_byte_width(dt: &arrow::datatypes::DataType) -> Option<usize> {
         DataType::FixedSizeBinary(n) if *n >= 0 => Some(*n as usize),
         _ => None,
     }
-}
-
-fn estimated_col_weight(dt: &arrow::datatypes::DataType) -> usize {
-    fixed_type_byte_width(dt).unwrap_or(32)
 }
 
 fn expr_contains_equality(expr: &Arc<dyn PhysicalExpr>) -> bool {
