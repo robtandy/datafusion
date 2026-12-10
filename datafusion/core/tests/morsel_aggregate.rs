@@ -4899,7 +4899,7 @@ async fn high_cardinality_group_by_reuses_capacity_bypasses_preagg_presizes_phas
                         let client_ips: ArrayRef = if inject_nulls {
                             Arc::new(Int32Array::from_iter((0..BATCH_ROWS).map(|i| {
                                 let id = base + i;
-                                if id % 1511 == 0 {
+                                if id.is_multiple_of(1511) {
                                     None
                                 } else {
                                     Some(((id * 7) as i32).wrapping_sub(100_000))
@@ -4976,6 +4976,8 @@ async fn high_cardinality_group_by_reuses_capacity_bypasses_preagg_presizes_phas
                    FROM t GROUP BY watch_id, client_ip \
                    ORDER BY watch_id, client_ip LIMIT 50";
     let group_count_sql = "SELECT watch_id, COUNT(*) AS c FROM t GROUP BY watch_id ORDER BY watch_id LIMIT 50";
+    let direct_grouped_sql = "SELECT watch_id, COUNT(*) AS c, SUM(res_width) AS sw FROM t \
+         GROUP BY watch_id ORDER BY watch_id LIMIT 50";
     let non_bypass_sql = "SELECT watch_id, client_ip, STDDEV_SAMP(res_width) AS sd FROM t \
          GROUP BY watch_id, client_ip ORDER BY watch_id, client_ip LIMIT 50";
 
@@ -5033,6 +5035,29 @@ async fn high_cardinality_group_by_reuses_capacity_bypasses_preagg_presizes_phas
         assert!(
             metric(gc_plan.as_ref(), "phase2_presized_partitions") > 0,
             "{label}/gc: expected Phase-2 pre-sizing"
+        );
+
+        // DirectGroupedState on unique int64 keys with COUNT(*)/SUM: bypasses on unbounded pool.
+        let dg_plan = physical(&ctx, direct_grouped_sql).await?;
+        assert_eq!(dg_plan.name(), "MorselExec", "{label}/direct_grouped");
+        let dg_actual = collect(Arc::clone(&dg_plan), ctx.task_ctx()).await?;
+        let dg_expected = stock.sql(direct_grouped_sql).await?.collect().await?;
+        assert_eq!(
+            sorted_rows(&dg_actual)?,
+            sorted_rows(&dg_expected)?,
+            "{label}/direct_grouped"
+        );
+        assert!(
+            metric(dg_plan.as_ref(), "preagg_reused_flushes") >= 1,
+            "{label}/direct_grouped: expected capacity reuse"
+        );
+        assert!(
+            metric(dg_plan.as_ref(), "direct_scatter_rows") > 0,
+            "{label}/direct_grouped: expected adaptive bypass on r = 1.0"
+        );
+        assert!(
+            metric(dg_plan.as_ref(), "phase2_presized_partitions") > 0,
+            "{label}/direct_grouped: expected Phase-2 pre-sizing"
         );
 
         // Non-bypassable accumulator (STDDEV_SAMP): bypass MUST stay off, capacity still reused.
@@ -5175,6 +5200,35 @@ async fn high_cardinality_group_by_reuses_capacity_bypasses_preagg_presizes_phas
             "shared_q33: direct scatter must stay disabled under SharedRadixAggState"
         );
         assert_eq!(shared_pool.reserved(), 0, "shared_q33: leaked memory");
+
+        // DirectGroupedState (single-int GROUP BY with COUNT(*)/SUM) and GroupCountState
+        // on a 12 MiB non-spilling bounded pool (>320K rows): even while SharedRadixAggState
+        // stays attached/inactive, direct scatter MUST remain disabled (`direct_scatter_rows == 0`).
+        for (label, sql) in [
+            ("bounded_direct_grouped", direct_grouped_sql),
+            ("bounded_group_count", group_count_sql),
+        ] {
+            let expected_dup = dup_stock.sql(sql).await?.collect().await?;
+            let bounded_pool = Arc::new(PeakTrackingGreedyPool::new(12 * 1024 * 1024));
+            let bounded_ctx = make_ctx(
+                Arc::clone(&bounded_pool) as _,
+                false,
+                Arc::clone(&dup_table),
+            )?;
+            let b_plan = physical(&bounded_ctx, sql).await?;
+            let b_actual = collect(Arc::clone(&b_plan), bounded_ctx.task_ctx()).await?;
+            assert_eq!(
+                sorted_rows(&b_actual)?,
+                sorted_rows(&expected_dup)?,
+                "{label}"
+            );
+            assert_eq!(
+                metric(b_plan.as_ref(), "direct_scatter_rows"),
+                0,
+                "{label}: direct scatter must stay disabled under bounded non-spilling pool"
+            );
+            assert_eq!(bounded_pool.reserved(), 0, "{label}: leaked memory");
+        }
 
         // 3c. Too-small non-spilling pool (1 MiB): returns ResourcesExhausted with 0 leaked bytes.
         let oom_pool = Arc::new(PeakTrackingGreedyPool::new(1024 * 1024));

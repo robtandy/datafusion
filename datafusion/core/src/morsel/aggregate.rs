@@ -8789,7 +8789,7 @@ impl DirectGroupedState {
         // Skip scattering tiny filtered views (e.g. Q15's 3.7%-selectivity views)
         // which would otherwise fragment into tens of thousands of tiny 4-row slices.
         if self.direct_scatter
-            && !self.is_shared_radix_active()
+            && self.shared_radix.is_none()
             && view.num_rows() >= MIN_DIRECT_SCATTER_ROWS
         {
             let scattered_rows = view.num_rows();
@@ -8800,80 +8800,29 @@ impl DirectGroupedState {
                 self.spec.key_type,
                 &mut self.hash_buf,
             )?;
-            let shared = self.shared_radix.as_ref();
             let radix = self
                 .radix
                 .get_or_insert_with(RadixPartitionStore::new_default);
             let extra = self.kind.table_tracked_bytes();
             let res = self.kind.reservation();
-            return match radix.push_partial_batch_with_fallback(
+            radix.push_partial_batch(
                 partial,
                 &self.hash_buf,
                 extra,
                 res,
                 self.spill.as_ref(),
-                shared.is_some(),
-                |incoming| {
-                    shared.is_some_and(|s| s.should_activate_for_pressure(incoming))
-                },
-                || shared.is_some_and(|s| s.is_activated()),
                 tx,
-            )? {
-                PushPartialOutcome::Stored => {
-                    if let Some(shared) = &self.shared_radix
-                        && self.radix_ticket.is_none()
-                    {
-                        self.radix_ticket = Some(shared.register_radix_worker());
-                    }
-                    self.direct_scatter_rows =
-                        self.direct_scatter_rows.saturating_add(scattered_rows);
-                    self.total_direct_scatter_rows = self
-                        .total_direct_scatter_rows
-                        .saturating_add(scattered_rows);
-                    if self.direct_scatter_rows >= DIRECT_SCATTER_REPROBE_ROWS {
-                        self.direct_scatter = false;
-                        self.direct_scatter_rows = 0;
-                    }
-                    Ok(())
-                }
-                PushPartialOutcome::NeedsSharedRadix { permuted, ranges } => {
-                    self.direct_scatter = false;
-                    self.direct_scatter_rows = 0;
-                    let shared = Arc::clone(
-                        self.shared_radix
-                            .as_ref()
-                            .expect("NeedsSharedRadix requires shared_radix"),
-                    );
-                    self.radix_ticket = None;
-                    shared.activate();
-                    let pending = if !self.kind.is_empty() {
-                        Some(self.kind.drain_to_partial_batch(&self.partial_schema)?)
-                    } else {
-                        self.kind.release_capacity();
-                        None
-                    };
-                    if let Some(store) = self.radix.take() {
-                        let extra = self.kind.table_tracked_bytes();
-                        let res = self.kind.reservation();
-                        shared.drain_radix_store(
-                            store,
-                            extra,
-                            res,
-                            self.worker_id,
-                            tx,
-                        )?;
-                    }
-                    if let Some((p_batch, p_hashes)) = pending {
-                        shared.push_partial_batch(
-                            p_batch,
-                            &p_hashes,
-                            self.worker_id,
-                            tx,
-                        )?;
-                    }
-                    shared.push_permuted_batch(permuted, &ranges, self.worker_id, tx)
-                }
-            };
+            )?;
+            self.direct_scatter_rows =
+                self.direct_scatter_rows.saturating_add(scattered_rows);
+            self.total_direct_scatter_rows = self
+                .total_direct_scatter_rows
+                .saturating_add(scattered_rows);
+            if self.direct_scatter_rows >= DIRECT_SCATTER_REPROBE_ROWS {
+                self.direct_scatter = false;
+                self.direct_scatter_rows = 0;
+            }
+            return Ok(());
         }
 
         // Pre-check memory before mutating `kind` when spilling is enabled and
@@ -8927,17 +8876,17 @@ impl DirectGroupedState {
         if should_flush {
             let rows = self.rows_since_flush.max(1);
             // Switch to direct radix scatter only after a full pre-aggregation
-            // flush (`had_radix`) shows <30% reduction; checking on the first
-            // 4096-group transition misclassifies medium-cardinality uniform
-            // keys (e.g. Q15's 50K suppliers over 1.1M rows). Keep L2 pre-agg
-            // enabled once lock-striped `shared_radix` is active to minimize
-            // lock acquisitions.
-            let enable_direct = !self.is_shared_radix_active()
+            // flush (`had_radix`) shows >= 75% unique ratio; checking on the
+            // first 4096-group transition misclassifies medium-cardinality
+            // uniform keys (e.g. Q15's 50K suppliers over 1.1M rows). Keep L2
+            // pre-agg enabled whenever bounded-memory `SharedRadixAggState` is
+            // attached (`self.shared_radix.is_some()`).
+            let enable_direct = self.shared_radix.is_none()
                 && had_radix
                 && is_low_dedup_ratio(groups, rows);
             self.rows_since_flush = 0;
             self.flush_to_radix(tx)?;
-            if enable_direct && !self.is_shared_radix_active() {
+            if enable_direct {
                 self.direct_scatter = true;
                 self.direct_scatter_rows = 0;
                 self.kind.release_capacity();
