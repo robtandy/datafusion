@@ -1182,3 +1182,288 @@ async fn grouped_count_star_measured_smoke_workload() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn morsel_dedicated_query_runtime_separates_cpu_workers_from_parquet_io()
+-> Result<()> {
+    use std::fmt::{self, Display};
+    use std::hash::{Hash, Hasher};
+    use std::ops::Range;
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+    use bytes::Bytes;
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion::morsel::MorselQueryRuntime;
+    use datafusion_expr::{
+        ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+        Volatility,
+    };
+    use futures::stream::BoxStream;
+    use object_store::{
+        GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+        ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+        memory::InMemory, path::Path as ObjectPath,
+    };
+    use parquet::arrow::ArrowWriter;
+
+    #[derive(Debug)]
+    struct RecordingStore {
+        inner: InMemory,
+        read_runtime_ids: Arc<Mutex<Vec<tokio::runtime::Id>>>,
+    }
+
+    impl Display for RecordingStore {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "RecordingStore")
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStore for RecordingStore {
+        async fn put_opts(
+            &self,
+            location: &ObjectPath,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &ObjectPath,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &ObjectPath,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            self.read_runtime_ids
+                .lock()
+                .unwrap()
+                .push(tokio::runtime::Handle::current().id());
+            self.inner.get_opts(location, options).await
+        }
+
+        async fn get_ranges(
+            &self,
+            location: &ObjectPath,
+            ranges: &[Range<u64>],
+        ) -> object_store::Result<Vec<Bytes>> {
+            self.read_runtime_ids
+                .lock()
+                .unwrap()
+                .push(tokio::runtime::Handle::current().id());
+            self.inner.get_ranges(location, ranges).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, object_store::Result<ObjectPath>>,
+        ) -> BoxStream<'static, object_store::Result<ObjectPath>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&ObjectPath>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&ObjectPath>,
+        ) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &ObjectPath,
+            to: &ObjectPath,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    #[derive(Debug)]
+    struct RecordWorkerUdf {
+        signature: Signature,
+        seen: Arc<Mutex<Vec<(tokio::runtime::Id, Option<String>)>>>,
+    }
+
+    impl PartialEq for RecordWorkerUdf {
+        fn eq(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.seen, &other.seen)
+        }
+    }
+
+    impl Eq for RecordWorkerUdf {}
+
+    impl Hash for RecordWorkerUdf {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            Arc::as_ptr(&self.seen).hash(state);
+        }
+    }
+
+    impl ScalarUDFImpl for RecordWorkerUdf {
+        fn name(&self) -> &str {
+            "record_worker"
+        }
+
+        fn signature(&self) -> &Signature {
+            &self.signature
+        }
+
+        fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+            Ok(arg_types[0].clone())
+        }
+
+        fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+            self.seen.lock().unwrap().push((
+                tokio::runtime::Handle::current().id(),
+                std::thread::current().name().map(str::to_owned),
+            ));
+            Ok(args.args[0].clone())
+        }
+    }
+
+    let io_rt_id = tokio::runtime::Handle::current().id();
+    let query_rt = MorselQueryRuntime::new(Some(2))?;
+    assert_eq!(query_rt.worker_threads(), 2);
+    let query_rt_id = query_rt.handle().id();
+    assert_ne!(io_rt_id, query_rt_id);
+
+    // Write multi-row-group Parquet files into an in-memory RecordingStore.
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("gate", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let read_runtime_ids = Arc::new(Mutex::new(Vec::new()));
+    let store = Arc::new(RecordingStore {
+        inner: InMemory::new(),
+        read_runtime_ids: Arc::clone(&read_runtime_ids),
+    });
+
+    for file_idx in 0..4i64 {
+        let mut buf = Vec::new();
+        let props = parquet::file::properties::WriterProperties::builder()
+            .set_max_row_group_row_count(Some(128))
+            .build();
+        let mut writer =
+            ArrowWriter::try_new(&mut buf, Arc::clone(&schema), Some(props))?;
+        let base = file_idx * 512;
+        let k: Vec<i64> = (base..base + 512).map(|i| i % 32).collect();
+        let gate: Vec<i64> = (base..base + 512).map(|i| i % 10).collect();
+        let v: Vec<i64> = (base..base + 512).collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(k)),
+                Arc::new(Int64Array::from(gate)),
+                Arc::new(Int64Array::from(v)),
+            ],
+        )?;
+        writer.write(&batch)?;
+        writer.close()?;
+        store
+            .put(
+                &ObjectPath::from(format!("data/part-{file_idx}.parquet")),
+                buf.into(),
+            )
+            .await?;
+    }
+
+    let url = url::Url::parse("mem://query-rt-test").unwrap();
+    let make_ctx = |with_query_rt: bool| -> Result<SessionContext> {
+        let mut rt_builder = RuntimeEnvBuilder::new();
+        if with_query_rt {
+            rt_builder = rt_builder.with_morsel_query_runtime(query_rt.handle().clone());
+        }
+        let runtime = rt_builder.build_arc()?;
+        runtime.register_object_store(&url, Arc::clone(&store) as Arc<dyn ObjectStore>);
+        let mut cfg = SessionConfig::new().with_target_partitions(2);
+        cfg.options_mut().execution.parquet.pushdown_filters = true;
+        let state = SessionStateBuilder::new()
+            .with_config(cfg)
+            .with_runtime_env(runtime)
+            .with_default_features()
+            .with_query_planner(Arc::new(MorselQueryPlanner::new(
+                NonZeroUsize::new(2).unwrap(),
+            )))
+            .build();
+        Ok(SessionContext::new_with_state(state))
+    };
+
+    let worker_seen = Arc::new(Mutex::new(Vec::new()));
+    let udf = ScalarUDF::new_from_impl(RecordWorkerUdf {
+        signature: Signature::exact(vec![DataType::Int64], Volatility::Immutable),
+        seen: Arc::clone(&worker_seen),
+    });
+
+    let ctx_single = make_ctx(false)?;
+    let ctx_split = make_ctx(true)?;
+    ctx_single.register_udf(udf.clone());
+    ctx_split.register_udf(udf);
+    ctx_single
+        .register_parquet("t", "mem://query-rt-test/data/", Default::default())
+        .await?;
+    ctx_split
+        .register_parquet("t", "mem://query-rt-test/data/", Default::default())
+        .await?;
+
+    // Filtered Parquet scan + UDF projection + GROUP BY aggregate (exercises Phase-1 & Phase-2 I/O + CPU workers).
+    let sql = "SELECT k, SUM(record_worker(v)) AS total, COUNT(*) AS n \
+               FROM t WHERE gate < 3 GROUP BY k ORDER BY k";
+
+    let expected =
+        collect(physical(&ctx_single, sql).await?, ctx_single.task_ctx()).await?;
+    read_runtime_ids.lock().unwrap().clear();
+    worker_seen.lock().unwrap().clear();
+
+    let split_plan = physical(&ctx_split, sql).await?;
+    assert_eq!(split_plan.name(), "MorselExec");
+    // Reset after planning so we observe execution I/O only.
+    read_runtime_ids.lock().unwrap().clear();
+
+    let actual = collect(Arc::clone(&split_plan), ctx_split.task_ctx()).await?;
+    assert_eq!(sorted_rows(&actual)?, sorted_rows(&expected)?);
+
+    let cpu_events = worker_seen.lock().unwrap().clone();
+    assert!(
+        !cpu_events.is_empty(),
+        "expected CPU worker UDF invocations"
+    );
+    assert!(
+        cpu_events.iter().all(|(id, name)| {
+            *id == query_rt_id && name.as_deref() == Some("morsel-query")
+        }),
+        "expected all CPU worker invocations on morsel-query runtime ({query_rt_id:?}), got: {cpu_events:?}"
+    );
+
+    let io_events = read_runtime_ids.lock().unwrap().clone();
+    assert!(
+        !io_events.is_empty(),
+        "expected Parquet prefetch object-store reads"
+    );
+    assert!(
+        io_events.iter().all(|id| *id == io_rt_id),
+        "expected all Parquet prefetch I/O reads on caller I/O runtime ({io_rt_id:?}), got: {io_events:?}"
+    );
+
+    // Verify early stream drop cleanly cancels work across both runtimes.
+    let mut stream = split_plan.execute(0, ctx_split.task_ctx())?;
+    let _first = StreamExt::next(&mut stream).await;
+    drop(stream);
+
+    query_rt.shutdown_background();
+    Ok(())
+}

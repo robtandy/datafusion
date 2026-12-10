@@ -82,6 +82,12 @@ pub struct RuntimeEnv {
     /// Parquet encryption factory registry
     #[cfg(feature = "parquet_encryption")]
     pub parquet_encryption_factory_registry: Arc<EncryptionFactoryRegistry>,
+    /// Optional dedicated Tokio runtime handle for morsel CPU query workers.
+    ///
+    /// When set, `MorselExec` spawns its supervisor and CPU worker tasks on
+    /// this runtime while keeping async Parquet object-store prefetch lanes on
+    /// the caller's I/O runtime.
+    pub morsel_query_runtime: Option<tokio::runtime::Handle>,
 }
 
 impl Debug for RuntimeEnv {
@@ -164,6 +170,12 @@ impl RuntimeConfigValues {
 }
 
 impl RuntimeEnv {
+    /// Return the optional dedicated Tokio runtime handle configured for morsel
+    /// CPU query workers.
+    pub fn morsel_query_runtime(&self) -> Option<&tokio::runtime::Handle> {
+        self.morsel_query_runtime.as_ref()
+    }
+
     /// Registers a custom `ObjectStore` to be used with a specific url.
     /// This allows DataFusion to create external tables from urls that do not have
     /// built in support such as `hdfs://namenode:port/...`.
@@ -371,6 +383,8 @@ pub struct RuntimeEnvBuilder {
     /// Parquet encryption factory registry
     #[cfg(feature = "parquet_encryption")]
     pub parquet_encryption_factory_registry: Arc<EncryptionFactoryRegistry>,
+    /// Optional dedicated Tokio runtime handle for morsel CPU query workers.
+    pub morsel_query_runtime: Option<tokio::runtime::Handle>,
 }
 
 impl Default for RuntimeEnvBuilder {
@@ -390,6 +404,7 @@ impl RuntimeEnvBuilder {
             object_store_registry: Arc::new(DefaultObjectStoreRegistry::default()),
             #[cfg(feature = "parquet_encryption")]
             parquet_encryption_factory_registry: Default::default(),
+            morsel_query_runtime: None,
         }
     }
 
@@ -417,6 +432,12 @@ impl RuntimeEnvBuilder {
         object_store_registry: Arc<dyn ObjectStoreRegistry>,
     ) -> Self {
         self.object_store_registry = object_store_registry;
+        self
+    }
+
+    /// Configure a dedicated Tokio runtime handle for morsel CPU query workers.
+    pub fn with_morsel_query_runtime(mut self, handle: tokio::runtime::Handle) -> Self {
+        self.morsel_query_runtime = Some(handle);
         self
     }
 
@@ -490,6 +511,7 @@ impl RuntimeEnvBuilder {
             object_store_registry,
             #[cfg(feature = "parquet_encryption")]
             parquet_encryption_factory_registry,
+            morsel_query_runtime,
         } = self;
         let memory_pool =
             memory_pool.unwrap_or_else(|| Arc::new(UnboundedMemoryPool::default()));
@@ -507,6 +529,7 @@ impl RuntimeEnvBuilder {
             object_store_registry,
             #[cfg(feature = "parquet_encryption")]
             parquet_encryption_factory_registry,
+            morsel_query_runtime,
         })
     }
 
@@ -543,6 +566,7 @@ impl RuntimeEnvBuilder {
             parquet_encryption_factory_registry: Arc::clone(
                 &runtime_env.parquet_encryption_factory_registry,
             ),
+            morsel_query_runtime: runtime_env.morsel_query_runtime.clone(),
         }
     }
 

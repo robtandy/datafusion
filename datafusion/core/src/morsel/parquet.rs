@@ -1842,14 +1842,22 @@ impl ParquetScan {
             seed_lanes,
             has_custom_reader_factory,
         });
+        let io_rt = context
+            .session_config()
+            .get_extension::<super::MorselIoRuntime>();
         // Each lane owns one planner and can drive at most one pending I/O
         // phase or hold one reader waiting to publish.
         for lane_id in 0..num_lanes {
             let work = Arc::clone(&work);
-            tasks.spawn(async move {
+            let fut = async move {
                 work.produce(lane_id).await?;
                 Ok(WorkerState::None)
-            });
+            };
+            if let Some(io_rt) = io_rt.as_ref() {
+                tasks.spawn_on(fut, &io_rt.0);
+            } else {
+                tasks.spawn(fut);
+            }
         }
         if has_pushed_filter && !self.files.is_empty() {
             // Phase-2 I/O lanes fetch post-RowFilter output ranges requested
@@ -1857,10 +1865,15 @@ impl ParquetScan {
             for _ in 0..read_ahead {
                 let phase2 = phase2.clone();
                 let measurement = measurement.cloned();
-                tasks.spawn(async move {
+                let fut = async move {
                     run_phase2_lane(phase2, measurement).await?;
                     Ok(WorkerState::None)
-                });
+                };
+                if let Some(io_rt) = io_rt.as_ref() {
+                    tasks.spawn_on(fut, &io_rt.0);
+                } else {
+                    tasks.spawn(fut);
+                }
             }
         }
         Ok(ready)

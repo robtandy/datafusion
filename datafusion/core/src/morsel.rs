@@ -107,6 +107,66 @@ use hash_join::{
     load_spilled_build_partition_sync_or_async,
 };
 use join_filter::DynamicJoinFilterData;
+/// Caller I/O runtime captured at `MorselExec::execute` entry so Parquet
+/// object-store prefetch lanes stay on the I/O runtime even when CPU query
+/// workers execute on a dedicated `morsel_query_runtime`.
+#[derive(Clone, Debug)]
+pub(super) struct MorselIoRuntime(pub(super) tokio::runtime::Handle);
+
+/// Dedicated multi-threaded Tokio runtime for morsel CPU query workers.
+///
+/// Embedders can create one at server startup (sized to the pod/host CPU count
+/// by default), pass `runtime.handle().clone()` into
+/// `RuntimeEnvBuilder::with_morsel_query_runtime`, and keep this owner alive
+/// for the lifetime of the server so it drops cleanly outside async context.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+pub struct MorselQueryRuntime {
+    runtime: tokio::runtime::Runtime,
+    worker_threads: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl MorselQueryRuntime {
+    /// Build a dedicated multi-threaded Tokio runtime for morsel query workers.
+    ///
+    /// When `worker_threads` is `None`, defaults to
+    /// `std::thread::available_parallelism()` (minimum 1).
+    pub fn new(worker_threads: Option<usize>) -> std::io::Result<Self> {
+        let threads = worker_threads
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(NonZeroUsize::get)
+                    .unwrap_or(1)
+            })
+            .max(1);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(threads)
+            .thread_name("morsel-query")
+            .enable_all()
+            .build()?;
+        Ok(Self {
+            runtime,
+            worker_threads: threads,
+        })
+    }
+
+    /// Return a handle suitable for `RuntimeEnvBuilder::with_morsel_query_runtime`.
+    pub fn handle(&self) -> &tokio::runtime::Handle {
+        self.runtime.handle()
+    }
+
+    /// Number of worker threads configured on this query runtime.
+    pub fn worker_threads(&self) -> usize {
+        self.worker_threads
+    }
+
+    /// Shut down the runtime without blocking the caller (safe from async context).
+    pub fn shutdown_background(self) {
+        self.runtime.shutdown_background();
+    }
+}
+
 pub use metrics::MorselMetrics;
 use metrics::{RunMetrics, WorkerMetrics};
 #[cfg(feature = "parquet")]
@@ -7478,8 +7538,23 @@ impl Pipeline {
         if let Some(run) = &measurement {
             run.set_root_output(&tx);
         }
+        let query_rt = context.runtime_env().morsel_query_runtime().cloned();
+        let context = if query_rt.is_some()
+            && context
+                .session_config()
+                .get_extension::<MorselIoRuntime>()
+                .is_none()
+        {
+            let mut cfg = context.session_config().clone();
+            cfg.set_extension(Arc::new(MorselIoRuntime(
+                tokio::runtime::Handle::current(),
+            )));
+            Arc::new(context.fork_with_session_config(cfg))
+        } else {
+            context
+        };
         let worker_measurement = measurement.clone();
-        let supervisor = SpawnedTask::spawn(async move {
+        let supervisor_fut = async move {
             let measurement = worker_measurement;
             let _sq_guard = scalar_subqueries
                 .as_ref()
@@ -7528,7 +7603,11 @@ impl Pipeline {
                 cancel_tx,
             )
             .await
-        });
+        };
+        let supervisor = match query_rt {
+            Some(ref handle) => SpawnedTask::spawn_on(supervisor_fut, handle),
+            None => SpawnedTask::spawn(supervisor_fut),
+        };
         PipelineRun {
             rx,
             supervisor: Some(supervisor),

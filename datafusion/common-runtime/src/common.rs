@@ -21,7 +21,10 @@ use std::{
     task::{Context, Poll},
 };
 
-use tokio::task::{JoinError, JoinHandle};
+use tokio::{
+    runtime::Handle,
+    task::{JoinError, JoinHandle},
+};
 
 use crate::trace_utils::{SpawnTarget, spawn_future, trace_block};
 
@@ -46,6 +49,18 @@ impl<R: 'static> SpawnedTask<R> {
         spawn_future(task, SpawnTarget::Current, |task| {
             #[expect(clippy::disallowed_methods)]
             let inner = tokio::task::spawn(task);
+            Self { inner }
+        })
+    }
+
+    pub fn spawn_on<T>(task: T, handle: &Handle) -> Self
+    where
+        T: Future<Output = R>,
+        T: Send + 'static,
+        R: Send,
+    {
+        spawn_future(task, SpawnTarget::Runtime(handle), |task| {
+            let inner = handle.spawn(task);
             Self { inner }
         })
     }
@@ -186,5 +201,34 @@ mod tests {
 
         // The sender was dropped so we receive `None`.
         assert!(receiver.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn spawn_on_runs_on_target_runtime_and_cancels_on_drop() {
+        let caller_id = Handle::current().id();
+        let target_rt = Runtime::new().unwrap();
+        let target_id = target_rt.handle().id();
+        assert_ne!(caller_id, target_id);
+
+        let observed =
+            SpawnedTask::spawn_on(async { Handle::current().id() }, target_rt.handle())
+                .join_unwind()
+                .await
+                .unwrap();
+        assert_eq!(observed, target_id);
+
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        let task = SpawnedTask::spawn_on(
+            async move {
+                sender.send(1).await.unwrap();
+                sender.send(2).await.unwrap();
+            },
+            target_rt.handle(),
+        );
+        assert_eq!(receiver.recv().await.unwrap(), 1);
+        drop(task);
+        assert!(receiver.recv().await.is_none());
+
+        target_rt.shutdown_background();
     }
 }
