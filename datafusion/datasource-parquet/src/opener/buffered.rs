@@ -353,13 +353,16 @@ fn build_file_row_filter_plan(
                 total_cost = total_cost.saturating_add(e_cost);
                 // Tier 0: cheap fixed-width / null / dynamic / Bloom filters
                 // Tier 1: non-pattern string/binary comparisons (`=`, `<>`, range, `IN`)
-                // Tier 2: expensive pattern predicates (`LIKE`, `NOT LIKE`, regex)
+                // Tier 2: positive `LIKE` pattern predicates (typically selective)
+                // Tier 3: negated `NOT LIKE` and regex predicates (typically less selective)
                 let e_tier = if e_cost < 25 {
                     0
                 } else if e_cost < 150 {
                     1
-                } else {
+                } else if e_cost < 220 {
                     2
+                } else {
+                    3
                 };
                 max_tier = max_tier.max(e_tier);
             }
@@ -640,17 +643,12 @@ impl AdaptiveRowFilterContext {
     }
 
     fn is_observed_high_pruning(&self) -> bool {
-        self.controller
-            .lock()
-            .last_observed_surviving_ratio
-            .is_some_and(|sel| sel <= 0.25)
-    }
-
-    fn is_high_pruning_or_initial(&self) -> bool {
-        self.controller
-            .lock()
-            .last_observed_surviving_ratio
-            .is_none_or(|sel| sel <= 0.25)
+        self.track_output_selectivity
+            && self
+                .controller
+                .lock()
+                .last_observed_surviving_ratio
+                .is_some_and(|sel| sel <= 0.25)
     }
 
     pub(crate) fn analyzer(&self) -> Option<&ConjunctAnalyzer> {
@@ -5413,40 +5411,19 @@ impl FilteredBufferedReaders {
         wide_column_count || dominant_payload_bytes
     }
 
-    fn has_chained_varlen_predicates(&self) -> bool {
-        if self.row_filter_context.num_predicates() < 2 {
-            return false;
-        }
-        let schema_descr = self.reader_metadata.parquet_schema();
-        (0..schema_descr.num_columns()).any(|leaf_idx| {
-            self.row_filter_context.reads_leaf(leaf_idx)
-                && schema_descr.column(leaf_idx).physical_type()
-                    == PhysicalType::BYTE_ARRAY
-        })
-    }
-
-    fn has_non_pred_varlen_payload(&self) -> bool {
+    fn has_varlen_filtered_or_payload_col(&self) -> bool {
         let proj_mask = self.projection.projection_mask();
         let schema_descr = self.reader_metadata.parquet_schema();
+        let num_preds = self.row_filter_context.num_predicates();
         (0..schema_descr.num_columns()).any(|leaf_idx| {
-            proj_mask.leaf_included(leaf_idx)
-                && !self.row_filter_context.reads_leaf(leaf_idx)
-                && schema_descr.column(leaf_idx).physical_type()
-                    == PhysicalType::BYTE_ARRAY
-        })
-    }
-
-    fn should_disable_predicate_cache_for_chained_varlen(&self) -> bool {
-        if self.row_filter_context.num_predicates() < 2 {
-            return false;
-        }
-        let proj_mask = self.projection.projection_mask();
-        let schema_descr = self.reader_metadata.parquet_schema();
-        (0..schema_descr.num_columns()).any(|leaf_idx| {
-            proj_mask.leaf_included(leaf_idx)
-                && self.row_filter_context.reads_leaf(leaf_idx)
-                && schema_descr.column(leaf_idx).physical_type()
-                    == PhysicalType::BYTE_ARRAY
+            let is_varlen =
+                schema_descr.column(leaf_idx).physical_type() == PhysicalType::BYTE_ARRAY;
+            if !is_varlen {
+                return false;
+            }
+            let is_pred = self.row_filter_context.reads_leaf(leaf_idx);
+            let is_proj = proj_mask.leaf_included(leaf_idx);
+            (is_proj && !is_pred) || (num_preds >= 2 && is_pred)
         })
     }
 
@@ -5465,19 +5442,18 @@ impl FilteredBufferedReaders {
             &[selection],
             self.reader_metadata.metadata(),
         );
-        let static_adaptive_ctx = install_filter
-            .then_some(self.adaptive_context.as_deref())
-            .flatten()
-            .filter(|ctx| !ctx.has_dynamic_join_filter());
-        let use_varlen_selectors = static_adaptive_ctx.is_some_and(|ctx| {
-            (self.has_chained_varlen_predicates() && ctx.is_high_pruning_or_initial())
-                || (self.has_non_pred_varlen_payload() && ctx.is_observed_high_pruning())
-        });
+        let use_varlen_selectors = install_filter
+            && self
+                .adaptive_context
+                .as_deref()
+                .is_some_and(AdaptiveRowFilterContext::is_observed_high_pruning)
+            && self.has_varlen_filtered_or_payload_col();
         if self.force_filter_selections || use_varlen_selectors {
-            // Narrowly use `Selectors` on static high-pruning variable-length
-            // RowFilter scans so skipped string rows bypass UTF-8 validation
-            // and view decoding without altering dynamic-join Bloom, TopN,
-            // fixed-width, or high-selectivity scans (which keep `Auto`).
+            // Only switch to `Selectors` after a static scan has actually
+            // observed high pruning (<= 25% surviving rows) and decodes a
+            // variable-length column under a `RowSelection`, so dynamic-join
+            // Bloom, TopN, skip-bulk-probe, fixed-width, and high-selectivity
+            // scans all remain on `Auto`.
             builder = builder.with_row_selection_policy(RowSelectionPolicy::Selectors);
         }
         if install_filter {
@@ -5500,18 +5476,6 @@ impl FilteredBufferedReaders {
             builder = builder.with_row_filter(row_filter);
             if let Some(cap) = self.max_predicate_cache_size {
                 builder = builder.with_max_predicate_cache_size(cap);
-            } else if static_adaptive_ctx
-                .is_some_and(AdaptiveRowFilterContext::is_high_pruning_or_initial)
-                && self.should_disable_predicate_cache_for_chained_varlen()
-            {
-                // `parquet::CachedArrayReader::fetch_batch` decodes entire
-                // `batch_size`-aligned windows (ignoring `RowSelection`) for
-                // columns present in both `RowFilter` and the output
-                // projection. On static multi-predicate variable-length scans
-                // (during initial probe or when pruning is high), disabling the
-                // predicate cache lets later predicates skip decoding and UTF-8
-                // validation on pruned rows.
-                builder = builder.with_max_predicate_cache_size(0);
             }
         }
         Ok(builder.build()?)
@@ -8793,7 +8757,6 @@ mod tests {
                 .with_prefer_rf_wave1(true)
                 .with_track_output_selectivity(true),
         );
-        assert!(ctx.is_high_pruning_or_initial());
         assert!(!ctx.is_observed_high_pruning());
 
         // Initial probe: RowFilter wins cleanly (50k vs 70k, 1.4x -> interval stays 4).
@@ -8815,7 +8778,6 @@ mod tests {
         p3.add_output_rows(100);
         p3.finish(70_000);
         assert!(ctx.is_observed_high_pruning());
-        assert!(ctx.is_high_pruning_or_initial());
 
         for _ in 0..4 {
             assert_eq!(
@@ -8854,7 +8816,6 @@ mod tests {
         r2.finish(90_000);
         r3.finish(100_000);
         assert!(!ctx.is_observed_high_pruning());
-        assert!(!ctx.is_high_pruning_or_initial());
 
         assert_eq!(
             ctx.assign_rg(true, false, 40, 1000).mode(),
@@ -8919,9 +8880,11 @@ mod tests {
             Field::new("url", DataType::Utf8, false),
         ]));
         let n = 512usize;
-        // Make `title` highly repetitive so it compresses to FEWER bytes than
-        // `search_phrase` and `id`, verifying that expression cost tiers still
-        // place fixed-width and `<> ''` ahead of `LIKE` / `NOT LIKE`.
+        // Make `url` repetitive (smallest compressed bytes) and `title` larger
+        // than `url` (matching ClickBench `hits` where `Title` is ~3x larger
+        // than `URL`), verifying that cost tiers place:
+        //   Tier 0 (`id > 0`) -> Tier 1 (`search_phrase <> ''`)
+        //   -> Tier 2 (`title LIKE`) -> Tier 3 (`url NOT LIKE`).
         let batch = RecordBatch::try_new(
             Arc::clone(&schema),
             vec![
@@ -8931,9 +8894,11 @@ mod tests {
                 Arc::new(StringArray::from_iter_values(
                     (0..n).map(|i| format!("unique_search_phrase_value_{i:06}")),
                 )),
-                Arc::new(StringArray::from_iter_values((0..n).map(|_| "same_title"))),
+                Arc::new(StringArray::from_iter_values((0..n).map(|i| {
+                    format!("Unique Wide Page Title Value {i:06} extra text")
+                }))),
                 Arc::new(StringArray::from_iter_values(
-                    (0..n).map(|i| format!("https://example.org/wide/url/path/{i:06}")),
+                    (0..n).map(|_| "https://same.url/"),
                 )),
             ],
         )
@@ -9015,7 +8980,10 @@ mod tests {
         let title_idx = by_col("title");
         let url_idx = by_col("url");
         assert!(
-            candidates[title_idx].required_bytes() < candidates[sp_idx].required_bytes()
+            candidates[url_idx].required_bytes() < candidates[title_idx].required_bytes()
+        );
+        assert!(
+            candidates[url_idx].required_bytes() < candidates[sp_idx].required_bytes()
         );
 
         let FileRowFilterPlan::Adaptive { initial_order, .. } =
@@ -9026,7 +8994,7 @@ mod tests {
         assert_eq!(
             initial_order,
             vec![id_idx, sp_idx, title_idx, url_idx],
-            "expected id > 0 (tier 0) -> search_phrase <> '' (tier 1) -> title LIKE (tier 2, smaller) -> url NOT LIKE (tier 2, larger)"
+            "expected id > 0 (tier 0) -> search_phrase <> '' (tier 1) -> title LIKE (tier 2) -> url NOT LIKE (tier 3)"
         );
     }
 }

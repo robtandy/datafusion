@@ -2828,17 +2828,6 @@ impl Pipeline {
                                 Arc::clone(&plan.output_schema),
                             )?;
                         }
-                        if track_cpu
-                            && !time_downstream
-                            && !view.is_all()
-                            && !view.is_empty()
-                        {
-                            // Match RowFilter's already-compacted output batch
-                            // on tracked probe RGs so BulkDecode's compaction
-                            // work is not omitted when downstream `consume_view`
-                            // is excluded from probe timing.
-                            view = BatchView::all(view.materialize()?);
-                        }
                         Ok(view)
                     })?
                 } else {

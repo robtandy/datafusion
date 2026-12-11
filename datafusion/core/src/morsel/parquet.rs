@@ -1346,22 +1346,6 @@ impl ParquetScan {
             .into_iter()
             .map(|c| c.name().to_owned())
             .collect();
-        if pred_cols.is_empty() {
-            return false;
-        }
-        let file_schema = self.file_schema();
-        // Multi-predicate scans with any variable-length predicate column
-        // (e.g. ClickBench Q22/Q23) benefit heavily from RowFilter predicate
-        // chaining; prefer RowFilter during wave-1 while initial probes run.
-        if pred_cols.len() >= 2
-            && pred_cols.iter().any(|name| {
-                file_schema
-                    .column_with_name(name)
-                    .is_some_and(|(_, f)| fixed_type_byte_width(f.data_type()).is_none())
-            })
-        {
-            return true;
-        }
         if pred_cols.len() != 1 {
             return false;
         }
@@ -1661,6 +1645,9 @@ impl ParquetScan {
             None
         };
 
+        let has_any_dynamic_filter = pushed_dynamic_filter
+            || has_dynamic_topn_filter
+            || has_dynamic_frozen_group_filter;
         let bulk_filter_plan = if can_adapt {
             let bulk_schema = self.bulk_scan_plan.as_ref().map_or_else(
                 || Arc::clone(&self.schema),
@@ -1703,14 +1690,16 @@ impl ParquetScan {
                 compiled_filter,
                 bulk_to_output,
                 output_schema: Arc::clone(&self.schema),
-                has_residual_scan_filter: self.has_inexact_static_row_filter,
+                has_residual_scan_filter: self.has_inexact_static_row_filter
+                    || has_dynamic_topn_filter
+                    || has_dynamic_frozen_group_filter,
             }))
         } else {
             None
         };
 
         let prefer_rf_wave1 =
-            can_adapt && !pushed_dynamic_filter && self.should_prefer_rf_wave1(parquet);
+            can_adapt && !has_any_dynamic_filter && self.should_prefer_rf_wave1(parquet);
         let wide_non_pred_payload = can_adapt && self.has_wide_non_pred_payload(parquet);
 
         let mut adaptive_cfg_opt = can_adapt.then(|| {
@@ -1779,7 +1768,7 @@ impl ParquetScan {
         } else {
             read_ahead
         };
-        let track_output_selectivity = !pushed_dynamic_filter
+        let track_output_selectivity = !has_any_dynamic_filter
             && !self.has_inexact_static_row_filter
             && bulk_filter_plan
                 .as_ref()

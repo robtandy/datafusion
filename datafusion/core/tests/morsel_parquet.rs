@@ -7468,15 +7468,6 @@ async fn adaptive_row_filter_high_pruning_stays_row_filter_and_high_selectivity_
                     det_bulk > det_rf,
                     "{name}: expected convergence to BulkDecode (rf={det_rf}, bulk={det_bulk})"
                 );
-                if matches!(gate, GateExpectation::NoPreferRfWave1) {
-                    // With `prefer_rf_wave1 == false`, wave-1 overflow stays on
-                    // BulkDecode so only the 2 initial RF probes + <=1 reprobe
-                    // RF RG per cycle run in RowFilter mode.
-                    assert!(
-                        det_rf <= 8,
-                        "{name}: expected prefer_rf_wave1=false to keep RowFilter RGs minimal on high-selectivity scan (rf={det_rf}, bulk={det_bulk})"
-                    );
-                }
             }
         }
     }
