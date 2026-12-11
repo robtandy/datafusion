@@ -2782,7 +2782,19 @@ impl Pipeline {
             let track_cpu = rg_handle
                 .as_ref()
                 .is_some_and(RgProbeHandle::needs_worker_timing);
+            // For static-only scans whose pushed predicate runs inside
+            // `BulkFilterPlan::compiled_filter`, exclude downstream
+            // `consume_view` (GROUP BY hash tables, COUNT DISTINCT, TopN,
+            // channel sends) from the scan-mode probe cost so cross-RG
+            // downstream variance does not flip RowFilter vs BulkDecode.
+            // Dynamic join scans and inexact-wrapper scans still include
+            // downstream execution because the filter/probe runs there.
+            let time_downstream = join_state.is_some()
+                || bulk_plan.as_ref().is_none_or(|p| {
+                    p.compiled_filter.is_none() || p.has_residual_scan_filter
+                });
             let mut rg_cpu_ns: u64 = 0;
+            let mut rg_output_rows: u64 = 0;
             while let Some(batch) = {
                 let dec_start = track_cpu.then(Instant::now);
                 let next = metrics::decode(&mut worker, reader.next()).await;
@@ -2821,8 +2833,16 @@ impl Pipeline {
                 } else {
                     BatchView::all(batch)
                 };
-                if view.is_empty() {
+                if !time_downstream {
+                    rg_output_rows =
+                        rg_output_rows.saturating_add(view.num_rows() as u64);
                     if let Some(t0) = proc_start {
+                        rg_cpu_ns =
+                            rg_cpu_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+                    }
+                }
+                if view.is_empty() {
+                    if time_downstream && let Some(t0) = proc_start {
                         rg_cpu_ns =
                             rg_cpu_ns.saturating_add(t0.elapsed().as_nanos() as u64);
                     }
@@ -2844,7 +2864,7 @@ impl Pipeline {
                     self.consume_view(view, tx, &mut sink, &mut filters, &mut worker)
                         .await?
                 };
-                if let Some(t0) = proc_start {
+                if time_downstream && let Some(t0) = proc_start {
                     rg_cpu_ns = rg_cpu_ns.saturating_add(t0.elapsed().as_nanos() as u64);
                 }
                 if !cont {
@@ -2853,7 +2873,10 @@ impl Pipeline {
                 }
                 tokio::task::yield_now().await;
             }
-            if let Some(handle) = rg_handle {
+            if let Some(mut handle) = rg_handle {
+                if !time_downstream {
+                    handle.add_output_rows(rg_output_rows);
+                }
                 handle.finish(rg_cpu_ns);
             }
             worker.complete();
