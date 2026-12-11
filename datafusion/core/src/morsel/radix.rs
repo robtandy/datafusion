@@ -27,10 +27,15 @@ pub(super) const MAX_RADIX_DEPTH: usize = 2;
 
 /// One radix-permuted batch paired with its per-partition `(offset, len)`
 /// ranges, avoiding `2^R` eager `RecordBatch::slice` heap allocations per batch.
+///
+/// Optionally carries the corresponding permuted `u64` group-key hashes so
+/// Phase-2 / `SharedRadixAggState` merges can reuse them directly via
+/// `GroupValues::intern_with_hashes` without recomputing `foldhash` on strings.
 #[derive(Clone)]
 pub(super) struct RadixChunk {
     pub(super) batch: RecordBatch,
     pub(super) ranges: Vec<(u32, u32)>,
+    pub(super) hashes: Option<Vec<u64>>,
 }
 
 impl RadixChunk {
@@ -41,6 +46,23 @@ impl RadixChunk {
                 .iter()
                 .map(|&(off, len)| (off as u32, len as u32))
                 .collect(),
+            hashes: None,
+        }
+    }
+
+    pub(super) fn from_permuted_with_hashes(
+        batch: RecordBatch,
+        ranges: &[(usize, usize)],
+        hashes: Vec<u64>,
+    ) -> Self {
+        debug_assert_eq!(batch.num_rows(), hashes.len());
+        Self {
+            batch,
+            ranges: ranges
+                .iter()
+                .map(|&(off, len)| (off as u32, len as u32))
+                .collect(),
+            hashes: Some(hashes),
         }
     }
 
@@ -54,6 +76,20 @@ impl RadixChunk {
     pub(super) fn part_slice(&self, p: usize) -> Option<RecordBatch> {
         let (off, len) = self.part_range(p);
         (len > 0).then(|| self.batch.slice(off, len))
+    }
+
+    #[inline]
+    pub(super) fn part_hashes(&self, p: usize) -> Option<&[u64]> {
+        let hashes = self.hashes.as_deref()?;
+        let (off, len) = self.part_range(p);
+        (len > 0).then(|| &hashes[off..off + len])
+    }
+
+    #[inline]
+    pub(super) fn hashes_bytes(&self) -> usize {
+        self.hashes
+            .as_ref()
+            .map_or(0, |h| h.capacity().saturating_mul(size_of::<u64>()))
     }
 }
 
@@ -134,6 +170,48 @@ pub(super) fn radix_permute_indices(
     (UInt32Array::new(ScalarBuffer::from(perm), None), ranges)
 }
 
+/// Like [`radix_permute_indices`], and also scatters `hashes` into the same
+/// radix-grouped row order in the same O(N) pass so downstream Phase-2 /
+/// `SharedRadixAggState` merges can reuse the precomputed `u64` hashes directly
+/// without recomputing `foldhash`.
+pub(super) fn radix_permute_indices_and_hashes(
+    hashes: &[u64],
+    shift: u32,
+    radix_bits: u32,
+) -> (UInt32Array, Vec<u64>, Vec<(usize, usize)>) {
+    let num_parts = 1usize << radix_bits;
+    let mut counts = vec![0usize; num_parts];
+    for &h in hashes {
+        counts[radix_partition(h, shift, radix_bits)] += 1;
+    }
+
+    let mut offsets = vec![0usize; num_parts];
+    let mut ranges = Vec::with_capacity(num_parts);
+    let mut cursor = 0usize;
+    for p in 0..num_parts {
+        let len = counts[p];
+        offsets[p] = cursor;
+        ranges.push((cursor, len));
+        cursor += len;
+    }
+
+    let mut perm = vec![0u32; hashes.len()];
+    let mut perm_hashes = vec![0u64; hashes.len()];
+    for (row_idx, &h) in hashes.iter().enumerate() {
+        let p = radix_partition(h, shift, radix_bits);
+        let dst = offsets[p];
+        perm[dst] = row_idx as u32;
+        perm_hashes[dst] = h;
+        offsets[p] = dst + 1;
+    }
+
+    (
+        UInt32Array::new(ScalarBuffer::from(perm), None),
+        perm_hashes,
+        ranges,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,5 +280,86 @@ mod tests {
             }
         }
         assert!(seen.into_iter().all(|b| b));
+    }
+
+    #[test]
+    fn radix_permute_indices_and_hashes_matches_permutation() {
+        let shift = level0_shift(DEFAULT_RADIX_BITS);
+        let hashes: Vec<u64> = (0..1024u64).map(mix_u64).collect();
+        let (perm, perm_hashes, ranges) =
+            radix_permute_indices_and_hashes(&hashes, shift, DEFAULT_RADIX_BITS);
+        assert_eq!(perm.len(), hashes.len());
+        assert_eq!(perm_hashes.len(), hashes.len());
+        for (p, &(offset, len)) in ranges.iter().enumerate() {
+            for i in offset..offset + len {
+                let row = perm.value(i) as usize;
+                assert_eq!(perm_hashes[i], hashes[row]);
+                assert_eq!(
+                    radix_partition(perm_hashes[i], shift, DEFAULT_RADIX_BITS),
+                    p
+                );
+            }
+        }
+    }
+
+    #[cfg(not(feature = "force_hash_collisions"))]
+    #[test]
+    fn string_view_foldhash_retains_full_h2_and_h1_entropy_after_radix_partitioning() {
+        use std::sync::Arc;
+
+        use arrow::array::{ArrayRef, StringViewArray};
+        use datafusion_common::hash_utils::create_hashes;
+
+        use crate::morsel::radix_agg::group_random_state;
+
+        // 65,536 distinct ClickBench-style URLs hashed with `group_random_state()`.
+        // Because `level0_shift(DEFAULT_RADIX_BITS) == 51` selects bits [51..57),
+        // hashbrown's top-7-bit H2 tag ([57..64)) and low H1 bits ([0..33)) are
+        // completely disjoint and retain full entropy without any bit rotation.
+        let n = 65_536usize;
+        let urls: ArrayRef = Arc::new(StringViewArray::from(
+            (0..n)
+                .map(|i| {
+                    format!(
+                        "https://clickbench.example.org/watch?v={i:08x}&ref=search_{}",
+                        i % 997
+                    )
+                })
+                .collect::<Vec<_>>(),
+        ));
+        let mut hashes = vec![0u64; n];
+        create_hashes([&urls], &group_random_state(), &mut hashes).unwrap();
+
+        let shift = level0_shift(DEFAULT_RADIX_BITS);
+        let num_parts = 1usize << DEFAULT_RADIX_BITS;
+        let mut h2_seen = vec![[false; 128]; num_parts];
+        let mut h1_seen = vec![[false; 64]; num_parts];
+        let mut part_counts = vec![0usize; num_parts];
+
+        for &h in &hashes {
+            let p = radix_partition(h, shift, DEFAULT_RADIX_BITS);
+            part_counts[p] += 1;
+            h2_seen[p][(h >> 57) as usize] = true;
+            h1_seen[p][(h & 63) as usize] = true;
+        }
+
+        let expected = n / num_parts;
+        for p in 0..num_parts {
+            assert!(
+                part_counts[p] > expected / 2 && part_counts[p] < expected * 2,
+                "partition {p} imbalanced: {}",
+                part_counts[p]
+            );
+            let distinct_h2 = h2_seen[p].iter().filter(|&&b| b).count();
+            let distinct_h1 = h1_seen[p].iter().filter(|&&b| b).count();
+            assert!(
+                distinct_h2 >= 120,
+                "partition {p} lost H2 tag entropy: {distinct_h2}/128"
+            );
+            assert_eq!(
+                distinct_h1, 64,
+                "partition {p} lost H1 bucket entropy: {distinct_h1}/64"
+            );
+        }
     }
 }

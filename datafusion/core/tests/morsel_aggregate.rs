@@ -5595,3 +5595,189 @@ async fn phase2_presizing_uses_distinct_estimate_not_row_count_and_respects_deni
 
     Ok(())
 }
+
+/// End-to-end verification of precomputed `u64` hash reuse across:
+/// - `flush_to_radix` (`emit_with_hashes` avoiding redundant `hash_group_columns`),
+/// - lock-free Phase-2 parallel radix merge (`RadixChunk::hashes` -> `intern_with_hashes`),
+/// - lazy non-spilling `SharedRadixAggState` (`drain_radix_store` / `push_permuted_batch` / `push_partial_batch`),
+/// - tight spillable disk spill & replay,
+/// covering `Utf8View` (90-byte URLs + inline + NULLs), `BinaryView`, multi-column
+/// `GroupValuesColumn`, `TwoUtf8View` promotion, and `SELECT DISTINCT`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn utf8view_precomputed_hash_reuse_radix_shared_and_spill_parity() -> Result<()> {
+    use arrow::array::BinaryViewArray;
+    use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
+    use datafusion::execution::memory_pool::{
+        GreedyMemoryPool, MemoryPool, UnboundedMemoryPool,
+    };
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion::execution::session_state::SessionStateBuilder;
+    use datafusion::morsel::MorselQueryPlanner;
+    use datafusion::prelude::SessionConfig;
+    use std::num::NonZeroUsize;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("url", DataType::Utf8View, true),
+        Field::new("short_s", DataType::Utf8View, true),
+        Field::new("bin", DataType::BinaryView, true),
+        Field::new("k", DataType::Int64, true),
+        Field::new("v", DataType::Int64, false),
+    ]));
+
+    // 14,000 distinct groups across 4 partitions (28,000 rows) — exceeds
+    // `RADIX_TRANSITION_GROUPS` (4,096) and `PREAGG_FLUSH_BYTES` (4 MiB for
+    // 90-byte URLs) to exercise multiple `flush_to_radix` cycles, Phase-2
+    // parallel radix merge, `SharedRadixAggState`, and disk spill.
+    const NUM_GROUPS: usize = 14_000;
+    let mut partitions: Vec<Vec<RecordBatch>> = vec![Vec::new(); 4];
+    for (p, part) in partitions.iter_mut().enumerate() {
+        for chunk in 0..12usize {
+            let n = 1_000usize;
+            let mut urls = Vec::with_capacity(n);
+            let mut short_s = Vec::with_capacity(n);
+            let mut bins = Vec::with_capacity(n);
+            let mut ks = Vec::with_capacity(n);
+            let mut vs = Vec::with_capacity(n);
+            for j in 0..n {
+                let row = (p * 12 + chunk) * n + j;
+                let g = row % NUM_GROUPS;
+                if g == 0 {
+                    urls.push(None);
+                    short_s.push(None);
+                    bins.push(None);
+                    ks.push(None);
+                } else if g.is_multiple_of(17) {
+                    // Mix in <=12-byte inline views alongside 90-byte URLs
+                    urls.push(Some(format!("u{g:05}")));
+                    short_s.push(Some(format!("s{}", g % 64)));
+                    bins.push(Some(format!("b{g:05}").into_bytes()));
+                    ks.push(Some((g % 97) as i64));
+                } else {
+                    urls.push(Some(format!(
+                        "https://clickbench.example.org/events/page/{g:07}/detail?utm_source=morsel&idx={}",
+                        g % 251
+                    )));
+                    short_s.push(Some(format!("tag_{}", g % 32)));
+                    bins.push(Some(
+                        format!("binary_payload_for_group_{g:07}_exceeding_twelve_bytes")
+                            .into_bytes(),
+                    ));
+                    ks.push(Some((g % 97) as i64));
+                }
+                vs.push((g % 100) as i64 + 1);
+            }
+            part.push(RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringViewArray::from(urls)),
+                    Arc::new(StringViewArray::from(short_s)),
+                    Arc::new(BinaryViewArray::from(
+                        bins.iter()
+                            .map(|b| b.as_deref())
+                            .collect::<Vec<Option<&[u8]>>>(),
+                    )),
+                    Arc::new(Int64Array::from(ks)),
+                    Arc::new(Int64Array::from(vs)),
+                ],
+            )?);
+        }
+    }
+
+    let mem = Arc::new(MemTable::try_new(Arc::clone(&schema), partitions)?);
+    let stock = SessionContext::new();
+    stock.register_table("t", mem.clone())?;
+
+    let queries = [
+        // Single Utf8View -> GroupValuesBytesView
+        "SELECT url, COUNT(*) AS c, SUM(v) AS sv FROM t GROUP BY url",
+        // Single BinaryView -> GroupValuesBytesView
+        "SELECT bin, COUNT(*) AS c, SUM(v) AS sv FROM t GROUP BY bin",
+        // Multi-column (Utf8View, Int64) -> GroupValuesColumn
+        "SELECT url, k, COUNT(*) AS c, SUM(v) AS sv FROM t GROUP BY url, k",
+        // Two Utf8View columns with >12-byte strings -> TwoUtf8View promotion to GroupValuesColumn
+        "SELECT url, short_s, COUNT(*) AS c FROM t GROUP BY url, short_s",
+        // DISTINCT Utf8View -> DistinctRadixMerger with GroupValuesBytesView
+        "SELECT DISTINCT url FROM t",
+    ];
+
+    let mut expected_results = Vec::with_capacity(queries.len());
+    for sql in &queries {
+        let out = stock.sql(sql).await?.collect().await?;
+        expected_results.push(sorted_rows(&out)?);
+    }
+
+    let build_ctx =
+        |pool: Arc<dyn MemoryPool>, enable_spill: bool| -> Result<SessionContext> {
+            let mut rt = RuntimeEnvBuilder::new().with_memory_pool(pool);
+            if !enable_spill {
+                rt = rt.with_disk_manager_builder(
+                    DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
+                );
+            }
+            let runtime = rt.build_arc()?;
+            let mut cfg = SessionConfig::new()
+                .with_target_partitions(4)
+                .with_batch_size(1024);
+            cfg.options_mut().execution.morsel_mode =
+                datafusion::config::MorselMode::Required;
+            let state = SessionStateBuilder::new_with_default_features()
+                .with_config(cfg)
+                .with_runtime_env(runtime)
+                .with_query_planner(Arc::new(MorselQueryPlanner::new(
+                    NonZeroUsize::new(4).unwrap(),
+                )))
+                .build();
+            let ctx = SessionContext::new_with_state(state);
+            ctx.register_table("t", mem.clone())?;
+            Ok(ctx)
+        };
+
+    // 1. In-memory parallel Phase-2 radix merge (UnboundedMemoryPool)
+    {
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let ctx = build_ctx(Arc::clone(&pool), false)?;
+        for (sql, expected) in queries.iter().zip(&expected_results) {
+            let plan = physical(&ctx, sql).await?;
+            assert_eq!(plan.name(), "MorselExec", "unbounded: {sql}");
+            let actual = collect(plan, ctx.task_ctx()).await?;
+            assert_eq!(&sorted_rows(&actual)?, expected, "unbounded: {sql}");
+            assert_eq!(pool.reserved(), 0, "unbounded leaked memory: {sql}");
+        }
+    }
+
+    // 2. Non-spilling bounded GreedyMemoryPool (triggers SharedRadixAggState)
+    {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(5 * 1024 * 1024));
+        let ctx = build_ctx(Arc::clone(&pool), false)?;
+        for (idx, (sql, expected)) in queries.iter().zip(&expected_results).enumerate() {
+            let plan = physical(&ctx, sql).await?;
+            assert_eq!(plan.name(), "MorselExec", "shared_radix: {sql}");
+            let actual = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+            assert_eq!(&sorted_rows(&actual)?, expected, "shared_radix: {sql}");
+            // Queries 0..4 are `GROUP BY` queries backed by `SharedRadixAggState`;
+            // verify shared radix actually activated under the 5 MiB pool.
+            if idx < 4 {
+                assert!(
+                    metric(plan.as_ref(), "shared_radix_activations") >= 1,
+                    "shared_radix did not activate under 5 MiB pool: {sql}"
+                );
+            }
+            assert_eq!(pool.reserved(), 0, "shared_radix leaked memory: {sql}");
+        }
+    }
+
+    // 3. Tight spillable GreedyMemoryPool (triggers disk spill & replay)
+    {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(2 * 1024 * 1024));
+        let ctx = build_ctx(Arc::clone(&pool), true)?;
+        for (sql, expected) in queries.iter().zip(&expected_results) {
+            let plan = physical(&ctx, sql).await?;
+            assert_eq!(plan.name(), "MorselExec", "spilled: {sql}");
+            let actual = collect(plan, ctx.task_ctx()).await?;
+            assert_eq!(&sorted_rows(&actual)?, expected, "spilled: {sql}");
+            assert_eq!(pool.reserved(), 0, "spilled leaked memory: {sql}");
+        }
+    }
+
+    Ok(())
+}

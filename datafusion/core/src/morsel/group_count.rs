@@ -1397,7 +1397,11 @@ impl GroupCountState {
                 }
                 Ok(())
             }
-            PushPartialOutcome::NeedsSharedRadix { permuted, ranges } => {
+            PushPartialOutcome::NeedsSharedRadix {
+                permuted,
+                permuted_hashes: _,
+                ranges,
+            } => {
                 self.direct_scatter = false;
                 self.direct_scatter_rows = 0;
                 let shared = self
@@ -1416,7 +1420,7 @@ impl GroupCountState {
                 }
                 shared
                     .0
-                    .push_permuted_batch(permuted, &ranges, self.worker_id, tx)
+                    .push_permuted_batch(permuted, None, &ranges, self.worker_id, tx)
             }
         }
     }
@@ -1466,7 +1470,11 @@ impl GroupCountState {
                 }
                 Ok(())
             }
-            PushPartialOutcome::NeedsSharedRadix { permuted, ranges } => {
+            PushPartialOutcome::NeedsSharedRadix {
+                permuted,
+                permuted_hashes: _,
+                ranges,
+            } => {
                 self.direct_scatter = false;
                 self.direct_scatter_rows = 0;
                 let shared = self
@@ -1498,7 +1506,7 @@ impl GroupCountState {
                 }
                 shared
                     .0
-                    .push_permuted_batch(permuted, &ranges, self.worker_id, tx)
+                    .push_permuted_batch(permuted, None, &ranges, self.worker_id, tx)
             }
         }
     }

@@ -60,7 +60,8 @@ use datafusion_physical_expr::{
 };
 use datafusion_physical_plan::aggregates::PhysicalGroupBy;
 use datafusion_physical_plan::aggregates::group_values::{
-    GroupValues, PackedMultiIntGroupValues, new_group_values, new_group_values_unpacked,
+    GroupValues, PackedMultiIntGroupValues, new_group_values,
+    new_group_values_unpacked_with_random_state, new_group_values_with_random_state,
 };
 use datafusion_physical_plan::aggregates::order::GroupOrdering as GroupClustering;
 use datafusion_physical_plan::execution_plan::apply_expression_roots;
@@ -83,8 +84,8 @@ use super::radix_agg::{
     PREAGG_FLUSH_BYTES, PREAGG_FLUSH_GROUPS, PushPartialOutcome, RADIX_TRANSITION_GROUPS,
     RadixFinalizeConfig, RadixGroupMerger, RadixPartitionStore, ResultOpsRef,
     SharedRadixAggState, SharedRadixWorkerTicket, emit_finalized_batch,
-    finalize_and_emit_radix, has_float_group_type, hash_group_columns,
-    is_low_dedup_ratio,
+    finalize_and_emit_radix, group_random_state, has_float_group_type,
+    hash_group_columns, is_low_dedup_ratio,
 };
 use super::sort::gc_view_batch;
 use super::spill::SpillContext;
@@ -5163,9 +5164,10 @@ impl FastGroupValues {
                 PackedMultiIntGroupValues::try_new_optimistic(group_schema)?,
             )));
         }
-        Ok(Self::Generic(new_group_values(
+        Ok(Self::Generic(new_group_values_with_random_state(
             group_schema,
             &GroupClustering::None,
+            group_random_state(),
         )?))
     }
 
@@ -5224,7 +5226,40 @@ impl FastGroupValues {
         }
     }
 
+    fn emit_with_hashes(
+        &mut self,
+        emit_to: EmitTo,
+        hashes: &mut Vec<u64>,
+    ) -> Result<(Vec<ArrayRef>, bool)> {
+        match self {
+            Self::TwoUtf8View(gv) => {
+                debug_assert!(matches!(emit_to, EmitTo::All));
+                Ok((gv.emit_inlined_arrays()?, false))
+            }
+            Self::PackedMultiInt(gv) => Ok((gv.emit(emit_to)?, false)),
+            Self::Generic(gv) => gv.emit_with_hashes(emit_to, hashes),
+        }
+    }
+
     fn intern(&mut self, cols: &[ArrayRef], groups: &mut Vec<usize>) -> Result<()> {
+        self.intern_inner(cols, None, groups)
+    }
+
+    fn intern_with_hashes(
+        &mut self,
+        cols: &[ArrayRef],
+        hashes: &[u64],
+        groups: &mut Vec<usize>,
+    ) -> Result<()> {
+        self.intern_inner(cols, Some(hashes), groups)
+    }
+
+    fn intern_inner(
+        &mut self,
+        cols: &[ArrayRef],
+        hashes: Option<&[u64]>,
+        groups: &mut Vec<usize>,
+    ) -> Result<()> {
         match self {
             Self::TwoUtf8View(gv) => {
                 let a0 = cols[0]
@@ -5288,9 +5323,10 @@ impl FastGroupValues {
                     // Non-inlined string (> 12 bytes) encountered: seamlessly
                     // promote to generic `GroupValues` while preserving all
                     // existing group IDs `0..K`, then re-intern this batch.
-                    let mut generic = new_group_values(
+                    let mut generic = new_group_values_with_random_state(
                         Arc::clone(&gv.group_schema),
                         &GroupClustering::None,
+                        group_random_state(),
                     )?;
                     if !gv.keys0.is_empty() {
                         let existing_cols = gv.emit_inlined_arrays()?;
@@ -5299,7 +5335,7 @@ impl FastGroupValues {
                         debug_assert!(tmp.iter().enumerate().all(|(i, &g)| i == g));
                     }
                     *self = Self::Generic(generic);
-                    return self.intern(cols, groups);
+                    return self.intern_inner(cols, hashes, groups);
                 }
                 Ok(())
             }
@@ -5310,9 +5346,10 @@ impl FastGroupValues {
                 // Runtime NULL encountered on a nullable multi-int schema:
                 // promote seamlessly to generic `GroupValues` while preserving
                 // all existing group IDs `0..K`, then re-intern this batch.
-                let mut generic = new_group_values_unpacked(
+                let mut generic = new_group_values_unpacked_with_random_state(
                     Arc::clone(gv.schema()),
                     &GroupClustering::None,
+                    group_random_state(),
                 )?;
                 if !gv.is_empty() {
                     let existing_cols = gv.emit(EmitTo::All)?;
@@ -5321,9 +5358,12 @@ impl FastGroupValues {
                     debug_assert!(tmp.iter().enumerate().all(|(i, &g)| i == g));
                 }
                 *self = Self::Generic(generic);
-                self.intern(cols, groups)
+                self.intern_inner(cols, hashes, groups)
             }
-            Self::Generic(gv) => gv.intern(cols, groups),
+            Self::Generic(gv) => match hashes {
+                Some(h) => gv.intern_with_hashes(cols, h, groups),
+                None => gv.intern(cols, groups),
+            },
         }
     }
 }
@@ -5463,8 +5503,16 @@ impl GroupedState {
         // Drain the L2 table first so its reservation (`self.table_tracked_bytes`)
         // is freed before draining `self.radix` and pushing into `shared`.
         let pending = if !self.group_values.is_empty() {
-            let group_arrays = self.group_values.emit(EmitTo::All)?;
-            hash_group_columns(&group_arrays, self.has_float_keys, &mut self.hash_buf)?;
+            let (group_arrays, has_hashes) = self
+                .group_values
+                .emit_with_hashes(EmitTo::All, &mut self.hash_buf)?;
+            if !has_hashes {
+                hash_group_columns(
+                    &group_arrays,
+                    self.has_float_keys,
+                    &mut self.hash_buf,
+                )?;
+            }
             let mut cols = group_arrays;
             for states in
                 drain_fast_groups_state(&mut self.accumulators, self.count_star_idx)?
@@ -5502,7 +5550,9 @@ impl GroupedState {
         if self.group_values.is_empty() {
             return Ok(());
         }
-        let group_arrays = self.group_values.emit(EmitTo::All)?;
+        let (group_arrays, has_hashes) = self
+            .group_values
+            .emit_with_hashes(EmitTo::All, &mut self.hash_buf)?;
         // Clear `group_values` while preserving the hash table allocation across
         // 16K-group flushes when headroom permits (capping only if a single huge
         // batch pushed empty capacity past half the byte flush threshold, or
@@ -5522,7 +5572,9 @@ impl GroupedState {
                 self.group_values.clear_shrink(PREAGG_FLUSH_GROUPS);
             }
         }
-        hash_group_columns(&group_arrays, self.has_float_keys, &mut self.hash_buf)?;
+        if !has_hashes {
+            hash_group_columns(&group_arrays, self.has_float_keys, &mut self.hash_buf)?;
+        }
         let mut cols = group_arrays;
         for states in
             drain_fast_groups_state(&mut self.accumulators, self.count_star_idx)?
@@ -5535,7 +5587,7 @@ impl GroupedState {
         let shared = self.shared_radix.as_ref();
         let radix = self
             .radix
-            .get_or_insert_with(RadixPartitionStore::new_default);
+            .get_or_insert_with(RadixPartitionStore::new_default_with_hashes);
         match radix.push_partial_batch_with_fallback(
             batch,
             &self.hash_buf,
@@ -5555,7 +5607,11 @@ impl GroupedState {
                 }
                 Ok(())
             }
-            PushPartialOutcome::NeedsSharedRadix { permuted, ranges } => {
+            PushPartialOutcome::NeedsSharedRadix {
+                permuted,
+                permuted_hashes,
+                ranges,
+            } => {
                 self.direct_scatter = false;
                 self.direct_scatter_rows = 0;
                 let shared = Arc::clone(
@@ -5575,7 +5631,13 @@ impl GroupedState {
                         tx,
                     )?;
                 }
-                shared.push_permuted_batch(permuted, &ranges, self.worker_id, tx)
+                shared.push_permuted_batch(
+                    permuted,
+                    permuted_hashes.as_deref(),
+                    &ranges,
+                    self.worker_id,
+                    tx,
+                )
             }
         }
     }
@@ -5614,7 +5676,7 @@ impl GroupedState {
         let shared = self.shared_radix.as_ref();
         let radix = self
             .radix
-            .get_or_insert_with(RadixPartitionStore::new_default);
+            .get_or_insert_with(RadixPartitionStore::new_default_with_hashes);
         match radix.push_partial_batch_with_fallback(
             partial,
             &self.hash_buf,
@@ -5642,7 +5704,11 @@ impl GroupedState {
                 }
                 Ok(())
             }
-            PushPartialOutcome::NeedsSharedRadix { permuted, ranges } => {
+            PushPartialOutcome::NeedsSharedRadix {
+                permuted,
+                permuted_hashes,
+                ranges,
+            } => {
                 self.direct_scatter = false;
                 self.direct_scatter_rows = 0;
                 let shared = Arc::clone(
@@ -5653,12 +5719,16 @@ impl GroupedState {
                 self.radix_ticket = None;
                 shared.activate();
                 let pending = if !self.group_values.is_empty() {
-                    let existing_keys = self.group_values.emit(EmitTo::All)?;
-                    hash_group_columns(
-                        &existing_keys,
-                        self.has_float_keys,
-                        &mut self.hash_buf,
-                    )?;
+                    let (existing_keys, has_hashes) = self
+                        .group_values
+                        .emit_with_hashes(EmitTo::All, &mut self.hash_buf)?;
+                    if !has_hashes {
+                        hash_group_columns(
+                            &existing_keys,
+                            self.has_float_keys,
+                            &mut self.hash_buf,
+                        )?;
+                    }
                     let mut p_cols = existing_keys;
                     for states in drain_fast_groups_state(
                         &mut self.accumulators,
@@ -5691,7 +5761,13 @@ impl GroupedState {
                         tx,
                     )?;
                 }
-                shared.push_permuted_batch(permuted, &ranges, self.worker_id, tx)
+                shared.push_permuted_batch(
+                    permuted,
+                    permuted_hashes.as_deref(),
+                    &ranges,
+                    self.worker_id,
+                    tx,
+                )
             }
         }
     }
@@ -5712,7 +5788,7 @@ impl GroupedState {
         self.sync_reservation_unconditional();
         let radix = self
             .radix
-            .get_or_insert_with(RadixPartitionStore::new_default);
+            .get_or_insert_with(RadixPartitionStore::new_default_with_hashes);
         radix.spill_all_mem(
             self.table_tracked_bytes,
             &self.reservation,
@@ -6114,7 +6190,7 @@ impl GroupedState {
             if let Some(other_radix) = other.radix.take() {
                 let radix = self
                     .radix
-                    .get_or_insert_with(RadixPartitionStore::new_default);
+                    .get_or_insert_with(RadixPartitionStore::new_default_with_hashes);
                 if self.radix_ticket.is_none()
                     && let Some(shared) = &self.shared_radix
                 {
@@ -6143,7 +6219,10 @@ impl GroupedState {
         // `EmitTo::First` shifts, then merge in zero-copy slices so we stay
         // cooperative on cancellation and track peak merge memory accurately.
         let total_other = other.group_values.len();
-        let group_arrays = other.group_values.emit(EmitTo::All)?;
+        let (group_arrays, has_hashes) = other
+            .group_values
+            .emit_with_hashes(EmitTo::All, &mut other.hash_buf)?;
+        let other_hashes = has_hashes.then(|| std::mem::take(&mut other.hash_buf));
         let state_arrays =
             drain_fast_groups_state(&mut other.accumulators, other.count_star_idx)?;
         let emitted_bytes = arrays_memory_size(&group_arrays).saturating_add(
@@ -6177,8 +6256,16 @@ impl GroupedState {
                 .map(|array| array.slice(offset, len))
                 .collect();
             let prev_num_groups = self.group_values.len();
-            self.group_values
-                .intern(&chunk_keys, &mut self.group_indices)?;
+            if let Some(ref hashes) = other_hashes {
+                self.group_values.intern_with_hashes(
+                    &chunk_keys,
+                    &hashes[offset..offset + len],
+                    &mut self.group_indices,
+                )?;
+            } else {
+                self.group_values
+                    .intern(&chunk_keys, &mut self.group_indices)?;
+            }
             let total_num_groups = self.group_values.len();
             let cs_chunk = cs_full_vals.map(|vals| &vals[offset..offset + len]);
 
@@ -8762,7 +8849,11 @@ impl DirectGroupedState {
                 }
                 Ok(())
             }
-            PushPartialOutcome::NeedsSharedRadix { permuted, ranges } => {
+            PushPartialOutcome::NeedsSharedRadix {
+                permuted,
+                permuted_hashes: _,
+                ranges,
+            } => {
                 self.direct_scatter = false;
                 self.direct_scatter_rows = 0;
                 let shared = Arc::clone(
@@ -8778,7 +8869,7 @@ impl DirectGroupedState {
                     let res = self.kind.reservation();
                     shared.drain_radix_store(store, extra, res, self.worker_id, tx)?;
                 }
-                shared.push_permuted_batch(permuted, &ranges, self.worker_id, tx)
+                shared.push_permuted_batch(permuted, None, &ranges, self.worker_id, tx)
             }
         }
     }
@@ -9034,6 +9125,66 @@ struct GroupedRadixMerger {
     has_float_keys: bool,
 }
 
+impl GroupedRadixMerger {
+    fn merge_partial_batch_inner(
+        &self,
+        table: &mut GroupedPartitionTable,
+        batch: &RecordBatch,
+        hashes: Option<&[u64]>,
+    ) -> Result<()> {
+        if batch.num_rows() == 0 {
+            return Ok(());
+        }
+        let n_keys = self.num_group_cols();
+        let key_cols = &batch.columns()[..n_keys];
+        let prev_groups = table.group_values.len();
+        match hashes {
+            Some(h) => table.group_values.intern_with_hashes(
+                key_cols,
+                h,
+                &mut table.group_indices,
+            )?,
+            None => table
+                .group_values
+                .intern(key_cols, &mut table.group_indices)?,
+        }
+        let total_groups = table.group_values.len();
+        let cs_col_idx = self.plan.count_star_idx.map(|cs_idx| {
+            n_keys
+                + self.state_col_counts[..cs_idx]
+                    .iter()
+                    .copied()
+                    .sum::<usize>()
+        });
+        let cs_col_ref = cs_col_idx.map(|idx| batch.column(idx));
+        let cs_vals = cs_col_ref.map(|col| {
+            col.as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("CountStar partial column must be Int64")
+                .values()
+                .as_ref()
+        });
+        let mut offset = n_keys;
+        for (acc, &n_state) in table.accumulators.iter_mut().zip(&self.state_col_counts) {
+            let state_cols = &batch.columns()[offset..offset + n_state];
+            let same_as_cs = cs_col_ref
+                .is_some_and(|cs| n_state == 1 && Arc::ptr_eq(&state_cols[0], cs));
+            acc.merge_state(
+                state_cols,
+                &table.group_indices,
+                prev_groups,
+                total_groups,
+                cs_vals,
+                same_as_cs,
+            )?;
+            offset += n_state;
+        }
+        let bytes = table.tracked_bytes();
+        table.reservation.try_resize(bytes)?;
+        Ok(())
+    }
+}
+
 impl RadixGroupMerger for GroupedRadixMerger {
     type Table = GroupedPartitionTable;
 
@@ -9090,49 +9241,26 @@ impl RadixGroupMerger for GroupedRadixMerger {
         table: &mut Self::Table,
         batch: &RecordBatch,
     ) -> Result<()> {
-        if batch.num_rows() == 0 {
+        self.merge_partial_batch_inner(table, batch, None)
+    }
+
+    fn uses_precomputed_hashes(&self) -> bool {
+        true
+    }
+
+    fn merge_partial_slice_with_hashes(
+        &self,
+        table: &mut Self::Table,
+        batch: &RecordBatch,
+        offset: usize,
+        len: usize,
+        hashes: &[u64],
+    ) -> Result<()> {
+        if len == 0 {
             return Ok(());
         }
-        let n_keys = self.num_group_cols();
-        let key_cols = &batch.columns()[..n_keys];
-        let prev_groups = table.group_values.len();
-        table
-            .group_values
-            .intern(key_cols, &mut table.group_indices)?;
-        let total_groups = table.group_values.len();
-        let cs_col_idx = self.plan.count_star_idx.map(|cs_idx| {
-            n_keys
-                + self.state_col_counts[..cs_idx]
-                    .iter()
-                    .copied()
-                    .sum::<usize>()
-        });
-        let cs_col_ref = cs_col_idx.map(|idx| batch.column(idx));
-        let cs_vals = cs_col_ref.map(|col| {
-            col.as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("CountStar partial column must be Int64")
-                .values()
-                .as_ref()
-        });
-        let mut offset = n_keys;
-        for (acc, &n_state) in table.accumulators.iter_mut().zip(&self.state_col_counts) {
-            let state_cols = &batch.columns()[offset..offset + n_state];
-            let same_as_cs = cs_col_ref
-                .is_some_and(|cs| n_state == 1 && Arc::ptr_eq(&state_cols[0], cs));
-            acc.merge_state(
-                state_cols,
-                &table.group_indices,
-                prev_groups,
-                total_groups,
-                cs_vals,
-                same_as_cs,
-            )?;
-            offset += n_state;
-        }
-        let bytes = table.tracked_bytes();
-        table.reservation.try_resize(bytes)?;
-        Ok(())
+        let slice = batch.slice(offset, len);
+        self.merge_partial_batch_inner(table, &slice, Some(hashes))
     }
 
     fn hash_partial_batch(
@@ -9611,8 +9739,11 @@ impl LimitedDistinctSink {
         reservation: MemoryReservation,
         spill: Option<SpillContext>,
     ) -> Result<Arc<SharedLimitedDistinct>> {
-        let group_values =
-            new_group_values(Arc::clone(&self.schema), &GroupClustering::None)?;
+        let group_values = new_group_values_with_random_state(
+            Arc::clone(&self.schema),
+            &GroupClustering::None,
+            group_random_state(),
+        )?;
         Ok(Arc::new(SharedLimitedDistinct {
             target: self.target(),
             stopped: AtomicBool::new(self.fetch == 0),
@@ -9895,9 +10026,10 @@ impl RadixGroupMerger for DistinctRadixMerger {
         estimated_groups: usize,
     ) -> Result<(Self::Table, bool)> {
         let mut table = DistinctPartitionTable {
-            group_values: new_group_values(
+            group_values: new_group_values_with_random_state(
                 Arc::clone(&self.schema),
                 &GroupClustering::None,
+                group_random_state(),
             )?,
             scratch_ids: Vec::new(),
             tracked_bytes: 0,
@@ -9947,6 +10079,30 @@ impl RadixGroupMerger for DistinctRadixMerger {
         }
         let slice = batch.slice(offset, len);
         self.merge_partial_batch(table, &slice)
+    }
+
+    fn uses_precomputed_hashes(&self) -> bool {
+        true
+    }
+
+    fn merge_partial_slice_with_hashes(
+        &self,
+        table: &mut Self::Table,
+        batch: &RecordBatch,
+        offset: usize,
+        len: usize,
+        hashes: &[u64],
+    ) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let slice = batch.slice(offset, len);
+        table.group_values.intern_with_hashes(
+            slice.columns(),
+            hashes,
+            &mut table.scratch_ids,
+        )?;
+        table.update_reservation()
     }
 
     fn hash_partial_batch(
@@ -10034,17 +10190,21 @@ impl SharedDistinctGlobal {
         if self.group_values.is_empty() {
             return Ok(());
         }
-        let cols = self.group_values.emit(EmitTo::All)?;
+        let (cols, has_hashes) = self
+            .group_values
+            .emit_with_hashes(EmitTo::All, &mut self.hash_buf)?;
         self.group_values.clear_keeping_capacity();
         if self.group_values.size() >= PREAGG_FLUSH_BYTES / 2 {
             self.group_values.clear_shrink(PREAGG_FLUSH_GROUPS);
         }
-        hash_group_columns(&cols, self.has_float_keys, &mut self.hash_buf)?;
+        if !has_hashes {
+            hash_group_columns(&cols, self.has_float_keys, &mut self.hash_buf)?;
+        }
         let batch = RecordBatch::try_new(Arc::clone(&self.partial_schema), cols)?;
         self.sync_reservation();
         let radix = self
             .radix
-            .get_or_insert_with(RadixPartitionStore::new_default);
+            .get_or_insert_with(RadixPartitionStore::new_default_with_hashes);
         radix.push_partial_batch(
             batch,
             &self.hash_buf,
@@ -10069,7 +10229,7 @@ impl SharedDistinctGlobal {
         self.sync_reservation();
         let radix = self
             .radix
-            .get_or_insert_with(RadixPartitionStore::new_default);
+            .get_or_insert_with(RadixPartitionStore::new_default_with_hashes);
         radix.spill_all_mem(self.table_tracked_bytes, &self.reservation, &spill_ctx, tx)
     }
 }
@@ -13338,7 +13498,9 @@ impl LimitedAggregateWorkerState {
                         // This worker alone reached `target` distinct groups:
                         // drain its in-memory state, freeze the first `target` keys,
                         // and immediately switch to Phase 2.
-                        let emitted_keys = state.group_values.emit(EmitTo::All)?;
+                        let (emitted_keys, has_hashes) = state
+                            .group_values
+                            .emit_with_hashes(EmitTo::All, &mut state.hash_buf)?;
                         let emitted_states = drain_fast_groups_state(
                             &mut state.accumulators,
                             state.count_star_idx,
@@ -13390,11 +13552,13 @@ impl LimitedAggregateWorkerState {
                         // Tight spillable pool could not hold the frozen key set:
                         // flush the drained partial batch into `state.radix` and
                         // continue in spillable Collecting mode.
-                        hash_group_columns(
-                            &emitted_keys,
-                            state.has_float_keys,
-                            &mut state.hash_buf,
-                        )?;
+                        if !has_hashes {
+                            hash_group_columns(
+                                &emitted_keys,
+                                state.has_float_keys,
+                                &mut state.hash_buf,
+                            )?;
+                        }
                         let mut cols = emitted_keys;
                         for states in emitted_states {
                             cols.extend(states);
@@ -13403,9 +13567,9 @@ impl LimitedAggregateWorkerState {
                             Arc::clone(&state.partial_schema),
                             cols,
                         )?;
-                        let radix = state
-                            .radix
-                            .get_or_insert_with(RadixPartitionStore::new_default);
+                        let radix = state.radix.get_or_insert_with(
+                            RadixPartitionStore::new_default_with_hashes,
+                        );
                         return radix.push_partial_batch(
                             partial_batch,
                             &state.hash_buf,

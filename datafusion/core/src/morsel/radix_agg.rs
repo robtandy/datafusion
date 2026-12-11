@@ -33,7 +33,7 @@ use tokio::sync::{Notify, mpsc};
 use super::metrics::{self, RunMetrics};
 use super::radix::{
     DEFAULT_RADIX_BITS, MAX_RADIX_DEPTH, RECURSIVE_RADIX_BITS, RadixChunk, level0_shift,
-    next_level_shift, radix_permute_indices,
+    next_level_shift, radix_permute_indices, radix_permute_indices_and_hashes,
 };
 use super::spill::{SpillContext, SyncSpillWriter, spill_batches_async};
 use super::{Operator, abort_and_drain, apply_operators};
@@ -211,6 +211,7 @@ pub(super) enum PushPartialOutcome {
     /// can activate and drain into `SharedRadixAggState` without re-permuting.
     NeedsSharedRadix {
         permuted: RecordBatch,
+        permuted_hashes: Option<Vec<u64>>,
         ranges: Vec<(usize, usize)>,
     },
 }
@@ -220,6 +221,7 @@ pub(super) enum PushPartialOutcome {
 pub(super) struct RadixPartitionStore {
     pub(super) radix_bits: u32,
     pub(super) shift: u32,
+    pub(super) store_hashes: bool,
     pub(super) mem_chunks: Vec<RadixChunk>,
     pub(super) part_non_empty: Vec<bool>,
     pub(super) mem_part_bytes: Vec<usize>,
@@ -234,11 +236,20 @@ impl RadixPartitionStore {
         Self::new(DEFAULT_RADIX_BITS, level0_shift(DEFAULT_RADIX_BITS))
     }
 
+    pub(super) fn new_default_with_hashes() -> Self {
+        Self::new_with_hashes(DEFAULT_RADIX_BITS, level0_shift(DEFAULT_RADIX_BITS), true)
+    }
+
     pub(super) fn new(radix_bits: u32, shift: u32) -> Self {
+        Self::new_with_hashes(radix_bits, shift, false)
+    }
+
+    fn new_with_hashes(radix_bits: u32, shift: u32, store_hashes: bool) -> Self {
         let num_parts = 1usize << radix_bits;
         Self {
             radix_bits,
             shift,
+            store_hashes,
             mem_chunks: Vec::new(),
             part_non_empty: vec![false; num_parts],
             mem_part_bytes: vec![0; num_parts],
@@ -336,15 +347,33 @@ impl RadixPartitionStore {
         if partial_batch.num_rows() == 0 {
             return Ok(PushPartialOutcome::Stored);
         }
-        let (perm, ranges) = radix_permute_indices(hashes, self.shift, self.radix_bits);
+        let in_spill_mode = self.spilled || spill.is_some_and(SpillContext::is_spilled);
+        let want_hashes = self.store_hashes && !in_spill_mode;
+        let (perm, perm_hashes, ranges) = if want_hashes {
+            let (perm, perm_hashes, ranges) =
+                radix_permute_indices_and_hashes(hashes, self.shift, self.radix_bits);
+            (perm, Some(perm_hashes), ranges)
+        } else {
+            let (perm, ranges) =
+                radix_permute_indices(hashes, self.shift, self.radix_bits);
+            (perm, None, ranges)
+        };
         let permuted = take_record_batch(&partial_batch, &perm)?;
         drop(partial_batch);
 
         // If we are already spilling (or trying to grow fails), spill cleanly.
-        let batch_bytes = get_record_batch_memory_size(&permuted);
+        let hashes_bytes = perm_hashes
+            .as_ref()
+            .map_or(0, |h| h.capacity().saturating_mul(size_of::<u64>()));
+        let batch_bytes =
+            get_record_batch_memory_size(&permuted).saturating_add(hashes_bytes);
 
         if has_shared_fallback && spill.is_none() && proactive_shared(batch_bytes) {
-            return Ok(PushPartialOutcome::NeedsSharedRadix { permuted, ranges });
+            return Ok(PushPartialOutcome::NeedsSharedRadix {
+                permuted,
+                permuted_hashes: perm_hashes,
+                ranges,
+            });
         }
 
         let prev_bytes = self.total_mem_bytes.saturating_add(extra_bytes);
@@ -354,7 +383,6 @@ impl RadixPartitionStore {
         // (or buffered bytes reach 16 MiB while in spill mode) so spilled runs
         // write large coalesced partition files instead of 64 tiny files/batch.
         const SPILLED_FLUSH_CAP_BYTES: usize = 16 * 1024 * 1024;
-        let in_spill_mode = self.spilled || spill.is_some_and(SpillContext::is_spilled);
         let mut should_spill = in_spill_mode
             && self.total_mem_bytes.saturating_add(batch_bytes)
                 >= SPILLED_FLUSH_CAP_BYTES;
@@ -363,7 +391,11 @@ impl RadixPartitionStore {
                 if has_shared_fallback
                     && matches!(err, DataFusionError::ResourcesExhausted(_))
                 {
-                    return Ok(PushPartialOutcome::NeedsSharedRadix { permuted, ranges });
+                    return Ok(PushPartialOutcome::NeedsSharedRadix {
+                        permuted,
+                        permuted_hashes: perm_hashes,
+                        ranges,
+                    });
                 }
                 return Err(err);
             }
@@ -374,9 +406,14 @@ impl RadixPartitionStore {
             // we were resizing; release the reservation we just grabbed so we do
             // not starve its transition, and route this batch into shared radix.
             reservation.resize(prev_bytes);
-            return Ok(PushPartialOutcome::NeedsSharedRadix { permuted, ranges });
+            return Ok(PushPartialOutcome::NeedsSharedRadix {
+                permuted,
+                permuted_hashes: perm_hashes,
+                ranges,
+            });
         }
         if should_spill {
+            drop(perm_hashes);
             let Some(spill_ctx) = spill else {
                 return Err(datafusion_common::resources_datafusion_err!(
                     "Morsel radix GROUP BY spill requested without an active SpillContext"
@@ -432,8 +469,11 @@ impl RadixPartitionStore {
             }
         }
         self.record_hll(hashes);
-        self.mem_chunks
-            .push(RadixChunk::from_permuted(permuted, &ranges));
+        let chunk = match perm_hashes {
+            Some(h) => RadixChunk::from_permuted_with_hashes(permuted, &ranges, h),
+            None => RadixChunk::from_permuted(permuted, &ranges),
+        };
+        self.mem_chunks.push(chunk);
         self.total_mem_bytes = self.total_mem_bytes.saturating_add(batch_bytes);
         Ok(PushPartialOutcome::Stored)
     }
@@ -488,6 +528,7 @@ impl RadixPartitionStore {
     pub(super) fn combine_from(&mut self, mut other: Self) {
         debug_assert_eq!(self.radix_bits, other.radix_bits);
         debug_assert_eq!(self.shift, other.shift);
+        self.store_hashes |= other.store_hashes;
         self.spilled |= other.spilled;
         self.total_mem_bytes = self.total_mem_bytes.saturating_add(other.total_mem_bytes);
         self.mem_chunks.append(&mut other.mem_chunks);
@@ -537,6 +578,24 @@ pub(super) trait RadixGroupMerger: Send + Sync + 'static {
         len: usize,
     ) -> Result<()> {
         self.merge_partial_batch(table, &batch.slice(offset, len))
+    }
+    /// Whether this merger consumes precomputed `u64` hashes via
+    /// [`Self::merge_partial_slice_with_hashes`] to avoid recomputing
+    /// `foldhash` on group keys.
+    fn uses_precomputed_hashes(&self) -> bool {
+        false
+    }
+    /// Like [`Self::merge_partial_slice`], reusing precomputed `u64` hashes
+    /// (`hashes.len() == len`) generated with [`group_random_state`].
+    fn merge_partial_slice_with_hashes(
+        &self,
+        table: &mut Self::Table,
+        batch: &RecordBatch,
+        offset: usize,
+        len: usize,
+        _hashes: &[u64],
+    ) -> Result<()> {
+        self.merge_partial_slice(table, batch, offset, len)
     }
     fn hash_partial_batch(
         &self,
@@ -722,6 +781,7 @@ impl<M: RadixGroupMerger> SharedRadixAggState<M> {
         batch: &RecordBatch,
         offset: usize,
         len: usize,
+        hashes: Option<&[u64]>,
         tx: &mpsc::Sender<RecordBatch>,
     ) -> Result<()> {
         if self.unstarted_radix_workers.load(Ordering::Acquire) > 0 {
@@ -738,7 +798,12 @@ impl<M: RadixGroupMerger> SharedRadixAggState<M> {
                 guard.insert(self.merger.new_table(res)?)
             }
         };
-        self.merger.merge_partial_slice(table, batch, offset, len)
+        if let Some(hashes) = hashes {
+            self.merger
+                .merge_partial_slice_with_hashes(table, batch, offset, len, hashes)
+        } else {
+            self.merger.merge_partial_slice(table, batch, offset, len)
+        }
     }
 
     /// Permute a flushed partial-state batch into 64 radix slices and merge
@@ -754,10 +819,19 @@ impl<M: RadixGroupMerger> SharedRadixAggState<M> {
         if partial_batch.num_rows() == 0 || tx.is_closed() {
             return Ok(());
         }
-        let (perm, ranges) = radix_permute_indices(hashes, self.shift, self.radix_bits);
-        let permuted = take_record_batch(&partial_batch, &perm)?;
-        drop(partial_batch);
-        self.push_permuted_batch(permuted, &ranges, worker_id, tx)
+        if self.merger.uses_precomputed_hashes() {
+            let (perm, perm_hashes, ranges) =
+                radix_permute_indices_and_hashes(hashes, self.shift, self.radix_bits);
+            let permuted = take_record_batch(&partial_batch, &perm)?;
+            drop(partial_batch);
+            self.push_permuted_batch(permuted, Some(&perm_hashes), &ranges, worker_id, tx)
+        } else {
+            let (perm, ranges) =
+                radix_permute_indices(hashes, self.shift, self.radix_bits);
+            let permuted = take_record_batch(&partial_batch, &perm)?;
+            drop(partial_batch);
+            self.push_permuted_batch(permuted, None, &ranges, worker_id, tx)
+        }
     }
 
     /// Merge an already-permuted batch with its radix partition `ranges`
@@ -766,6 +840,7 @@ impl<M: RadixGroupMerger> SharedRadixAggState<M> {
     pub(super) fn push_permuted_batch(
         &self,
         permuted: RecordBatch,
+        permuted_hashes: Option<&[u64]>,
         ranges: &[(usize, usize)],
         worker_id: usize,
         tx: &mpsc::Sender<RecordBatch>,
@@ -785,7 +860,8 @@ impl<M: RadixGroupMerger> SharedRadixAggState<M> {
             if len == 0 {
                 continue;
             }
-            self.merge_slice_into_partition(p, &permuted, offset, len, tx)?;
+            let slice_hashes = permuted_hashes.map(|h| &h[offset..offset + len]);
+            self.merge_slice_into_partition(p, &permuted, offset, len, slice_hashes, tx)?;
         }
         drop(permuted);
         Ok(())
@@ -822,7 +898,8 @@ impl<M: RadixGroupMerger> SharedRadixAggState<M> {
 
         let mut result = Ok(());
         for chunk in chunks {
-            let chunk_bytes = get_record_batch_memory_size(&chunk.batch);
+            let chunk_bytes = get_record_batch_memory_size(&chunk.batch)
+                .saturating_add(chunk.hashes_bytes());
             let releasable = reservation.size().saturating_sub(extra_bytes);
             let shrink_by = chunk_bytes.min(releasable);
             if shrink_by > 0 {
@@ -841,9 +918,15 @@ impl<M: RadixGroupMerger> SharedRadixAggState<M> {
                 if len == 0 {
                     continue;
                 }
-                if let Err(err) =
-                    self.merge_slice_into_partition(p, &chunk.batch, offset, len, tx)
-                {
+                let slice_hashes = chunk.part_hashes(p);
+                if let Err(err) = self.merge_slice_into_partition(
+                    p,
+                    &chunk.batch,
+                    offset,
+                    len,
+                    slice_hashes,
+                    tx,
+                ) {
                     result = Err(err);
                     break;
                 }
@@ -1203,9 +1286,18 @@ pub(super) async fn finalize_and_emit_radix<M: RadixGroupMerger>(
                     if tx.is_closed() {
                         return Ok(());
                     }
-                    if let Err(err) =
+                    let merge_res = if let Some(slice_hashes) = chunk.part_hashes(p) {
+                        merger.merge_partial_slice_with_hashes(
+                            &mut table,
+                            &chunk.batch,
+                            off,
+                            len,
+                            slice_hashes,
+                        )
+                    } else {
                         merger.merge_partial_slice(&mut table, &chunk.batch, off, len)
-                    {
+                    };
+                    if let Err(err) = merge_res {
                         merge_err = Some(err);
                         break;
                     }
