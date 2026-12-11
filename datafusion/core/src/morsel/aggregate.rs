@@ -2471,6 +2471,7 @@ impl AggregateSink {
             state: combined,
             presized_partitions: Arc::new(AtomicUsize::new(0)),
             presized_groups: Arc::new(AtomicUsize::new(0)),
+            radix_hashed_chunks: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -5141,6 +5142,44 @@ impl InlineTwoUtf8ViewGroupValues {
     }
 }
 
+/// Returns `true` when Phase-2 / `SharedRadixAggState` `FastGroupValues`
+/// consumes precomputed `u64` hashes via `intern_with_hashes`.
+///
+/// Returns `false` for optimistic `PackedMultiInt` schemas (which hash packed
+/// integers directly and ignore `create_hashes` values) and single-column
+/// `Boolean` (which uses a 3-slot direct table), avoiding 8 bytes/row of
+/// unused `RadixChunk::hashes` memory on multi-int queries.
+#[inline]
+fn group_schema_consumes_hashes(schema: &Schema) -> bool {
+    if schema.fields().len() == 1
+        && matches!(schema.field(0).data_type(), DataType::Boolean)
+    {
+        return false;
+    }
+    !PackedMultiIntGroupValues::supported_types_ignoring_nullability(schema)
+}
+
+/// Returns `true` when `new_group_values_with_random_state` for `schema`
+/// consumes precomputed `u64` hashes via `intern_with_hashes`.
+#[inline]
+fn distinct_schema_consumes_hashes(schema: &Schema) -> bool {
+    if schema.fields().len() == 1
+        && matches!(schema.field(0).data_type(), DataType::Boolean)
+    {
+        return false;
+    }
+    !PackedMultiIntGroupValues::supported_schema(schema)
+}
+
+#[inline]
+fn new_radix_partition_store(store_hashes: bool) -> RadixPartitionStore {
+    if store_hashes {
+        RadixPartitionStore::new_default_with_hashes()
+    } else {
+        RadixPartitionStore::new_default()
+    }
+}
+
 enum FastGroupValues {
     TwoUtf8View(Box<InlineTwoUtf8ViewGroupValues>),
     PackedMultiInt(Box<PackedMultiIntGroupValues>),
@@ -5403,6 +5442,12 @@ impl GroupedState {
     fn is_shared_radix_active(&self) -> bool {
         self.shared_radix.as_ref().is_some_and(|s| s.is_activated())
     }
+
+    #[inline]
+    fn should_store_radix_hashes(&self) -> bool {
+        group_schema_consumes_hashes(self.group_schema.as_ref())
+            && !matches!(self.group_values, FastGroupValues::TwoUtf8View(_))
+    }
     fn tracked_bytes(&self) -> usize {
         let gv = self.group_values.size();
         let accs = self
@@ -5585,9 +5630,11 @@ impl GroupedState {
         self.sync_reservation_unconditional();
 
         let shared = self.shared_radix.as_ref();
+        let store_hashes = self.should_store_radix_hashes();
         let radix = self
             .radix
-            .get_or_insert_with(RadixPartitionStore::new_default_with_hashes);
+            .get_or_insert_with(|| new_radix_partition_store(store_hashes));
+        radix.store_hashes = store_hashes;
         match radix.push_partial_batch_with_fallback(
             batch,
             &self.hash_buf,
@@ -5674,9 +5721,11 @@ impl GroupedState {
         let partial = RecordBatch::try_new(Arc::clone(&self.partial_schema), cols)?;
 
         let shared = self.shared_radix.as_ref();
+        let store_hashes = self.should_store_radix_hashes();
         let radix = self
             .radix
-            .get_or_insert_with(RadixPartitionStore::new_default_with_hashes);
+            .get_or_insert_with(|| new_radix_partition_store(store_hashes));
+        radix.store_hashes = store_hashes;
         match radix.push_partial_batch_with_fallback(
             partial,
             &self.hash_buf,
@@ -5786,9 +5835,10 @@ impl GroupedState {
         self.group_values.clear_shrink(0);
         self.group_indices = Vec::new();
         self.sync_reservation_unconditional();
+        let store_hashes = self.should_store_radix_hashes();
         let radix = self
             .radix
-            .get_or_insert_with(RadixPartitionStore::new_default_with_hashes);
+            .get_or_insert_with(|| new_radix_partition_store(store_hashes));
         radix.spill_all_mem(
             self.table_tracked_bytes,
             &self.reservation,
@@ -6188,9 +6238,10 @@ impl GroupedState {
                 return Ok(true);
             }
             if let Some(other_radix) = other.radix.take() {
+                let store_hashes = self.should_store_radix_hashes();
                 let radix = self
                     .radix
-                    .get_or_insert_with(RadixPartitionStore::new_default_with_hashes);
+                    .get_or_insert_with(|| new_radix_partition_store(store_hashes));
                 if self.radix_ticket.is_none()
                     && let Some(shared) = &self.shared_radix
                 {
@@ -9245,7 +9296,7 @@ impl RadixGroupMerger for GroupedRadixMerger {
     }
 
     fn uses_precomputed_hashes(&self) -> bool {
-        true
+        group_schema_consumes_hashes(self.group_schema.as_ref())
     }
 
     fn merge_partial_slice_with_hashes(
@@ -9404,6 +9455,7 @@ pub(super) struct FinalizedAggregate {
     state: AggregateState,
     presized_partitions: Arc<AtomicUsize>,
     presized_groups: Arc<AtomicUsize>,
+    radix_hashed_chunks: Arc<AtomicUsize>,
 }
 
 impl FinalizedAggregate {
@@ -9453,6 +9505,10 @@ impl FinalizedAggregate {
         Arc::clone(&self.presized_groups)
     }
 
+    pub(super) fn radix_hashed_chunks_counter(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.radix_hashed_chunks)
+    }
+
     pub(super) async fn emit(
         self,
         result_operators: ResultOpsRef,
@@ -9492,6 +9548,13 @@ impl FinalizedAggregate {
                     }
                     state.release_preagg_reservation();
                     let store = state.radix.take().expect("radix store");
+                    let hashed_chunks = store
+                        .mem_chunks
+                        .iter()
+                        .filter(|c| c.hashes.is_some())
+                        .count();
+                    self.radix_hashed_chunks
+                        .fetch_add(hashed_chunks, Ordering::Relaxed);
                     let spill = state.spill.take();
                     let partial_schema = state.partial_schema;
                     let input_res = state.reservation;
@@ -9754,6 +9817,7 @@ impl LimitedDistinctSink {
             global: Mutex::new(SharedDistinctGlobal {
                 partial_schema: self.partial_schema(),
                 has_float_keys: has_float_group_type(&self.schema),
+                store_radix_hashes: distinct_schema_consumes_hashes(self.schema.as_ref()),
                 group_values,
                 scratch_ids: Vec::new(),
                 hash_buf: Vec::new(),
@@ -10082,7 +10146,7 @@ impl RadixGroupMerger for DistinctRadixMerger {
     }
 
     fn uses_precomputed_hashes(&self) -> bool {
-        true
+        distinct_schema_consumes_hashes(self.schema.as_ref())
     }
 
     fn merge_partial_slice_with_hashes(
@@ -10146,6 +10210,7 @@ impl RadixGroupMerger for DistinctRadixMerger {
 struct SharedDistinctGlobal {
     partial_schema: SchemaRef,
     has_float_keys: bool,
+    store_radix_hashes: bool,
     group_values: Box<dyn GroupValues>,
     scratch_ids: Vec<usize>,
     hash_buf: Vec<u64>,
@@ -10202,9 +10267,10 @@ impl SharedDistinctGlobal {
         }
         let batch = RecordBatch::try_new(Arc::clone(&self.partial_schema), cols)?;
         self.sync_reservation();
+        let store_hashes = self.store_radix_hashes;
         let radix = self
             .radix
-            .get_or_insert_with(RadixPartitionStore::new_default_with_hashes);
+            .get_or_insert_with(|| new_radix_partition_store(store_hashes));
         radix.push_partial_batch(
             batch,
             &self.hash_buf,
@@ -10227,9 +10293,10 @@ impl SharedDistinctGlobal {
         }
         self.group_values.clear_shrink(0);
         self.sync_reservation();
+        let store_hashes = self.store_radix_hashes;
         let radix = self
             .radix
-            .get_or_insert_with(RadixPartitionStore::new_default_with_hashes);
+            .get_or_insert_with(|| new_radix_partition_store(store_hashes));
         radix.spill_all_mem(self.table_tracked_bytes, &self.reservation, &spill_ctx, tx)
     }
 }
@@ -13498,6 +13565,7 @@ impl LimitedAggregateWorkerState {
                         // This worker alone reached `target` distinct groups:
                         // drain its in-memory state, freeze the first `target` keys,
                         // and immediately switch to Phase 2.
+                        let store_hashes = state.should_store_radix_hashes();
                         let (emitted_keys, has_hashes) = state
                             .group_values
                             .emit_with_hashes(EmitTo::All, &mut state.hash_buf)?;
@@ -13567,9 +13635,10 @@ impl LimitedAggregateWorkerState {
                             Arc::clone(&state.partial_schema),
                             cols,
                         )?;
-                        let radix = state.radix.get_or_insert_with(
-                            RadixPartitionStore::new_default_with_hashes,
-                        );
+                        let radix = state.radix.get_or_insert_with(|| {
+                            new_radix_partition_store(store_hashes)
+                        });
+                        radix.store_hashes = store_hashes;
                         return radix.push_partial_batch(
                             partial_batch,
                             &state.hash_buf,
@@ -14824,5 +14893,199 @@ mod tests {
             &mut out,
         );
         assert_eq!(out, vec![0, 2]);
+    }
+
+    #[tokio::test]
+    async fn radix_chunks_skip_hashes_for_packed_multi_int_and_boolean_store_for_utf8view()
+    -> Result<()> {
+        let non_null_multi_int = Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int32, false),
+        ]);
+        let nullable_multi_int = Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Int32, true),
+        ]);
+        let single_bool = Schema::new(vec![Field::new("b", DataType::Boolean, true)]);
+        let single_utf8view =
+            Schema::new(vec![Field::new("s", DataType::Utf8View, true)]);
+        let two_utf8view = Schema::new(vec![
+            Field::new("s1", DataType::Utf8View, true),
+            Field::new("s2", DataType::Utf8View, true),
+        ]);
+
+        assert!(!group_schema_consumes_hashes(&non_null_multi_int));
+        assert!(!group_schema_consumes_hashes(&nullable_multi_int));
+        assert!(!group_schema_consumes_hashes(&single_bool));
+        assert!(group_schema_consumes_hashes(&single_utf8view));
+        assert!(group_schema_consumes_hashes(&two_utf8view));
+
+        assert!(!distinct_schema_consumes_hashes(&non_null_multi_int));
+        assert!(distinct_schema_consumes_hashes(&nullable_multi_int));
+        assert!(!distinct_schema_consumes_hashes(&single_bool));
+        assert!(distinct_schema_consumes_hashes(&single_utf8view));
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let (tx, _rx) = mpsc::channel(4);
+
+        // 1. Non-null (Int64, Int32) GROUP BY flush -> RadixChunk.hashes == None
+        {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("a", DataType::Int64, false),
+                Field::new("b", DataType::Int32, false),
+                Field::new("v", DataType::Int64, false),
+            ]));
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(0..64i64)),
+                    Arc::new(Int32Array::from_iter_values(0..64i32)),
+                    Arc::new(Int64Array::from_iter_values(0..64i64)),
+                ],
+            )?;
+            let ctx = crate::prelude::SessionContext::new();
+            ctx.register_table(
+                "t",
+                Arc::new(crate::datasource::MemTable::try_new(
+                    Arc::clone(&schema),
+                    vec![vec![batch.clone()]],
+                )?),
+            )?;
+            let logical = ctx
+                .table("t")
+                .await?
+                .aggregate(vec![col("a"), col("b")], vec![sum(col("v"))])?
+                .into_unoptimized_plan();
+            let LogicalPlan::Aggregate(agg) = logical else {
+                unreachable!();
+            };
+            let sink = AggregateSink::try_new(&agg, &schema, &ctx.state())?
+                .expect("multi-int grouped sink");
+            let res = MemoryConsumer::new("test").register(&pool);
+            let mut state = sink.new_state(res)?;
+            let AggregateState::Grouped(ref mut gs) = state else {
+                panic!("expected GroupedState");
+            };
+            gs.add_view(&BatchView::all(batch), &tx)?;
+            gs.flush_to_radix(&tx)?;
+            let radix = gs.radix.as_ref().expect("radix store populated");
+            assert!(!radix.mem_chunks.is_empty());
+            assert!(radix.mem_chunks.iter().all(|c| c.hashes.is_none()));
+        }
+
+        // 2. Single Utf8View GROUP BY flush -> RadixChunk.hashes == Some(..)
+        {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("url", DataType::Utf8View, true),
+                Field::new("v", DataType::Int64, false),
+            ]));
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringViewArray::from(
+                        (0..64)
+                            .map(|i| {
+                                Some(format!(
+                                    "https://clickbench.example.org/events/{i:06}"
+                                ))
+                            })
+                            .collect::<Vec<_>>(),
+                    )),
+                    Arc::new(Int64Array::from_iter_values(0..64i64)),
+                ],
+            )?;
+            let ctx = crate::prelude::SessionContext::new();
+            ctx.register_table(
+                "t",
+                Arc::new(crate::datasource::MemTable::try_new(
+                    Arc::clone(&schema),
+                    vec![vec![batch.clone()]],
+                )?),
+            )?;
+            let logical = ctx
+                .table("t")
+                .await?
+                .aggregate(vec![col("url")], vec![sum(col("v"))])?
+                .into_unoptimized_plan();
+            let LogicalPlan::Aggregate(agg) = logical else {
+                unreachable!();
+            };
+            let sink = AggregateSink::try_new(&agg, &schema, &ctx.state())?
+                .expect("utf8view grouped sink");
+            let res = MemoryConsumer::new("test").register(&pool);
+            let mut state = sink.new_state(res)?;
+            let AggregateState::Grouped(ref mut gs) = state else {
+                panic!("expected GroupedState");
+            };
+            gs.add_view(&BatchView::all(batch), &tx)?;
+            gs.flush_to_radix(&tx)?;
+            let radix = gs.radix.as_ref().expect("radix store populated");
+            assert!(!radix.mem_chunks.is_empty());
+            for chunk in &radix.mem_chunks {
+                assert!(chunk.hashes.is_some());
+                for p in 0..radix.num_partitions() {
+                    if let Some(slice) = chunk.part_slice(p) {
+                        let mut expected = Vec::new();
+                        hash_group_columns(
+                            &[Arc::clone(slice.column(0))],
+                            false,
+                            &mut expected,
+                        )?;
+                        assert_eq!(chunk.part_hashes(p), Some(expected.as_slice()));
+                    }
+                }
+            }
+        }
+
+        // 3. Inline TwoUtf8View GROUP BY flush -> RadixChunk.hashes == None
+        {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("s1", DataType::Utf8View, false),
+                Field::new("s2", DataType::Utf8View, false),
+                Field::new("v", DataType::Int64, false),
+            ]));
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringViewArray::from(
+                        (0..64).map(|i| format!("a{i:03}")).collect::<Vec<_>>(),
+                    )),
+                    Arc::new(StringViewArray::from(
+                        (0..64).map(|i| format!("b{i:03}")).collect::<Vec<_>>(),
+                    )),
+                    Arc::new(Int64Array::from_iter_values(0..64i64)),
+                ],
+            )?;
+            let ctx = crate::prelude::SessionContext::new();
+            ctx.register_table(
+                "t",
+                Arc::new(crate::datasource::MemTable::try_new(
+                    Arc::clone(&schema),
+                    vec![vec![batch.clone()]],
+                )?),
+            )?;
+            let logical = ctx
+                .table("t")
+                .await?
+                .aggregate(vec![col("s1"), col("s2")], vec![sum(col("v"))])?
+                .into_unoptimized_plan();
+            let LogicalPlan::Aggregate(agg) = logical else {
+                unreachable!();
+            };
+            let sink = AggregateSink::try_new(&agg, &schema, &ctx.state())?
+                .expect("two utf8view grouped sink");
+            let res = MemoryConsumer::new("test").register(&pool);
+            let mut state = sink.new_state(res)?;
+            let AggregateState::Grouped(ref mut gs) = state else {
+                panic!("expected GroupedState");
+            };
+            gs.add_view(&BatchView::all(batch), &tx)?;
+            gs.flush_to_radix(&tx)?;
+            let radix = gs.radix.as_ref().expect("radix store populated");
+            assert!(!radix.mem_chunks.is_empty());
+            assert!(radix.mem_chunks.iter().all(|c| c.hashes.is_none()));
+        }
+
+        Ok(())
     }
 }

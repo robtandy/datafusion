@@ -7330,6 +7330,7 @@ impl Pipeline {
                         let preagg_reused_flushes = finalized.preagg_reused_flushes();
                         let presized_partitions = finalized.presized_partitions_counter();
                         let presized_groups = finalized.presized_groups_counter();
+                        let radix_hashed_chunks = finalized.radix_hashed_chunks_counter();
                         MetricBuilder::new(metrics)
                             .counter("aggregate_finalizations", 0)
                             .add(1);
@@ -7384,6 +7385,12 @@ impl Pipeline {
                             MetricBuilder::new(metrics)
                                 .counter("phase2_presized_groups", 0)
                                 .add(presized_g);
+                        }
+                        let hashed_chunks = radix_hashed_chunks.load(Ordering::Relaxed);
+                        if hashed_chunks > 0 {
+                            MetricBuilder::new(metrics)
+                                .counter("radix_hashed_chunks", 0)
+                                .add(hashed_chunks);
                         }
                         emit_res?;
                     }

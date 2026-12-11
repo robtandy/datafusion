@@ -5781,3 +5781,192 @@ async fn utf8view_precomputed_hash_reuse_radix_shared_and_spill_parity() -> Resu
 
     Ok(())
 }
+
+/// Regression test for issue #279 review feedback:
+/// - Non-null and nullable `(Int64, Int32)` `GROUP BY` (`PackedMultiInt`) and
+///   inline `(Utf8View, Utf8View)` (`TwoUtf8View`) must NOT store unused `u64`
+///   hashes in `RadixChunk` (`radix_hashed_chunks == 0`).
+/// - Single `Utf8View` `GROUP BY` (`GroupValuesBytesView`) and promoted
+///   `GroupValuesColumn` MUST store precomputed `u64` hashes in `RadixChunk`
+///   (`radix_hashed_chunks >= 1`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn radix_chunk_hashes_skipped_for_packed_multi_int_and_inline_two_utf8view_stored_for_utf8view()
+-> Result<()> {
+    use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
+    use datafusion::execution::memory_pool::{
+        GreedyMemoryPool, MemoryPool, UnboundedMemoryPool,
+    };
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion::execution::session_state::SessionStateBuilder;
+    use datafusion::morsel::MorselQueryPlanner;
+    use datafusion::prelude::SessionConfig;
+    use std::num::NonZeroUsize;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("a_nn", DataType::Int64, false),
+        Field::new("b_nn", DataType::Int32, false),
+        Field::new("a_null", DataType::Int64, true),
+        Field::new("b_null", DataType::Int32, true),
+        Field::new("s1_inline", DataType::Utf8View, false),
+        Field::new("s2_inline", DataType::Utf8View, false),
+        Field::new("url", DataType::Utf8View, true),
+        Field::new("v", DataType::Int64, false),
+    ]));
+
+    // 10,000 distinct groups across 2 partitions (20,000 rows) -> exceeds
+    // `RADIX_TRANSITION_GROUPS` (4,096) so every query flushes into radix chunks.
+    const NUM_GROUPS: usize = 10_000;
+    let mut partitions: Vec<Vec<RecordBatch>> = vec![Vec::new(); 2];
+    for (p, part) in partitions.iter_mut().enumerate() {
+        for chunk in 0..10usize {
+            let n = 1_000usize;
+            let mut a_nn = Vec::with_capacity(n);
+            let mut b_nn = Vec::with_capacity(n);
+            let mut a_null = Vec::with_capacity(n);
+            let mut b_null = Vec::with_capacity(n);
+            let mut s1 = Vec::with_capacity(n);
+            let mut s2 = Vec::with_capacity(n);
+            let mut urls = Vec::with_capacity(n);
+            let mut vs = Vec::with_capacity(n);
+            for j in 0..n {
+                let row = (p * 10 + chunk) * n + j;
+                let g = row % NUM_GROUPS;
+                a_nn.push(g as i64);
+                b_nn.push((g * 3) as i32);
+                a_null.push(Some(g as i64));
+                b_null.push(Some((g * 3) as i32));
+                s1.push(format!("k{g:05}"));
+                s2.push(format!("v{:04}", g % 1000));
+                urls.push(Some(format!(
+                    "https://clickbench.example.org/watch?id={g:07}&src=radix"
+                )));
+                vs.push((g % 50) as i64 + 1);
+            }
+            part.push(RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(a_nn)),
+                    Arc::new(Int32Array::from(b_nn)),
+                    Arc::new(Int64Array::from(a_null)),
+                    Arc::new(Int32Array::from(b_null)),
+                    Arc::new(StringViewArray::from(s1)),
+                    Arc::new(StringViewArray::from(s2)),
+                    Arc::new(StringViewArray::from(urls)),
+                    Arc::new(Int64Array::from(vs)),
+                ],
+            )?);
+        }
+    }
+
+    let mem = Arc::new(MemTable::try_new(Arc::clone(&schema), partitions)?);
+    let stock = SessionContext::new();
+    stock.register_table("t", mem.clone())?;
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&pool))
+        .with_disk_manager_builder(
+            DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
+        )
+        .build_arc()?;
+    let mut cfg = SessionConfig::new()
+        .with_target_partitions(2)
+        .with_batch_size(1024);
+    cfg.options_mut().execution.morsel_mode = datafusion::config::MorselMode::Required;
+    let state = SessionStateBuilder::new_with_default_features()
+        .with_config(cfg)
+        .with_runtime_env(runtime)
+        .with_query_planner(Arc::new(MorselQueryPlanner::new(
+            NonZeroUsize::new(2).unwrap(),
+        )))
+        .build();
+    let native = SessionContext::new_with_state(state);
+    native.register_table("t", mem.clone())?;
+
+    let cases: &[(&str, bool)] = &[
+        // Non-null (Int64, Int32) -> PackedMultiInt: must NOT store hashes
+        (
+            "SELECT a_nn, b_nn, SUM(v) FROM t GROUP BY a_nn, b_nn",
+            false,
+        ),
+        // Nullable (Int64, Int32) -> optimistic PackedMultiInt: must NOT store hashes
+        (
+            "SELECT a_null, b_null, SUM(v) FROM t GROUP BY a_null, b_null",
+            false,
+        ),
+        // Inline (Utf8View, Utf8View) -> TwoUtf8View: must NOT store hashes
+        (
+            "SELECT s1_inline, s2_inline, SUM(v) FROM t GROUP BY s1_inline, s2_inline",
+            false,
+        ),
+        // Single Utf8View -> GroupValuesBytesView: MUST store hashes
+        ("SELECT url, SUM(v) FROM t GROUP BY url", true),
+        // Multi-column (Utf8View, Int64) -> GroupValuesColumn: MUST store hashes
+        ("SELECT url, a_nn, SUM(v) FROM t GROUP BY url, a_nn", true),
+    ];
+
+    for &(sql, expect_hashed_chunks) in cases {
+        let expected = sorted_rows(&stock.sql(sql).await?.collect().await?)?;
+        let plan = physical(&native, sql).await?;
+        assert_eq!(plan.name(), "MorselExec", "{sql}");
+        let actual = collect(Arc::clone(&plan), native.task_ctx()).await?;
+        assert_eq!(sorted_rows(&actual)?, expected, "{sql}");
+        assert!(
+            metric(plan.as_ref(), "preagg_reused_flushes") >= 1,
+            "{sql}: expected radix flushes to occur"
+        );
+        let hashed_chunks = metric(plan.as_ref(), "radix_hashed_chunks");
+        if expect_hashed_chunks {
+            assert!(
+                hashed_chunks >= 1,
+                "{sql}: expected radix chunks to store precomputed hashes, got {hashed_chunks}"
+            );
+        } else {
+            assert_eq!(
+                hashed_chunks, 0,
+                "{sql}: expected radix chunks to skip storing unused hashes, got {hashed_chunks}"
+            );
+        }
+        assert_eq!(pool.reserved(), 0, "{sql}: leaked memory");
+    }
+
+    // Also exercise SharedRadixAggState (`uses_precomputed_hashes`) and DISTINCT
+    // parity on non-null (Int64, Int32) and Utf8View under a tight non-spilling pool.
+    let tight_pool: Arc<dyn MemoryPool> =
+        Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
+    let tight_rt = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&tight_pool))
+        .with_disk_manager_builder(
+            DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
+        )
+        .build_arc()?;
+    let mut tight_cfg = SessionConfig::new()
+        .with_target_partitions(2)
+        .with_batch_size(1024);
+    tight_cfg.options_mut().execution.morsel_mode =
+        datafusion::config::MorselMode::Required;
+    let tight_state = SessionStateBuilder::new_with_default_features()
+        .with_config(tight_cfg)
+        .with_runtime_env(tight_rt)
+        .with_query_planner(Arc::new(MorselQueryPlanner::new(
+            NonZeroUsize::new(2).unwrap(),
+        )))
+        .build();
+    let tight_native = SessionContext::new_with_state(tight_state);
+    tight_native.register_table("t", mem)?;
+
+    for sql in [
+        "SELECT a_nn, b_nn, SUM(v) FROM t GROUP BY a_nn, b_nn",
+        "SELECT DISTINCT a_nn, b_nn FROM t",
+        "SELECT DISTINCT url FROM t",
+    ] {
+        let expected = sorted_rows(&stock.sql(sql).await?.collect().await?)?;
+        let plan = physical(&tight_native, sql).await?;
+        assert_eq!(plan.name(), "MorselExec", "tight: {sql}");
+        let actual = collect(plan, tight_native.task_ctx()).await?;
+        assert_eq!(sorted_rows(&actual)?, expected, "tight: {sql}");
+        assert_eq!(tight_pool.reserved(), 0, "tight leaked memory: {sql}");
+    }
+
+    Ok(())
+}
