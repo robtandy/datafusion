@@ -244,6 +244,18 @@ where
         self.values.shrink_to(num_rows);
         self.map.clear();
         self.map.shrink_to(num_rows, |_| 0); // hasher does not matter since the map is cleared
+        self.null_group = None;
+    }
+
+    fn clear_keeping_capacity(&mut self) {
+        self.values.clear();
+        self.map.clear();
+        self.null_group = None;
+    }
+
+    fn reserve(&mut self, additional: usize) {
+        self.map.reserve(additional, |(_, hash)| *hash);
+        let _ = self.values.try_reserve(additional);
     }
 }
 

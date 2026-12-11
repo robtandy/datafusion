@@ -4,7 +4,7 @@
 
 use std::fmt;
 use std::hash::Hash;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use arrow::array::types::{
@@ -59,7 +59,9 @@ use datafusion_physical_expr::{
     GroupsAccumulatorAdapter, PhysicalExpr, create_physical_expr,
 };
 use datafusion_physical_plan::aggregates::PhysicalGroupBy;
-use datafusion_physical_plan::aggregates::group_values::{GroupValues, new_group_values};
+use datafusion_physical_plan::aggregates::group_values::{
+    GroupValues, PackedMultiIntGroupValues, new_group_values, new_group_values_unpacked,
+};
 use datafusion_physical_plan::aggregates::order::GroupOrdering as GroupClustering;
 use datafusion_physical_plan::execution_plan::apply_expression_roots;
 use datafusion_session::Session;
@@ -77,10 +79,12 @@ use super::metrics::{self, RunMetrics};
 #[cfg(feature = "parquet")]
 use super::parquet::{FrozenGroupFilterBinding, ReadyReaders};
 use super::radix_agg::{
-    NULL_GROUP_HASH, PREAGG_FLUSH_BYTES, PREAGG_FLUSH_GROUPS, PushPartialOutcome,
-    RADIX_TRANSITION_GROUPS, RadixFinalizeConfig, RadixGroupMerger, RadixPartitionStore,
-    ResultOpsRef, SharedRadixAggState, SharedRadixWorkerTicket, emit_finalized_batch,
+    DIRECT_SCATTER_REPROBE_ROWS, MIN_DIRECT_SCATTER_ROWS, NULL_GROUP_HASH,
+    PREAGG_FLUSH_BYTES, PREAGG_FLUSH_GROUPS, PushPartialOutcome, RADIX_TRANSITION_GROUPS,
+    RadixFinalizeConfig, RadixGroupMerger, RadixPartitionStore, ResultOpsRef,
+    SharedRadixAggState, SharedRadixWorkerTicket, emit_finalized_batch,
     finalize_and_emit_radix, has_float_group_type, hash_group_columns,
+    is_low_dedup_ratio,
 };
 use super::sort::gc_view_batch;
 use super::spill::SpillContext;
@@ -998,6 +1002,36 @@ struct PhysAggSpec {
     args: Vec<Arc<dyn PhysicalExpr>>,
     rebound_args: Vec<Arc<dyn PhysicalExpr>>,
     state_types: Vec<DataType>,
+}
+
+impl PhysAggSpec {
+    /// Returns `true` if raw input rows can be converted directly into
+    /// `partial_schema`-compatible state columns without running the worker-local
+    /// pre-aggregation hash table.
+    fn supports_raw_partial_batch(&self) -> bool {
+        match &self.kind {
+            PhysAggKind::CountStar
+            | PhysAggKind::CountCol { .. }
+            | PhysAggKind::SumDecimal128 { .. }
+            | PhysAggKind::SumInt64 { .. }
+            | PhysAggKind::SumFloat64 { .. } => true,
+            PhysAggKind::Generic { aggr, .. } => {
+                if !aggr.groups_accumulator_supported()
+                    || aggr.is_distinct()
+                    || aggr.ignore_nulls()
+                    || !aggr.order_bys().is_empty()
+                {
+                    return false;
+                }
+                let inner = aggr.fun().inner();
+                inner.is::<Min>()
+                    || inner.is::<Max>()
+                    || inner.is::<Avg>()
+                    || inner.is::<Sum>()
+                    || inner.is::<Count>()
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -2298,6 +2332,12 @@ impl AggregateSink {
                         .as_ref()
                         .expect("grouped partial schema"),
                 );
+                let can_raw_bypass = self.grouping_sets.is_none()
+                    && self
+                        .plan
+                        .phys_aggrs
+                        .iter()
+                        .all(PhysAggSpec::supports_raw_partial_batch);
                 Ok(AggregateState::Grouped(GroupedState {
                     group_values,
                     group_schema: Arc::clone(group_schema),
@@ -2318,6 +2358,12 @@ impl AggregateSink {
                     shared_radix: grouped_shared,
                     worker_id,
                     spill,
+                    can_raw_bypass,
+                    rows_since_flush: 0,
+                    direct_scatter: false,
+                    direct_scatter_rows: 0,
+                    total_direct_scatter_rows: 0,
+                    preagg_reused_flushes: 0,
                     hash_buf: Vec::new(),
                     reservation,
                 }))
@@ -2401,6 +2447,12 @@ impl AggregateSink {
             shared_radix: None,
             worker_id: 0,
             spill,
+            can_raw_bypass: false,
+            rows_since_flush: 0,
+            direct_scatter: false,
+            direct_scatter_rows: 0,
+            total_direct_scatter_rows: 0,
+            preagg_reused_flushes: 0,
             hash_buf: Vec::new(),
             reservation,
         })
@@ -2416,6 +2468,8 @@ impl AggregateSink {
             has_float_keys: self.has_float_keys,
             direct_grouped: self.direct_grouped.as_deref().cloned(),
             state: combined,
+            presized_partitions: Arc::new(AtomicUsize::new(0)),
+            presized_groups: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -4376,6 +4430,160 @@ impl FastGroupsAccumulator {
         Ok(())
     }
 
+    fn convert_raw_to_state(
+        &self,
+        batch: &RecordBatch,
+        rebound: bool,
+        args: &mut [ArgEvaluator],
+        ones_col: Option<&ArrayRef>,
+        out: &mut Vec<ArrayRef>,
+    ) -> Result<()> {
+        let n = batch.num_rows();
+        match self {
+            Self::CountStar { .. } => {
+                if let Some(ones) = ones_col {
+                    out.push(Arc::clone(ones));
+                } else {
+                    out.push(Arc::new(Int64Array::from_value(1, n)));
+                }
+            }
+            Self::CountCol {
+                direct_col,
+                rebound_direct_col,
+                ..
+            } => {
+                let col_idx = if rebound {
+                    *rebound_direct_col
+                } else {
+                    *direct_col
+                };
+                let evaluated;
+                let arr: &ArrayRef = if let Some(c) = col_idx {
+                    batch.column(c)
+                } else {
+                    evaluated = args[0].evaluate(batch)?;
+                    &evaluated
+                };
+                if matches!(arr.data_type(), DataType::Null) {
+                    out.push(Arc::new(Int64Array::from_value(0, n)));
+                } else if array_has_no_nulls_fast(arr) {
+                    if let Some(ones) = ones_col {
+                        out.push(Arc::clone(ones));
+                    } else {
+                        out.push(Arc::new(Int64Array::from_value(1, n)));
+                    }
+                } else if let Some(nulls) = arr.logical_nulls() {
+                    if nulls.null_count() == 0 {
+                        if let Some(ones) = ones_col {
+                            out.push(Arc::clone(ones));
+                        } else {
+                            out.push(Arc::new(Int64Array::from_value(1, n)));
+                        }
+                    } else {
+                        let counts: Vec<i64> =
+                            (0..n).map(|i| i64::from(nulls.is_valid(i))).collect();
+                        out.push(Arc::new(Int64Array::from(counts)));
+                    }
+                } else if let Some(ones) = ones_col {
+                    out.push(Arc::clone(ones));
+                } else {
+                    out.push(Arc::new(Int64Array::from_value(1, n)));
+                }
+            }
+            Self::SumDecimal128 {
+                data_type,
+                fast_input,
+                rebound_fast_input,
+                ..
+            } => {
+                let fi = if rebound {
+                    *rebound_fast_input
+                } else {
+                    *fast_input
+                };
+                let arr = if let Some(fi) = fi {
+                    fi.eval_to_array(batch, data_type)?
+                } else {
+                    let raw = args[0].evaluate(batch)?;
+                    if raw.data_type() == data_type {
+                        raw
+                    } else {
+                        let dec = raw
+                            .as_any()
+                            .downcast_ref::<Decimal128Array>()
+                            .ok_or_else(|| {
+                                datafusion_common::internal_datafusion_err!(
+                                    "Expected Decimal128 array for SUM"
+                                )
+                            })?;
+                        Arc::new(dec.clone().with_data_type(data_type.clone()))
+                    }
+                };
+                out.push(arr);
+            }
+            Self::SumInt64 {
+                direct_col,
+                rebound_direct_col,
+                ..
+            } => {
+                let col = if rebound {
+                    *rebound_direct_col
+                } else {
+                    *direct_col
+                };
+                match col {
+                    Some((c, SumIntInputKind::Int32)) => {
+                        let arr = batch
+                            .column(c)
+                            .as_any()
+                            .downcast_ref::<Int32Array>()
+                            .ok_or_else(|| {
+                            datafusion_common::internal_datafusion_err!(
+                                "Expected Int32 column at {c}"
+                            )
+                        })?;
+                        let vals: Vec<i64> =
+                            arr.values().iter().map(|&v| v as i64).collect();
+                        out.push(Arc::new(Int64Array::new(
+                            vals.into(),
+                            arr.nulls().cloned(),
+                        )));
+                    }
+                    Some((c, SumIntInputKind::Int64)) => {
+                        out.push(Arc::clone(batch.column(c)));
+                    }
+                    None => {
+                        out.push(args[0].evaluate(batch)?);
+                    }
+                }
+            }
+            Self::SumFloat64 {
+                direct_col,
+                rebound_direct_col,
+                ..
+            } => {
+                let col = if rebound {
+                    *rebound_direct_col
+                } else {
+                    *direct_col
+                };
+                if let Some(c) = col {
+                    out.push(Arc::clone(batch.column(c)));
+                } else {
+                    out.push(args[0].evaluate(batch)?);
+                }
+            }
+            Self::Generic(acc) => {
+                let arrays = args
+                    .iter_mut()
+                    .map(|arg| arg.evaluate(batch))
+                    .collect::<Result<Vec<_>>>()?;
+                out.extend(acc.convert_to_state(&arrays, None)?);
+            }
+        }
+        Ok(())
+    }
+
     fn drain_fast_array(&mut self, cs_arr: Option<&Arc<Int64Array>>) -> Result<ArrayRef> {
         match self {
             Self::CountStar { counts } => {
@@ -4907,10 +5115,34 @@ impl InlineTwoUtf8ViewGroupValues {
             )
             .saturating_add(size_of_val(&self.cache))
     }
+
+    fn clear_keeping_capacity(&mut self) {
+        self.map.clear();
+        self.keys0.clear();
+        self.keys1.clear();
+        self.cache = [(0, 0, 0); TWO_UTF8VIEW_CACHE_SIZE];
+    }
+
+    fn clear_shrink(&mut self, num_rows: usize) {
+        self.map.clear();
+        self.map.shrink_to(num_rows);
+        self.keys0.clear();
+        self.keys0.shrink_to(num_rows);
+        self.keys1.clear();
+        self.keys1.shrink_to(num_rows);
+        self.cache = [(0, 0, 0); TWO_UTF8VIEW_CACHE_SIZE];
+    }
+
+    fn reserve(&mut self, additional: usize) {
+        self.map.reserve(additional);
+        let _ = self.keys0.try_reserve(additional);
+        let _ = self.keys1.try_reserve(additional);
+    }
 }
 
 enum FastGroupValues {
     TwoUtf8View(Box<InlineTwoUtf8ViewGroupValues>),
+    PackedMultiInt(Box<PackedMultiIntGroupValues>),
     Generic(Box<dyn GroupValues>),
 }
 
@@ -4924,6 +5156,13 @@ impl FastGroupValues {
                 InlineTwoUtf8ViewGroupValues::new(group_schema),
             )));
         }
+        if PackedMultiIntGroupValues::supported_types_ignoring_nullability(
+            group_schema.as_ref(),
+        ) {
+            return Ok(Self::PackedMultiInt(Box::new(
+                PackedMultiIntGroupValues::try_new_optimistic(group_schema)?,
+            )));
+        }
         Ok(Self::Generic(new_group_values(
             group_schema,
             &GroupClustering::None,
@@ -4933,6 +5172,7 @@ impl FastGroupValues {
     fn len(&self) -> usize {
         match self {
             Self::TwoUtf8View(gv) => gv.keys0.len(),
+            Self::PackedMultiInt(gv) => gv.len(),
             Self::Generic(gv) => gv.len(),
         }
     }
@@ -4944,7 +5184,32 @@ impl FastGroupValues {
     fn size(&self) -> usize {
         match self {
             Self::TwoUtf8View(gv) => gv.size(),
+            Self::PackedMultiInt(gv) => gv.size(),
             Self::Generic(gv) => gv.size(),
+        }
+    }
+
+    fn clear_keeping_capacity(&mut self) {
+        match self {
+            Self::TwoUtf8View(gv) => gv.clear_keeping_capacity(),
+            Self::PackedMultiInt(gv) => gv.clear_keeping_capacity(),
+            Self::Generic(gv) => gv.clear_keeping_capacity(),
+        }
+    }
+
+    fn clear_shrink(&mut self, num_rows: usize) {
+        match self {
+            Self::TwoUtf8View(gv) => gv.clear_shrink(num_rows),
+            Self::PackedMultiInt(gv) => gv.clear_shrink(num_rows),
+            Self::Generic(gv) => gv.clear_shrink(num_rows),
+        }
+    }
+
+    fn reserve(&mut self, additional: usize) {
+        match self {
+            Self::TwoUtf8View(gv) => gv.reserve(additional),
+            Self::PackedMultiInt(gv) => gv.reserve(additional),
+            Self::Generic(gv) => gv.reserve(additional),
         }
     }
 
@@ -4954,6 +5219,7 @@ impl FastGroupValues {
                 debug_assert!(matches!(emit_to, EmitTo::All));
                 gv.emit_inlined_arrays()
             }
+            Self::PackedMultiInt(gv) => gv.emit(emit_to),
             Self::Generic(gv) => gv.emit(emit_to),
         }
     }
@@ -5037,6 +5303,26 @@ impl FastGroupValues {
                 }
                 Ok(())
             }
+            Self::PackedMultiInt(gv) => {
+                if gv.try_intern_no_nulls(cols, groups)? {
+                    return Ok(());
+                }
+                // Runtime NULL encountered on a nullable multi-int schema:
+                // promote seamlessly to generic `GroupValues` while preserving
+                // all existing group IDs `0..K`, then re-intern this batch.
+                let mut generic = new_group_values_unpacked(
+                    Arc::clone(gv.schema()),
+                    &GroupClustering::None,
+                )?;
+                if !gv.is_empty() {
+                    let existing_cols = gv.emit(EmitTo::All)?;
+                    let mut tmp = Vec::new();
+                    generic.intern(&existing_cols, &mut tmp)?;
+                    debug_assert!(tmp.iter().enumerate().all(|(i, &g)| i == g));
+                }
+                *self = Self::Generic(generic);
+                self.intern(cols, groups)
+            }
             Self::Generic(gv) => gv.intern(cols, groups),
         }
     }
@@ -5062,6 +5348,12 @@ pub(super) struct GroupedState {
     shared_radix: Option<Arc<SharedRadixAggState<GroupedRadixMerger>>>,
     worker_id: usize,
     spill: Option<SpillContext>,
+    can_raw_bypass: bool,
+    rows_since_flush: usize,
+    direct_scatter: bool,
+    direct_scatter_rows: usize,
+    total_direct_scatter_rows: usize,
+    preagg_reused_flushes: usize,
     hash_buf: Vec<u64>,
     reservation: MemoryReservation,
 }
@@ -5126,13 +5418,16 @@ impl GroupedState {
             self.radix_ticket = None;
             return Ok(());
         };
-        let Some(shared) = &self.shared_radix else {
+        let Some(shared) = self.shared_radix.clone() else {
             self.radix = Some(store);
             return Ok(());
         };
         // Drop ticket before draining so sibling workers never wait on a worker
         // that is already actively draining its mem_chunks.
         self.radix_ticket = None;
+        if self.group_values.is_empty() {
+            self.release_preagg_reservation();
+        }
         shared.drain_radix_store(
             store,
             self.table_tracked_bytes,
@@ -5142,10 +5437,21 @@ impl GroupedState {
         )
     }
 
+    fn release_preagg_reservation(&mut self) {
+        self.group_values.clear_shrink(0);
+        self.group_indices = Vec::new();
+        if self.table_tracked_bytes > 0 {
+            self.reservation.shrink(self.table_tracked_bytes);
+            self.table_tracked_bytes = 0;
+        }
+    }
+
     fn activate_and_flush_to_shared_radix(
         &mut self,
         tx: &mpsc::Sender<RecordBatch>,
     ) -> Result<()> {
+        self.direct_scatter = false;
+        self.direct_scatter_rows = 0;
         let Some(shared) = self.shared_radix.clone() else {
             return Err(DataFusionError::ResourcesExhausted(
                 "GroupedAggregate spilling is disabled".into(),
@@ -5158,7 +5464,6 @@ impl GroupedState {
         // is freed before draining `self.radix` and pushing into `shared`.
         let pending = if !self.group_values.is_empty() {
             let group_arrays = self.group_values.emit(EmitTo::All)?;
-            self.group_values = FastGroupValues::new(Arc::clone(&self.group_schema))?;
             hash_group_columns(&group_arrays, self.has_float_keys, &mut self.hash_buf)?;
             let mut cols = group_arrays;
             for states in
@@ -5167,13 +5472,10 @@ impl GroupedState {
                 cols.extend(states);
             }
             let batch = RecordBatch::try_new(Arc::clone(&self.partial_schema), cols)?;
-            self.group_indices = Vec::new();
-            if self.table_tracked_bytes > 0 {
-                self.reservation.shrink(self.table_tracked_bytes);
-                self.table_tracked_bytes = 0;
-            }
+            self.release_preagg_reservation();
             Some(batch)
         } else {
+            self.release_preagg_reservation();
             None
         };
 
@@ -5201,10 +5503,25 @@ impl GroupedState {
             return Ok(());
         }
         let group_arrays = self.group_values.emit(EmitTo::All)?;
-        // Reset `group_values` cleanly after `EmitTo::All`: `GroupValuesColumn`
-        // (multi-column GROUP BY) replaces its value vectors without clearing
-        // its internal hash table unless rebuilt/cleared.
-        self.group_values = FastGroupValues::new(Arc::clone(&self.group_schema))?;
+        // Clear `group_values` while preserving the hash table allocation across
+        // 16K-group flushes when headroom permits (capping only if a single huge
+        // batch pushed empty capacity past half the byte flush threshold, or
+        // releasing when approaching non-spilling shared-radix pressure).
+        self.group_values.clear_keeping_capacity();
+        let retained_bytes = self.group_values.size();
+        let keep_cap = self
+            .shared_radix
+            .as_ref()
+            .is_none_or(|s| s.allow_keep_preagg_capacity(retained_bytes));
+        if !keep_cap {
+            self.group_values.clear_shrink(0);
+            self.group_indices = Vec::new();
+        } else {
+            self.preagg_reused_flushes = self.preagg_reused_flushes.saturating_add(1);
+            if retained_bytes >= PREAGG_FLUSH_BYTES / 2 {
+                self.group_values.clear_shrink(PREAGG_FLUSH_GROUPS);
+            }
+        }
         hash_group_columns(&group_arrays, self.has_float_keys, &mut self.hash_buf)?;
         let mut cols = group_arrays;
         for states in
@@ -5239,6 +5556,8 @@ impl GroupedState {
                 Ok(())
             }
             PushPartialOutcome::NeedsSharedRadix { permuted, ranges } => {
+                self.direct_scatter = false;
+                self.direct_scatter_rows = 0;
                 let shared = Arc::clone(
                     self.shared_radix
                         .as_ref()
@@ -5246,16 +5565,128 @@ impl GroupedState {
                 );
                 self.radix_ticket = None;
                 shared.activate();
-                self.group_indices = Vec::new();
-                if self.table_tracked_bytes > 0 {
-                    self.reservation.shrink(self.table_tracked_bytes);
-                    self.table_tracked_bytes = 0;
-                }
+                self.release_preagg_reservation();
                 if let Some(store) = self.radix.take() {
                     shared.drain_radix_store(
                         store,
                         0,
                         &self.reservation,
+                        self.worker_id,
+                        tx,
+                    )?;
+                }
+                shared.push_permuted_batch(permuted, &ranges, self.worker_id, tx)
+            }
+        }
+    }
+
+    fn direct_scatter_raw_batch(
+        &mut self,
+        batch: &RecordBatch,
+        rebound: bool,
+        group_arrays: Vec<ArrayRef>,
+        tx: &mpsc::Sender<RecordBatch>,
+    ) -> Result<()> {
+        let num_rows = batch.num_rows();
+        hash_group_columns(&group_arrays, self.has_float_keys, &mut self.hash_buf)?;
+
+        let mut cols = Vec::with_capacity(self.partial_schema.fields().len());
+        cols.extend(group_arrays);
+
+        let needs_ones = self.count_star_idx.is_some()
+            || self
+                .accumulators
+                .iter()
+                .any(|a| matches!(a, FastGroupsAccumulator::CountCol { .. }));
+        let ones_col: Option<ArrayRef> =
+            needs_ones.then(|| Arc::new(Int64Array::from_value(1, num_rows)) as ArrayRef);
+
+        let args_iter = if rebound {
+            &mut self.rebound_aggr_args
+        } else {
+            &mut self.aggr_args
+        };
+        for (acc, args) in self.accumulators.iter().zip(args_iter.iter_mut()) {
+            acc.convert_raw_to_state(batch, rebound, args, ones_col.as_ref(), &mut cols)?;
+        }
+        let partial = RecordBatch::try_new(Arc::clone(&self.partial_schema), cols)?;
+
+        let shared = self.shared_radix.as_ref();
+        let radix = self
+            .radix
+            .get_or_insert_with(RadixPartitionStore::new_default);
+        match radix.push_partial_batch_with_fallback(
+            partial,
+            &self.hash_buf,
+            self.table_tracked_bytes,
+            &self.reservation,
+            self.spill.as_ref(),
+            shared.is_some(),
+            |incoming| shared.is_some_and(|s| s.should_activate_for_pressure(incoming)),
+            || shared.is_some_and(|s| s.is_activated()),
+            tx,
+        )? {
+            PushPartialOutcome::Stored => {
+                if let Some(shared) = &self.shared_radix
+                    && self.radix_ticket.is_none()
+                {
+                    self.radix_ticket = Some(shared.register_radix_worker());
+                }
+                self.direct_scatter_rows =
+                    self.direct_scatter_rows.saturating_add(num_rows);
+                self.total_direct_scatter_rows =
+                    self.total_direct_scatter_rows.saturating_add(num_rows);
+                if self.direct_scatter_rows >= DIRECT_SCATTER_REPROBE_ROWS {
+                    self.direct_scatter = false;
+                    self.direct_scatter_rows = 0;
+                }
+                Ok(())
+            }
+            PushPartialOutcome::NeedsSharedRadix { permuted, ranges } => {
+                self.direct_scatter = false;
+                self.direct_scatter_rows = 0;
+                let shared = Arc::clone(
+                    self.shared_radix
+                        .as_ref()
+                        .expect("NeedsSharedRadix requires shared_radix"),
+                );
+                self.radix_ticket = None;
+                shared.activate();
+                let pending = if !self.group_values.is_empty() {
+                    let existing_keys = self.group_values.emit(EmitTo::All)?;
+                    hash_group_columns(
+                        &existing_keys,
+                        self.has_float_keys,
+                        &mut self.hash_buf,
+                    )?;
+                    let mut p_cols = existing_keys;
+                    for states in drain_fast_groups_state(
+                        &mut self.accumulators,
+                        self.count_star_idx,
+                    )? {
+                        p_cols.extend(states);
+                    }
+                    let p_batch =
+                        RecordBatch::try_new(Arc::clone(&self.partial_schema), p_cols)?;
+                    self.release_preagg_reservation();
+                    Some(p_batch)
+                } else {
+                    self.release_preagg_reservation();
+                    None
+                };
+                if let Some(store) = self.radix.take() {
+                    shared.drain_radix_store(
+                        store,
+                        0,
+                        &self.reservation,
+                        self.worker_id,
+                        tx,
+                    )?;
+                }
+                if let Some(p_batch) = pending {
+                    shared.push_partial_batch(
+                        p_batch,
+                        &self.hash_buf,
                         self.worker_id,
                         tx,
                     )?;
@@ -5272,9 +5703,13 @@ impl GroupedState {
             ));
         };
         spill_ctx.mark_spilled();
+        self.rows_since_flush = 0;
         if !self.group_values.is_empty() {
             self.flush_to_radix(tx)?;
         }
+        self.group_values.clear_shrink(0);
+        self.group_indices = Vec::new();
+        self.sync_reservation_unconditional();
         let radix = self
             .radix
             .get_or_insert_with(RadixPartitionStore::new_default);
@@ -5289,14 +5724,26 @@ impl GroupedState {
 
     fn maybe_flush_preagg(&mut self, tx: &mpsc::Sender<RecordBatch>) -> Result<()> {
         let len = self.group_values.len();
-        let in_radix = self.radix.is_some() || self.is_shared_radix_active();
-        let should_flush = if in_radix {
+        let had_radix = self.radix.is_some() || self.is_shared_radix_active();
+        let should_flush = if had_radix {
             len >= PREAGG_FLUSH_GROUPS || self.table_tracked_bytes >= PREAGG_FLUSH_BYTES
         } else {
             len >= RADIX_TRANSITION_GROUPS
         };
         if should_flush {
+            let rows = self.rows_since_flush.max(1);
+            let enable_direct = self.can_raw_bypass
+                && self.shared_radix.is_none()
+                && had_radix
+                && is_low_dedup_ratio(len, rows);
+            self.rows_since_flush = 0;
             self.flush_to_radix(tx)?;
+            if enable_direct {
+                self.direct_scatter = true;
+                self.direct_scatter_rows = 0;
+                // Release idle pre-agg hash table capacity while bypassing it.
+                self.release_preagg_reservation();
+            }
         }
         Ok(())
     }
@@ -5580,6 +6027,13 @@ impl GroupedState {
 
         let group_arrays = self.eval_group_exprs(&batch, rebound)?;
 
+        if self.direct_scatter
+            && !self.is_shared_radix_active()
+            && num_rows >= MIN_DIRECT_SCATTER_ROWS
+        {
+            return self.direct_scatter_raw_batch(&batch, rebound, group_arrays, tx);
+        }
+
         // If spilling is enabled and we already hold groups, pre-check whether
         // this batch might exceed the pool; flush consistent state first so we
         // stay well within budget.
@@ -5591,11 +6045,13 @@ impl GroupedState {
         } else if self.is_shared_radix_active() && self.table_tracked_bytes >= 64 * 1024 {
             let est = self.estimate_batch_delta(num_rows, &group_arrays);
             if !self.check_batch_headroom(est) {
+                self.rows_since_flush = 0;
                 self.flush_to_radix(tx)?;
             }
         }
 
         self.ingest_dense_with_group_arrays(&batch, rebound, &group_arrays)?;
+        self.rows_since_flush = self.rows_since_flush.saturating_add(num_rows);
         if let Err(err) = self.update_reservation() {
             if matches!(err, DataFusionError::ResourcesExhausted(_)) {
                 if self.spill.is_some() {
@@ -5605,6 +6061,7 @@ impl GroupedState {
                     self.spill_on_oom(tx)?;
                     return Ok(());
                 } else if self.shared_radix.is_some() {
+                    self.rows_since_flush = 0;
                     self.activate_and_flush_to_shared_radix(tx)?;
                     return Ok(());
                 }
@@ -5619,6 +6076,12 @@ impl GroupedState {
         mut other: Self,
         tx: &mpsc::Sender<RecordBatch>,
     ) -> Result<bool> {
+        self.total_direct_scatter_rows = self
+            .total_direct_scatter_rows
+            .saturating_add(other.total_direct_scatter_rows);
+        self.preagg_reused_flushes = self
+            .preagg_reused_flushes
+            .saturating_add(other.preagg_reused_flushes);
         if self.radix.is_some()
             || other.radix.is_some()
             || self.is_shared_radix_active()
@@ -5639,6 +6102,10 @@ impl GroupedState {
             if tx.is_closed() {
                 return Ok(false);
             }
+            // Coordinator never inserts into pre-agg again once in radix mode:
+            // release both sides' idle pre-agg capacities immediately.
+            self.release_preagg_reservation();
+            other.release_preagg_reservation();
             if self.is_shared_radix_active() {
                 self.drain_radix_to_shared(tx)?;
                 other.drain_radix_to_shared(tx)?;
@@ -7421,18 +7888,71 @@ impl<T: ArrowPrimitiveType> DirectIntGroupMap<T>
 where
     T::Native: Eq + Hash + IntKeyHash,
 {
-    fn new(spec: &DirectGroupedSpec, reservation: MemoryReservation) -> Self {
-        Self {
+    fn new_with_capacity(
+        spec: &DirectGroupedSpec,
+        reservation: MemoryReservation,
+        estimated_groups: usize,
+    ) -> (Self, bool) {
+        if estimated_groups == 0 {
+            return (
+                Self {
+                    key_index: spec.key_index,
+                    map: HashMap::new(),
+                    null_gid: None,
+                    keys: Vec::new(),
+                    aggs: spec.aggs.iter().map(DirectAggState::from_spec).collect(),
+                    output_plan: spec.output_plan.clone(),
+                    count_star_idx: spec.count_star_idx,
+                    group_indices: Vec::new(),
+                    table_tracked_bytes: 0,
+                    reservation,
+                },
+                false,
+            );
+        }
+        let est_bytes = estimated_groups
+            .next_power_of_two()
+            .saturating_mul(size_of::<(T::Native, usize)>().saturating_add(2))
+            .saturating_add(
+                estimated_groups.saturating_mul(size_of::<Option<T::Native>>()),
+            );
+        if reservation.try_grow(est_bytes).is_err() {
+            return Self::new_with_capacity(spec, reservation, 0);
+        }
+        reservation.shrink(est_bytes);
+        let map = HashMap::with_capacity(estimated_groups);
+        let keys = Vec::with_capacity(estimated_groups);
+        let mut s = Self {
             key_index: spec.key_index,
-            map: HashMap::new(),
+            map,
             null_gid: None,
-            keys: Vec::new(),
+            keys,
             aggs: spec.aggs.iter().map(DirectAggState::from_spec).collect(),
             output_plan: spec.output_plan.clone(),
             count_star_idx: spec.count_star_idx,
             group_indices: Vec::new(),
             table_tracked_bytes: 0,
             reservation,
+        };
+        let presized = if s.update_reservation().is_err() {
+            s.map = HashMap::new();
+            s.keys = Vec::new();
+            s.table_tracked_bytes = 0;
+            false
+        } else {
+            s.map.capacity() >= estimated_groups
+        };
+        (s, presized)
+    }
+
+    fn release_capacity(&mut self) {
+        self.map = HashMap::new();
+        self.keys = Vec::new();
+        self.null_gid = None;
+        self.group_indices = Vec::new();
+        if self.table_tracked_bytes > 0 {
+            self.reservation.shrink(self.table_tracked_bytes);
+            self.table_tracked_bytes = 0;
         }
     }
 
@@ -7479,15 +7999,16 @@ where
         self.table_tracked_bytes = bytes;
     }
 
-    fn drain_to_partial_batch(
+    fn drain_to_partial_batch_inner(
         &mut self,
         partial_schema: &SchemaRef,
+        keep_capacity: bool,
     ) -> Result<(RecordBatch, Vec<u64>)> {
         let total = self.keys.len();
         let mut key_vals = Vec::with_capacity(total);
         let mut hashes = Vec::with_capacity(total);
         let mut key_nulls = NullBufferBuilder::new(total);
-        for key in std::mem::take(&mut self.keys) {
+        for key in self.keys.drain(..) {
             match key {
                 Some(k) => {
                     key_vals.push(k);
@@ -7501,9 +8022,18 @@ where
                 }
             }
         }
-        self.map = HashMap::new();
+        if keep_capacity {
+            self.map.clear();
+            if self.map.allocation_size() >= PREAGG_FLUSH_BYTES / 2 {
+                self.map.shrink_to(PREAGG_FLUSH_GROUPS);
+                self.keys.shrink_to(PREAGG_FLUSH_GROUPS);
+            }
+        } else {
+            self.map = HashMap::new();
+            self.keys = Vec::new();
+            self.group_indices = Vec::new();
+        }
         self.null_gid = None;
-        self.group_indices = Vec::new();
         let cs_arr: Option<Arc<Int64Array>> = if let Some(cs_idx) = self.count_star_idx {
             let DirectAggState::CountStar(c) = &mut self.aggs[cs_idx] else {
                 return internal_err!("Expected CountStar at count_star_idx");
@@ -7527,6 +8057,20 @@ where
         self.sync_reservation_unconditional();
         let batch = RecordBatch::try_new(Arc::clone(partial_schema), cols)?;
         Ok((batch, hashes))
+    }
+
+    fn drain_to_partial_batch(
+        &mut self,
+        partial_schema: &SchemaRef,
+    ) -> Result<(RecordBatch, Vec<u64>)> {
+        self.drain_to_partial_batch_inner(partial_schema, false)
+    }
+
+    fn drain_to_partial_batch_keeping_capacity(
+        &mut self,
+        partial_schema: &SchemaRef,
+    ) -> Result<(RecordBatch, Vec<u64>)> {
+        self.drain_to_partial_batch_inner(partial_schema, true)
     }
 
     fn merge_partial_batch(&mut self, batch: &RecordBatch) -> Result<()> {
@@ -7919,16 +8463,84 @@ macro_rules! dispatch_direct_kind {
 
 impl DirectGroupedKind {
     fn new(spec: &DirectGroupedSpec, reservation: MemoryReservation) -> Self {
+        Self::new_with_capacity(spec, reservation, 0).0
+    }
+
+    fn new_with_capacity(
+        spec: &DirectGroupedSpec,
+        reservation: MemoryReservation,
+        estimated_groups: usize,
+    ) -> (Self, bool) {
         match spec.key_type {
-            IntKeyType::Int8 => Self::Int8(DirectIntGroupMap::new(spec, reservation)),
-            IntKeyType::Int16 => Self::Int16(DirectIntGroupMap::new(spec, reservation)),
-            IntKeyType::Int32 => Self::Int32(DirectIntGroupMap::new(spec, reservation)),
-            IntKeyType::Int64 => Self::Int64(DirectIntGroupMap::new(spec, reservation)),
-            IntKeyType::UInt8 => Self::UInt8(DirectIntGroupMap::new(spec, reservation)),
-            IntKeyType::UInt16 => Self::UInt16(DirectIntGroupMap::new(spec, reservation)),
-            IntKeyType::UInt32 => Self::UInt32(DirectIntGroupMap::new(spec, reservation)),
-            IntKeyType::UInt64 => Self::UInt64(DirectIntGroupMap::new(spec, reservation)),
+            IntKeyType::Int8 => {
+                let (m, ok) = DirectIntGroupMap::new_with_capacity(
+                    spec,
+                    reservation,
+                    estimated_groups,
+                );
+                (Self::Int8(m), ok)
+            }
+            IntKeyType::Int16 => {
+                let (m, ok) = DirectIntGroupMap::new_with_capacity(
+                    spec,
+                    reservation,
+                    estimated_groups,
+                );
+                (Self::Int16(m), ok)
+            }
+            IntKeyType::Int32 => {
+                let (m, ok) = DirectIntGroupMap::new_with_capacity(
+                    spec,
+                    reservation,
+                    estimated_groups,
+                );
+                (Self::Int32(m), ok)
+            }
+            IntKeyType::Int64 => {
+                let (m, ok) = DirectIntGroupMap::new_with_capacity(
+                    spec,
+                    reservation,
+                    estimated_groups,
+                );
+                (Self::Int64(m), ok)
+            }
+            IntKeyType::UInt8 => {
+                let (m, ok) = DirectIntGroupMap::new_with_capacity(
+                    spec,
+                    reservation,
+                    estimated_groups,
+                );
+                (Self::UInt8(m), ok)
+            }
+            IntKeyType::UInt16 => {
+                let (m, ok) = DirectIntGroupMap::new_with_capacity(
+                    spec,
+                    reservation,
+                    estimated_groups,
+                );
+                (Self::UInt16(m), ok)
+            }
+            IntKeyType::UInt32 => {
+                let (m, ok) = DirectIntGroupMap::new_with_capacity(
+                    spec,
+                    reservation,
+                    estimated_groups,
+                );
+                (Self::UInt32(m), ok)
+            }
+            IntKeyType::UInt64 => {
+                let (m, ok) = DirectIntGroupMap::new_with_capacity(
+                    spec,
+                    reservation,
+                    estimated_groups,
+                );
+                (Self::UInt64(m), ok)
+            }
         }
+    }
+
+    fn release_capacity(&mut self) {
+        dispatch_direct_kind!(self, m => m.release_capacity())
     }
 
     fn len(&self) -> usize {
@@ -7960,6 +8572,13 @@ impl DirectGroupedKind {
         partial_schema: &SchemaRef,
     ) -> Result<(RecordBatch, Vec<u64>)> {
         dispatch_direct_kind!(self, m => m.drain_to_partial_batch(partial_schema))
+    }
+
+    fn drain_to_partial_batch_keeping_capacity(
+        &mut self,
+        partial_schema: &SchemaRef,
+    ) -> Result<(RecordBatch, Vec<u64>)> {
+        dispatch_direct_kind!(self, m => m.drain_to_partial_batch_keeping_capacity(partial_schema))
     }
 
     fn merge_partial_batch(&mut self, batch: &RecordBatch) -> Result<()> {
@@ -8003,6 +8622,9 @@ pub(super) struct DirectGroupedState {
     worker_id: usize,
     spill: Option<SpillContext>,
     direct_scatter: bool,
+    direct_scatter_rows: usize,
+    total_direct_scatter_rows: usize,
+    preagg_reused_flushes: usize,
     rows_since_flush: usize,
     hash_buf: Vec<u64>,
 }
@@ -8026,6 +8648,9 @@ impl DirectGroupedState {
             worker_id,
             spill,
             direct_scatter: false,
+            direct_scatter_rows: 0,
+            total_direct_scatter_rows: 0,
+            preagg_reused_flushes: 0,
             rows_since_flush: 0,
             hash_buf: Vec::new(),
         }
@@ -8047,11 +8672,14 @@ impl DirectGroupedState {
             self.radix_ticket = None;
             return Ok(());
         };
-        let Some(shared) = &self.shared_radix else {
+        let Some(shared) = self.shared_radix.clone() else {
             self.radix = Some(store);
             return Ok(());
         };
         self.radix_ticket = None;
+        if self.kind.is_empty() {
+            self.kind.release_capacity();
+        }
         let extra = self.kind.table_tracked_bytes();
         let res = self.kind.reservation();
         shared.drain_radix_store(store, extra, res, self.worker_id, tx)
@@ -8062,6 +8690,7 @@ impl DirectGroupedState {
         tx: &mpsc::Sender<RecordBatch>,
     ) -> Result<()> {
         self.direct_scatter = false;
+        self.direct_scatter_rows = 0;
         let Some(shared) = self.shared_radix.clone() else {
             return Err(DataFusionError::ResourcesExhausted(
                 "DirectGrouped spilling is disabled".into(),
@@ -8075,6 +8704,7 @@ impl DirectGroupedState {
         let pending = if !self.kind.is_empty() {
             Some(self.kind.drain_to_partial_batch(&self.partial_schema)?)
         } else {
+            self.kind.release_capacity();
             None
         };
 
@@ -8097,7 +8727,16 @@ impl DirectGroupedState {
         if self.kind.is_empty() {
             return Ok(());
         }
-        let (partial, hashes) = self.kind.drain_to_partial_batch(&self.partial_schema)?;
+        let keep_cap = self.shared_radix.as_ref().is_none_or(|s| {
+            s.allow_keep_preagg_capacity(self.kind.table_tracked_bytes())
+        });
+        let (partial, hashes) = if keep_cap {
+            self.preagg_reused_flushes = self.preagg_reused_flushes.saturating_add(1);
+            self.kind
+                .drain_to_partial_batch_keeping_capacity(&self.partial_schema)?
+        } else {
+            self.kind.drain_to_partial_batch(&self.partial_schema)?
+        };
         let shared = self.shared_radix.as_ref();
         let radix = self
             .radix
@@ -8125,6 +8764,7 @@ impl DirectGroupedState {
             }
             PushPartialOutcome::NeedsSharedRadix { permuted, ranges } => {
                 self.direct_scatter = false;
+                self.direct_scatter_rows = 0;
                 let shared = Arc::clone(
                     self.shared_radix
                         .as_ref()
@@ -8132,6 +8772,7 @@ impl DirectGroupedState {
                 );
                 self.radix_ticket = None;
                 shared.activate();
+                self.kind.release_capacity();
                 if let Some(store) = self.radix.take() {
                     let extra = self.kind.table_tracked_bytes();
                     let res = self.kind.reservation();
@@ -8149,9 +8790,11 @@ impl DirectGroupedState {
             ));
         };
         spill_ctx.mark_spilled();
+        self.rows_since_flush = 0;
         if !self.kind.is_empty() {
             self.flush_to_radix(tx)?;
         }
+        self.kind.release_capacity();
         let radix = self
             .radix
             .get_or_insert_with(RadixPartitionStore::new_default);
@@ -8177,9 +8820,10 @@ impl DirectGroupedState {
         // Skip scattering tiny filtered views (e.g. Q15's 3.7%-selectivity views)
         // which would otherwise fragment into tens of thousands of tiny 4-row slices.
         if self.direct_scatter
-            && !self.is_shared_radix_active()
-            && view.num_rows() >= 2048
+            && self.shared_radix.is_none()
+            && view.num_rows() >= MIN_DIRECT_SCATTER_ROWS
         {
+            let scattered_rows = view.num_rows();
             let partial =
                 build_direct_raw_partial_batch(view, &self.spec, &self.partial_schema)?;
             hash_int_key_array(
@@ -8187,56 +8831,29 @@ impl DirectGroupedState {
                 self.spec.key_type,
                 &mut self.hash_buf,
             )?;
-            let shared = self.shared_radix.as_ref();
             let radix = self
                 .radix
                 .get_or_insert_with(RadixPartitionStore::new_default);
             let extra = self.kind.table_tracked_bytes();
             let res = self.kind.reservation();
-            return match radix.push_partial_batch_with_fallback(
+            radix.push_partial_batch(
                 partial,
                 &self.hash_buf,
                 extra,
                 res,
                 self.spill.as_ref(),
-                shared.is_some(),
-                |incoming| {
-                    shared.is_some_and(|s| s.should_activate_for_pressure(incoming))
-                },
-                || shared.is_some_and(|s| s.is_activated()),
                 tx,
-            )? {
-                PushPartialOutcome::Stored => {
-                    if let Some(shared) = &self.shared_radix
-                        && self.radix_ticket.is_none()
-                    {
-                        self.radix_ticket = Some(shared.register_radix_worker());
-                    }
-                    Ok(())
-                }
-                PushPartialOutcome::NeedsSharedRadix { permuted, ranges } => {
-                    self.direct_scatter = false;
-                    let shared = Arc::clone(
-                        self.shared_radix
-                            .as_ref()
-                            .expect("NeedsSharedRadix requires shared_radix"),
-                    );
-                    self.radix_ticket = None;
-                    shared.activate();
-                    if let Some(store) = self.radix.take() {
-                        let extra = self.kind.table_tracked_bytes();
-                        let res = self.kind.reservation();
-                        shared.drain_radix_store(
-                            store,
-                            extra,
-                            res,
-                            self.worker_id,
-                            tx,
-                        )?;
-                    }
-                    shared.push_permuted_batch(permuted, &ranges, self.worker_id, tx)
-                }
-            };
+            )?;
+            self.direct_scatter_rows =
+                self.direct_scatter_rows.saturating_add(scattered_rows);
+            self.total_direct_scatter_rows = self
+                .total_direct_scatter_rows
+                .saturating_add(scattered_rows);
+            if self.direct_scatter_rows >= DIRECT_SCATTER_REPROBE_ROWS {
+                self.direct_scatter = false;
+                self.direct_scatter_rows = 0;
+            }
+            return Ok(());
         }
 
         // Pre-check memory before mutating `kind` when spilling is enabled and
@@ -8290,19 +8907,21 @@ impl DirectGroupedState {
         if should_flush {
             let rows = self.rows_since_flush.max(1);
             // Switch to direct radix scatter only after a full pre-aggregation
-            // flush (`had_radix`) shows <30% reduction; checking on the first
-            // 4096-group transition misclassifies medium-cardinality uniform
-            // keys (e.g. Q15's 50K suppliers over 1.1M rows). Keep L2 pre-agg
-            // enabled once lock-striped `shared_radix` is active to minimize
-            // lock acquisitions.
-            if !self.is_shared_radix_active()
+            // flush (`had_radix`) shows >= 75% unique ratio; checking on the
+            // first 4096-group transition misclassifies medium-cardinality
+            // uniform keys (e.g. Q15's 50K suppliers over 1.1M rows). Keep L2
+            // pre-agg enabled whenever bounded-memory `SharedRadixAggState` is
+            // attached (`self.shared_radix.is_some()`).
+            let enable_direct = self.shared_radix.is_none()
                 && had_radix
-                && groups.saturating_mul(10) > rows.saturating_mul(7)
-            {
-                self.direct_scatter = true;
-            }
+                && is_low_dedup_ratio(groups, rows);
             self.rows_since_flush = 0;
             self.flush_to_radix(tx)?;
+            if enable_direct {
+                self.direct_scatter = true;
+                self.direct_scatter_rows = 0;
+                self.kind.release_capacity();
+            }
         }
         Ok(())
     }
@@ -8312,6 +8931,12 @@ impl DirectGroupedState {
         mut other: Self,
         tx: &mpsc::Sender<RecordBatch>,
     ) -> Result<bool> {
+        self.total_direct_scatter_rows = self
+            .total_direct_scatter_rows
+            .saturating_add(other.total_direct_scatter_rows);
+        self.preagg_reused_flushes = self
+            .preagg_reused_flushes
+            .saturating_add(other.preagg_reused_flushes);
         if self.radix.is_some()
             || other.radix.is_some()
             || self.is_shared_radix_active()
@@ -8323,6 +8948,8 @@ impl DirectGroupedState {
             if tx.is_closed() {
                 return Ok(false);
             }
+            self.kind.release_capacity();
+            other.kind.release_capacity();
             if self.is_shared_radix_active() {
                 self.drain_radix_to_shared(tx)?;
                 other.drain_radix_to_shared(tx)?;
@@ -8376,7 +9003,7 @@ impl DirectGroupedState {
 }
 
 struct GroupedPartitionTable {
-    group_values: Box<dyn GroupValues>,
+    group_values: FastGroupValues,
     accumulators: Vec<FastGroupsAccumulator>,
     group_indices: Vec<usize>,
     reservation: MemoryReservation,
@@ -8419,20 +9046,43 @@ impl RadixGroupMerger for GroupedRadixMerger {
     }
 
     fn new_table(&self, reservation: MemoryReservation) -> Result<Self::Table> {
-        let group_values =
-            new_group_values(Arc::clone(&self.group_schema), &GroupClustering::None)?;
+        Ok(self.new_table_with_capacity(reservation, 0)?.0)
+    }
+
+    fn new_table_with_capacity(
+        &self,
+        reservation: MemoryReservation,
+        estimated_groups: usize,
+    ) -> Result<(Self::Table, bool)> {
+        let group_values = FastGroupValues::new(Arc::clone(&self.group_schema))?;
         let accumulators = self
             .plan
             .phys_aggrs
             .iter()
             .map(FastGroupsAccumulator::from_spec)
             .collect::<Result<Vec<_>>>()?;
-        Ok(GroupedPartitionTable {
+        let mut table = GroupedPartitionTable {
             group_values,
             accumulators,
             group_indices: Vec::new(),
             reservation,
-        })
+        };
+        let mut presized = false;
+        if estimated_groups > 0 {
+            let est_bytes = estimated_groups.next_power_of_two().saturating_mul(32);
+            if table.reservation.try_grow(est_bytes).is_ok() {
+                table.reservation.shrink(est_bytes);
+                table.group_values.reserve(estimated_groups);
+                let bytes = table.tracked_bytes();
+                if table.reservation.try_resize(bytes).is_err() {
+                    table.group_values.clear_shrink(0);
+                    table.reservation.resize(0);
+                } else {
+                    presized = true;
+                }
+            }
+        }
+        Ok((table, presized))
     }
 
     fn merge_partial_batch(
@@ -8557,6 +9207,18 @@ impl RadixGroupMerger for DirectGroupedRadixMerger {
         Ok(DirectGroupedKind::new(&self.spec, reservation))
     }
 
+    fn new_table_with_capacity(
+        &self,
+        reservation: MemoryReservation,
+        estimated_groups: usize,
+    ) -> Result<(Self::Table, bool)> {
+        Ok(DirectGroupedKind::new_with_capacity(
+            &self.spec,
+            reservation,
+            estimated_groups,
+        ))
+    }
+
     fn merge_partial_batch(
         &self,
         table: &mut Self::Table,
@@ -8612,6 +9274,8 @@ pub(super) struct FinalizedAggregate {
     has_float_keys: bool,
     direct_grouped: Option<DirectGroupedSpec>,
     state: AggregateState,
+    presized_partitions: Arc<AtomicUsize>,
+    presized_groups: Arc<AtomicUsize>,
 }
 
 impl FinalizedAggregate {
@@ -8635,6 +9299,30 @@ impl FinalizedAggregate {
                 s.shared_radix.as_ref().map(|r| r.activated_flag())
             }
         }
+    }
+
+    pub(super) fn total_direct_scatter_rows(&self) -> usize {
+        match &self.state {
+            AggregateState::Ungrouped(_) => 0,
+            AggregateState::Grouped(s) => s.total_direct_scatter_rows,
+            AggregateState::DirectGrouped(s) => s.total_direct_scatter_rows,
+        }
+    }
+
+    pub(super) fn preagg_reused_flushes(&self) -> usize {
+        match &self.state {
+            AggregateState::Ungrouped(_) => 0,
+            AggregateState::Grouped(s) => s.preagg_reused_flushes,
+            AggregateState::DirectGrouped(s) => s.preagg_reused_flushes,
+        }
+    }
+
+    pub(super) fn presized_partitions_counter(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.presized_partitions)
+    }
+
+    pub(super) fn presized_groups_counter(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.presized_groups)
     }
 
     pub(super) async fn emit(
@@ -8674,6 +9362,7 @@ impl FinalizedAggregate {
                             )
                             .await;
                     }
+                    state.release_preagg_reservation();
                     let store = state.radix.take().expect("radix store");
                     let spill = state.spill.take();
                     let partial_schema = state.partial_schema;
@@ -8700,6 +9389,8 @@ impl FinalizedAggregate {
                             consumer_name: "MorselAggregateFinalize",
                             result_operators,
                             measurement,
+                            presized_partitions: Some(self.presized_partitions),
+                            presized_groups: Some(self.presized_groups),
                         },
                         tx,
                     )
@@ -8738,6 +9429,7 @@ impl FinalizedAggregate {
                             )
                             .await;
                     }
+                    state.kind.release_capacity();
                     let store = state.radix.take().expect("radix store");
                     let spill = state.spill.take();
                     let partial_schema = state.partial_schema;
@@ -8759,6 +9451,8 @@ impl FinalizedAggregate {
                             consumer_name: "MorselAggregateFinalize",
                             result_operators,
                             measurement,
+                            presized_partitions: Some(self.presized_partitions),
+                            presized_groups: Some(self.presized_groups),
                         },
                         tx,
                     )
@@ -8927,7 +9621,6 @@ impl LimitedDistinctSink {
             seed_released: AtomicBool::new(self.fetch == 0 || self.target() > 64),
             seed_notify: Notify::new(),
             global: Mutex::new(SharedDistinctGlobal {
-                schema: Arc::clone(&self.schema),
                 partial_schema: self.partial_schema(),
                 has_float_keys: has_float_group_type(&self.schema),
                 group_values,
@@ -9008,6 +9701,11 @@ impl LimitedDistinctSink {
             let mut global = shared.global.lock();
             if global.radix.is_some() {
                 global.flush_to_radix(&tx)?;
+                global.group_values.clear_shrink(0);
+                if global.table_tracked_bytes > 0 {
+                    global.reservation.shrink(global.table_tracked_bytes);
+                    global.table_tracked_bytes = 0;
+                }
                 let store = global.radix.take().expect("radix store");
                 let spill = global.spill.take();
                 let partial_schema = Arc::clone(&global.partial_schema);
@@ -9045,6 +9743,8 @@ impl LimitedDistinctSink {
                         consumer_name: "MorselLimitedDistinctFinalize",
                         result_operators: ResultOpsRef::Empty,
                         measurement: meas_clone,
+                        presized_partitions: None,
+                        presized_groups: None,
                     },
                     lim_tx,
                 )
@@ -9186,7 +9886,15 @@ impl RadixGroupMerger for DistinctRadixMerger {
     }
 
     fn new_table(&self, reservation: MemoryReservation) -> Result<Self::Table> {
-        Ok(DistinctPartitionTable {
+        Ok(self.new_table_with_capacity(reservation, 0)?.0)
+    }
+
+    fn new_table_with_capacity(
+        &self,
+        reservation: MemoryReservation,
+        estimated_groups: usize,
+    ) -> Result<(Self::Table, bool)> {
+        let mut table = DistinctPartitionTable {
             group_values: new_group_values(
                 Arc::clone(&self.schema),
                 &GroupClustering::None,
@@ -9194,7 +9902,23 @@ impl RadixGroupMerger for DistinctRadixMerger {
             scratch_ids: Vec::new(),
             tracked_bytes: 0,
             reservation,
-        })
+        };
+        let mut presized = false;
+        if estimated_groups > 0 {
+            let est_bytes = estimated_groups.next_power_of_two().saturating_mul(32);
+            if table.reservation.try_grow(est_bytes).is_ok() {
+                table.reservation.shrink(est_bytes);
+                table.group_values.reserve(estimated_groups);
+                if table.update_reservation().is_err() {
+                    table.group_values.clear_shrink(0);
+                    table.reservation.resize(0);
+                    table.tracked_bytes = 0;
+                } else {
+                    presized = true;
+                }
+            }
+        }
+        Ok((table, presized))
     }
 
     fn merge_partial_batch(
@@ -9264,7 +9988,6 @@ impl RadixGroupMerger for DistinctRadixMerger {
 }
 
 struct SharedDistinctGlobal {
-    schema: SchemaRef,
     partial_schema: SchemaRef,
     has_float_keys: bool,
     group_values: Box<dyn GroupValues>,
@@ -9312,20 +10035,20 @@ impl SharedDistinctGlobal {
             return Ok(());
         }
         let cols = self.group_values.emit(EmitTo::All)?;
-        self.group_values =
-            new_group_values(Arc::clone(&self.schema), &GroupClustering::None)?;
+        self.group_values.clear_keeping_capacity();
+        if self.group_values.size() >= PREAGG_FLUSH_BYTES / 2 {
+            self.group_values.clear_shrink(PREAGG_FLUSH_GROUPS);
+        }
         hash_group_columns(&cols, self.has_float_keys, &mut self.hash_buf)?;
         let batch = RecordBatch::try_new(Arc::clone(&self.partial_schema), cols)?;
-        let radix_bytes = self.radix.as_ref().map_or(0, |r| r.total_mem_bytes);
-        self.table_tracked_bytes = 0;
-        self.reservation.resize(radix_bytes);
+        self.sync_reservation();
         let radix = self
             .radix
             .get_or_insert_with(RadixPartitionStore::new_default);
         radix.push_partial_batch(
             batch,
             &self.hash_buf,
-            0,
+            self.table_tracked_bytes,
             &self.reservation,
             self.spill.as_ref(),
             tx,
@@ -9342,10 +10065,12 @@ impl SharedDistinctGlobal {
         if !self.group_values.is_empty() {
             self.flush_to_radix(tx)?;
         }
+        self.group_values.clear_shrink(0);
+        self.sync_reservation();
         let radix = self
             .radix
             .get_or_insert_with(RadixPartitionStore::new_default);
-        radix.spill_all_mem(0, &self.reservation, &spill_ctx, tx)
+        radix.spill_all_mem(self.table_tracked_bytes, &self.reservation, &spill_ctx, tx)
     }
 }
 
@@ -13005,6 +13730,12 @@ impl LimitedAggregateCombiner {
                     shared_radix: None,
                     worker_id: 0,
                     spill: None,
+                    can_raw_bypass: false,
+                    rows_since_flush: 0,
+                    direct_scatter: false,
+                    direct_scatter_rows: 0,
+                    total_direct_scatter_rows: 0,
+                    preagg_reused_flushes: 0,
                     hash_buf: Vec::new(),
                     reservation: dummy_res,
                 };
@@ -13118,6 +13849,7 @@ impl LimitedAggregateCombiner {
             let state_col_counts = self.state_col_counts;
             let has_float_keys = self.has_float_keys;
             self.unfrozen.flush_to_radix(&lim_tx)?;
+            self.unfrozen.release_preagg_reservation();
             let store = self.unfrozen.radix.take().expect("radix store");
             let spill = self.unfrozen.spill.take();
             let input_res = self.unfrozen.reservation;
@@ -13146,6 +13878,8 @@ impl LimitedAggregateCombiner {
                         consumer_name: "MorselLimitedAggregateFinalize",
                         result_operators: ResultOpsRef::Empty,
                         measurement: meas_clone,
+                        presized_partitions: None,
+                        presized_groups: None,
                     },
                     lim_tx,
                 )

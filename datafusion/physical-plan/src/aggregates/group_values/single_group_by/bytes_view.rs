@@ -87,19 +87,20 @@ impl GroupValues for GroupValuesBytesView {
     }
 
     fn emit(&mut self, emit_to: EmitTo) -> datafusion_common::Result<Vec<ArrayRef>> {
-        // Reset the map to default, and convert it into a single array
-        let map_contents = self.map.take().into_state();
-
         let group_values = match emit_to {
             EmitTo::All => {
+                let map_contents = self.map.take_state_keeping_capacity();
                 self.num_groups -= map_contents.len();
                 map_contents
             }
             EmitTo::First(n) if n == self.len() => {
+                let map_contents = self.map.take_state_keeping_capacity();
                 self.num_groups -= map_contents.len();
                 map_contents
             }
             EmitTo::First(n) => {
+                // Reset the map to default, and convert it into a single array
+                let map_contents = self.map.take().into_state();
                 // if we only wanted to take the first n, insert the rest back
                 // into the map we could potentially avoid this reallocation, at
                 // the expense of much more complex code.
@@ -126,5 +127,15 @@ impl GroupValues for GroupValuesBytesView {
         // in theory we could potentially avoid this reallocation and clear the
         // contents of the maps, but for now we just reset the map from the beginning
         self.map.take();
+        self.num_groups = 0;
+    }
+
+    fn clear_keeping_capacity(&mut self) {
+        self.map.clear_keeping_capacity();
+        self.num_groups = 0;
+    }
+
+    fn reserve(&mut self, additional: usize) {
+        self.map.reserve(additional);
     }
 }

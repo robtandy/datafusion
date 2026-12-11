@@ -526,6 +526,65 @@ where
         }
     }
 
+    /// Converts this set into a `StringArray`, `LargeStringArray`,
+    /// `BinaryArray`, or `LargeBinaryArray` containing each distinct value
+    /// that was inserted, while resetting the map in place and retaining the
+    /// underlying hash table and scratch hash buffer capacities for reuse.
+    ///
+    /// The values are guaranteed to be returned in the same order in which
+    /// they were first seen.
+    pub fn take_state_keeping_capacity(&mut self) -> ArrayRef {
+        self.map.clear();
+        let null = self.null.take();
+        let offsets = std::mem::replace(&mut self.offsets, vec![O::default()]);
+        let buffer = std::mem::replace(
+            &mut self.buffer,
+            Vec::with_capacity(INITIAL_BUFFER_CAPACITY),
+        );
+
+        let nulls = null.map(|(_payload, null_index)| {
+            let num_values = offsets.len() - 1;
+            single_null_buffer(num_values, null_index)
+        });
+        // SAFETY: the offsets were constructed correctly in `insert_if_new` --
+        // monotonically increasing, overflows were checked.
+        let offsets = unsafe { OffsetBuffer::new_unchecked(ScalarBuffer::from(offsets)) };
+        let values = Buffer::from_vec(buffer);
+
+        match self.output_type {
+            OutputType::Binary => {
+                // SAFETY: the offsets were constructed correctly
+                Arc::new(unsafe {
+                    GenericBinaryArray::new_unchecked(offsets, values, nulls)
+                })
+            }
+            OutputType::Utf8 => {
+                // SAFETY: all input values were valid UTF-8 and offsets are valid
+                Arc::new(unsafe {
+                    GenericStringArray::new_unchecked(offsets, values, nulls)
+                })
+            }
+            _ => unreachable!("View types should use `ArrowBytesViewMap`"),
+        }
+    }
+
+    /// Clear all stored entries while retaining the underlying hash table and
+    /// scratch buffer capacities for reuse.
+    pub fn clear_keeping_capacity(&mut self) {
+        self.map.clear();
+        self.buffer.clear();
+        self.offsets.clear();
+        self.offsets.push(O::default());
+        self.hashes_buffer.clear();
+        self.null = None;
+    }
+
+    /// Pre-allocate hash table capacity for at least `additional` more entries.
+    pub fn reserve(&mut self, additional: usize) {
+        self.map.reserve(additional, |entry| entry.hash);
+        self.map_size = self.map.capacity() * size_of::<Entry<O, V>>();
+    }
+
     /// Total number of entries (including null, if present)
     pub fn len(&self) -> usize {
         self.non_null_len() + self.null.map(|_| 1).unwrap_or(0)

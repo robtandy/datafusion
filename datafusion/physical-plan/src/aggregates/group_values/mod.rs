@@ -35,6 +35,7 @@ pub use row::GroupValuesRows;
 mod single_group_by;
 use datafusion_physical_expr::binary_map::OutputType;
 use multi_group_by::GroupValuesColumn;
+pub use multi_group_by::packed_int::PackedMultiIntGroupValues;
 
 pub(crate) use single_group_by::primitive::HashValue;
 
@@ -115,6 +116,15 @@ pub trait GroupValues: Send {
 
     /// Clear the contents and shrink the capacity to the size of the batch (free up memory usage)
     fn clear_shrink(&mut self, num_rows: usize);
+
+    /// Clear the stored group values while preserving the underlying hash table
+    /// allocation so subsequent flushes do not rehash from capacity 0.
+    fn clear_keeping_capacity(&mut self) {
+        self.clear_shrink(usize::MAX);
+    }
+
+    /// Pre-allocate hash table capacity for at least `additional` distinct groups.
+    fn reserve(&mut self, _additional: usize) {}
 }
 
 /// Return a specialized implementation of [`GroupValues`] for the given schema.
@@ -202,6 +212,10 @@ pub fn new_group_values(
         }
     }
 
+    if PackedMultiIntGroupValues::supported_schema(schema.as_ref()) {
+        return Ok(Box::new(PackedMultiIntGroupValues::try_new(schema)?));
+    }
+
     if multi_group_by::supported_schema(schema.as_ref()) {
         if matches!(group_ordering, GroupOrdering::None) {
             Ok(Box::new(GroupValuesColumn::<false>::try_new(schema)?))
@@ -210,5 +224,176 @@ pub fn new_group_values(
         }
     } else {
         Ok(Box::new(GroupValuesRows::try_new(schema)?))
+    }
+}
+
+/// Like [`new_group_values`], but skips the non-null [`PackedMultiIntGroupValues`]
+/// fast path (used when promoting an optimistic packed table after encountering
+/// a runtime NULL).
+pub fn new_group_values_unpacked(
+    schema: SchemaRef,
+    group_ordering: &GroupOrdering,
+) -> Result<Box<dyn GroupValues>> {
+    if multi_group_by::supported_schema(schema.as_ref()) {
+        if matches!(group_ordering, GroupOrdering::None) {
+            Ok(Box::new(GroupValuesColumn::<false>::try_new(schema)?))
+        } else {
+            Ok(Box::new(GroupValuesColumn::<true>::try_new(schema)?))
+        }
+    } else {
+        Ok(Box::new(GroupValuesRows::try_new(schema)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::array::{
+        BooleanArray, Int32Array, Int64Array, StringArray, StringViewArray,
+    };
+    use arrow::datatypes::{Field, Schema};
+    use std::sync::Arc;
+
+    #[test]
+    fn clear_keeping_capacity_and_reserve_across_group_values_impls() -> Result<()> {
+        let cases: Vec<(&str, SchemaRef, Vec<ArrayRef>, bool)> = vec![
+            (
+                "single_primitive_i64",
+                Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, true)])),
+                vec![Arc::new(Int64Array::from_iter_values(0..1000i64))],
+                true,
+            ),
+            (
+                "single_utf8",
+                Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, true)])),
+                vec![Arc::new(StringArray::from(
+                    (0..1000).map(|i| format!("key-{i:06}")).collect::<Vec<_>>(),
+                ))],
+                true,
+            ),
+            (
+                "single_utf8view",
+                Arc::new(Schema::new(vec![Field::new(
+                    "sv",
+                    DataType::Utf8View,
+                    true,
+                )])),
+                vec![Arc::new(StringViewArray::from(
+                    (0..1000)
+                        .map(|i| format!("view-key-{i:06}-long"))
+                        .collect::<Vec<_>>(),
+                ))],
+                true,
+            ),
+            (
+                "single_boolean",
+                Arc::new(Schema::new(vec![Field::new("b", DataType::Boolean, true)])),
+                vec![Arc::new(BooleanArray::from(vec![
+                    Some(true),
+                    Some(false),
+                    None,
+                ]))],
+                false,
+            ),
+            (
+                "multi_packed_non_null_i64_i32",
+                Arc::new(Schema::new(vec![
+                    Field::new("a", DataType::Int64, false),
+                    Field::new("b", DataType::Int32, false),
+                ])),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(0..1000i64)),
+                    Arc::new(Int32Array::from_iter_values(0..1000i32)),
+                ],
+                true,
+            ),
+            (
+                "multi_column_nullable_i64_i32",
+                Arc::new(Schema::new(vec![
+                    Field::new("a", DataType::Int64, true),
+                    Field::new("b", DataType::Int32, true),
+                ])),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(0..1000i64)),
+                    Arc::new(Int32Array::from_iter_values(0..1000i32)),
+                ],
+                true,
+            ),
+            (
+                "multi_column_i64_utf8",
+                Arc::new(Schema::new(vec![
+                    Field::new("a", DataType::Int64, false),
+                    Field::new("s", DataType::Utf8, false),
+                ])),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(0..1000i64)),
+                    Arc::new(StringArray::from(
+                        (0..1000).map(|i| format!("s-{i:05}")).collect::<Vec<_>>(),
+                    )),
+                ],
+                true,
+            ),
+        ];
+
+        for (label, schema, cols, expect_retained_capacity) in cases {
+            let mut gv = new_group_values(Arc::clone(&schema), &GroupOrdering::None)?;
+            gv.reserve(2048);
+            let reserved_size = gv.size();
+            if expect_retained_capacity {
+                assert!(
+                    reserved_size >= 2048 * 8,
+                    "{label}: expected reserve(2048) to allocate map capacity, got size={reserved_size}"
+                );
+            }
+
+            let mut groups = Vec::new();
+            gv.intern(&cols, &mut groups)?;
+            let expected_len = cols[0].len();
+            assert_eq!(gv.len(), expected_len, "{label}");
+
+            let emitted1 = gv.emit(EmitTo::All)?;
+            assert_eq!(emitted1[0].len(), expected_len, "{label}");
+            gv.clear_keeping_capacity();
+            assert!(gv.is_empty(), "{label}");
+            if expect_retained_capacity {
+                assert!(
+                    gv.size() >= 2048 * 8,
+                    "{label}: clear_keeping_capacity must retain hash table allocation, got {}",
+                    gv.size()
+                );
+            }
+
+            // Second cycle after clear_keeping_capacity must assign identical group IDs 0..N
+            gv.intern(&cols, &mut groups)?;
+            assert_eq!(groups, (0..expected_len).collect::<Vec<_>>(), "{label}");
+            let emitted2 = gv.emit(EmitTo::All)?;
+            assert_eq!(emitted1, emitted2, "{label}");
+
+            gv.clear_shrink(0);
+            assert!(gv.is_empty(), "{label}");
+        }
+
+        // Also exercise GroupValuesRows directly
+        let rows_schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Int32, true),
+        ]));
+        let mut rows_gv = GroupValuesRows::try_new(rows_schema)?;
+        rows_gv.reserve(2048);
+        assert!(rows_gv.size() >= 2048 * 8);
+        let cols: Vec<ArrayRef> = vec![
+            Arc::new(Int64Array::from_iter_values(0..1000i64)),
+            Arc::new(Int32Array::from_iter_values(0..1000i32)),
+        ];
+        let mut groups = Vec::new();
+        rows_gv.intern(&cols, &mut groups)?;
+        let e1 = rows_gv.emit(EmitTo::All)?;
+        rows_gv.clear_keeping_capacity();
+        assert!(rows_gv.size() >= 2048 * 8);
+        rows_gv.intern(&cols, &mut groups)?;
+        let e2 = rows_gv.emit(EmitTo::All)?;
+        assert_eq!(e1, e2);
+
+        Ok(())
     }
 }

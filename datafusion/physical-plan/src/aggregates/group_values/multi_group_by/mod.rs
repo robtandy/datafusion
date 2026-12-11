@@ -21,6 +21,7 @@ mod boolean;
 mod bytes;
 pub mod bytes_view;
 mod fixed_size_binary;
+pub mod packed_int;
 pub mod primitive;
 pub mod row_backed;
 
@@ -1304,6 +1305,27 @@ impl<const STREAMING: bool> GroupValues for GroupValuesColumn<STREAMING> {
             self.emit_group_index_list_buffer.clear();
             self.vectorized_operation_buffers.clear();
         }
+    }
+
+    fn clear_keeping_capacity(&mut self) {
+        if !self.group_values.is_empty() && !self.group_values[0].is_empty() {
+            self.group_values = Self::build_group_columns(&self.schema)
+                .expect("schema previously validated in try_new");
+        }
+        self.map.clear();
+        self.map_size = self.map.capacity() * size_of::<(u64, GroupIndexView)>();
+        self.hashes_buffer.clear();
+
+        if !STREAMING {
+            self.group_index_lists.clear();
+            self.emit_group_index_list_buffer.clear();
+            self.vectorized_operation_buffers.clear();
+        }
+    }
+
+    fn reserve(&mut self, additional: usize) {
+        self.map.reserve(additional, |(hash, _)| *hash);
+        self.map_size = self.map.capacity() * size_of::<(u64, GroupIndexView)>();
     }
 }
 

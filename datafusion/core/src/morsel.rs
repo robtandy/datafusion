@@ -7226,6 +7226,10 @@ impl Pipeline {
                     {
                         let finalized = sink.finalize(combined);
                         let shared_radix_flag = finalized.shared_radix_activated_flag();
+                        let direct_scatter_rows = finalized.total_direct_scatter_rows();
+                        let preagg_reused_flushes = finalized.preagg_reused_flushes();
+                        let presized_partitions = finalized.presized_partitions_counter();
+                        let presized_groups = finalized.presized_groups_counter();
                         MetricBuilder::new(metrics)
                             .counter("group_count_finalizations", 0)
                             .add(1);
@@ -7259,6 +7263,28 @@ impl Pipeline {
                                 .counter("shared_radix_activations", 0)
                                 .add(1);
                         }
+                        if direct_scatter_rows > 0 {
+                            MetricBuilder::new(metrics)
+                                .counter("direct_scatter_rows", 0)
+                                .add(direct_scatter_rows);
+                        }
+                        if preagg_reused_flushes > 0 {
+                            MetricBuilder::new(metrics)
+                                .counter("preagg_reused_flushes", 0)
+                                .add(preagg_reused_flushes);
+                        }
+                        let presized = presized_partitions.load(Ordering::Relaxed);
+                        if presized > 0 {
+                            MetricBuilder::new(metrics)
+                                .counter("phase2_presized_partitions", 0)
+                                .add(presized);
+                        }
+                        let presized_g = presized_groups.load(Ordering::Relaxed);
+                        if presized_g > 0 {
+                            MetricBuilder::new(metrics)
+                                .counter("phase2_presized_groups", 0)
+                                .add(presized_g);
+                        }
                         emit_res?;
                     }
                 }
@@ -7277,6 +7303,10 @@ impl Pipeline {
                     {
                         let finalized = sink.finalize(combined);
                         let shared_radix_flag = finalized.shared_radix_activated_flag();
+                        let direct_scatter_rows = finalized.total_direct_scatter_rows();
+                        let preagg_reused_flushes = finalized.preagg_reused_flushes();
+                        let presized_partitions = finalized.presized_partitions_counter();
+                        let presized_groups = finalized.presized_groups_counter();
                         MetricBuilder::new(metrics)
                             .counter("aggregate_finalizations", 0)
                             .add(1);
@@ -7309,6 +7339,28 @@ impl Pipeline {
                             MetricBuilder::new(metrics)
                                 .counter("shared_radix_activations", 0)
                                 .add(1);
+                        }
+                        if direct_scatter_rows > 0 {
+                            MetricBuilder::new(metrics)
+                                .counter("direct_scatter_rows", 0)
+                                .add(direct_scatter_rows);
+                        }
+                        if preagg_reused_flushes > 0 {
+                            MetricBuilder::new(metrics)
+                                .counter("preagg_reused_flushes", 0)
+                                .add(preagg_reused_flushes);
+                        }
+                        let presized = presized_partitions.load(Ordering::Relaxed);
+                        if presized > 0 {
+                            MetricBuilder::new(metrics)
+                                .counter("phase2_presized_partitions", 0)
+                                .add(presized);
+                        }
+                        let presized_g = presized_groups.load(Ordering::Relaxed);
+                        if presized_g > 0 {
+                            MetricBuilder::new(metrics)
+                                .counter("phase2_presized_groups", 0)
+                                .add(presized_g);
                         }
                         emit_res?;
                     }

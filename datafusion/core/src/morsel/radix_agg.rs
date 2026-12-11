@@ -47,6 +47,86 @@ pub(super) const RADIX_TRANSITION_GROUPS: usize = 4_096;
 pub(super) const PREAGG_FLUSH_GROUPS: usize = 16_384;
 pub(super) const PREAGG_FLUSH_BYTES: usize = 4 * 1024 * 1024;
 
+/// Minimum batch size for adaptive direct radix scatter so tiny filtered views
+/// still accumulate in the worker-local table instead of fragmenting `mem_chunks`.
+pub(super) const MIN_DIRECT_SCATTER_ROWS: usize = 1_024;
+
+/// Number of bypassed rows after which adaptive direct radix scatter pauses for
+/// one pre-aggregation flush window to re-probe distinct ratio in case input
+/// key distribution changed from unique to skewed.
+pub(super) const DIRECT_SCATTER_REPROBE_ROWS: usize = 524_288;
+
+/// Conservative upper bound on Phase-2 hash table pre-sizing per partition.
+pub(super) const MAX_PHASE2_PRESIZE_ROWS: usize = 4 * 1024 * 1024;
+
+/// Per-partition HyperLogLog sketch precision (`m = 128` registers, 128 bytes
+/// per partition = 8 KiB for 64 partitions; ~9.2% standard error). Uses the
+/// unused hash bits below the level-0 radix partition bits so Phase-2
+/// pre-sizing tracks distinct group count rather than raw row count.
+const PART_HLL_P: u32 = 7;
+const PART_HLL_M: usize = 1 << PART_HLL_P;
+const PART_HLL_MASK: u64 = (PART_HLL_M - 1) as u64;
+/// Standard Flajolet HyperLogLog bias constant `0.7213 / (1 + 1.079 / 128) * 128^2`.
+const PART_HLL_ALPHA_M_SQ: f64 =
+    0.715_270_493_2 * (PART_HLL_M as f64) * (PART_HLL_M as f64);
+
+/// Estimate distinct groups in a partition from its `PART_HLL_M`-register HLL
+/// sketch, clamped strictly to `[1, part_rows]` when `part_rows > 0`.
+pub(super) fn estimate_hll_distinct(regs: &[u8], part_rows: usize) -> usize {
+    if part_rows == 0 || regs.len() != PART_HLL_M {
+        return 0;
+    }
+    let mut sum = 0.0f64;
+    let mut zeros = 0usize;
+    for &r in regs {
+        if r == 0 {
+            zeros += 1;
+            sum += 1.0;
+        } else {
+            // Exact IEEE-754 `2^(-r)` for `1 <= r <= 64`.
+            sum += f64::from_bits((1023u64 - u64::from(r)) << 52);
+        }
+    }
+    let mut est = PART_HLL_ALPHA_M_SQ / sum;
+    if est <= 2.5 * (PART_HLL_M as f64) && zeros > 0 {
+        est = (PART_HLL_M as f64) * ((PART_HLL_M as f64) / (zeros as f64)).ln();
+    }
+    // +10% headroom (~1 standard error) avoids a late final rehash right near
+    // hashbrown's 7/8 load factor without over-sizing repeated-key partitions.
+    let padded = (est * 1.10).ceil() as usize;
+    padded.clamp(1, part_rows)
+}
+
+/// Return `true` when `groups / rows >= 0.75` (low pre-aggregation reduction).
+#[inline]
+pub(super) fn is_low_dedup_ratio(groups: usize, rows: usize) -> bool {
+    rows > 0 && groups.saturating_mul(4) >= rows.saturating_mul(3)
+}
+
+/// Compute a conservative Phase-2 partition hash table pre-size hint from the
+/// estimated distinct group count while respecting `memory_pool` headroom.
+pub(super) fn compute_phase2_presize_hint(
+    est_distinct: usize,
+    worker_count: usize,
+    pool: &Arc<dyn MemoryPool>,
+) -> usize {
+    if est_distinct == 0 {
+        return 0;
+    }
+    let capped = est_distinct.min(MAX_PHASE2_PRESIZE_ROWS);
+    match pool.memory_limit() {
+        MemoryLimit::Infinite => capped,
+        MemoryLimit::Finite(limit) => {
+            const EST_BYTES_PER_GROUP: usize = 64;
+            let avail = limit.saturating_sub(pool.reserved());
+            let worker_budget = avail / worker_count.max(1).saturating_mul(2);
+            let affordable = worker_budget / EST_BYTES_PER_GROUP;
+            capped.min(affordable)
+        }
+        MemoryLimit::Unknown => capped.min(65_536),
+    }
+}
+
 /// Fixed seed shared across all workers and recursive levels for `GROUP BY`
 /// radix hashing.
 const GROUP_HASH_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
@@ -143,6 +223,7 @@ pub(super) struct RadixPartitionStore {
     pub(super) mem_chunks: Vec<RadixChunk>,
     pub(super) part_non_empty: Vec<bool>,
     pub(super) mem_part_bytes: Vec<usize>,
+    pub(super) part_hll: Vec<u8>,
     pub(super) total_mem_bytes: usize,
     pub(super) spill_files: Vec<Vec<Arc<dyn SpillFile>>>,
     pub(super) spilled: bool,
@@ -161,9 +242,36 @@ impl RadixPartitionStore {
             mem_chunks: Vec::new(),
             part_non_empty: vec![false; num_parts],
             mem_part_bytes: vec![0; num_parts],
+            part_hll: vec![0u8; num_parts * PART_HLL_M],
             total_mem_bytes: 0,
             spill_files: vec![Vec::new(); num_parts],
             spilled: false,
+        }
+    }
+
+    fn record_hll(&mut self, hashes: &[u64]) {
+        if self.shift <= PART_HLL_P {
+            return;
+        }
+        let num_parts = self.num_partitions();
+        debug_assert_eq!(self.part_hll.len(), num_parts * PART_HLL_M);
+        let part_mask = (num_parts - 1) as u64;
+        let reg_shift = self.shift - PART_HLL_P;
+        let rem_shift = 64 - reg_shift;
+        // Sentinel bit immediately below the remaining `reg_shift` data bits so
+        // `leading_zeros() + 1` stays bounded in `1..=(reg_shift + 1)`.
+        let sentinel = 1u64 << (rem_shift - 1);
+        for &h in hashes {
+            let p = ((h >> self.shift) & part_mask) as usize;
+            let reg = ((h >> reg_shift) & PART_HLL_MASK) as usize;
+            let rem = (h << rem_shift) | sentinel;
+            let rho = (rem.leading_zeros() + 1) as u8;
+            let idx = p * PART_HLL_M + reg;
+            // SAFETY: `p < num_parts` and `reg < PART_HLL_M`, so `idx < part_hll.len()`.
+            let slot = unsafe { self.part_hll.get_unchecked_mut(idx) };
+            if rho > *slot {
+                *slot = rho;
+            }
         }
     }
 
@@ -323,6 +431,7 @@ impl RadixPartitionStore {
                 self.mem_part_bytes[p] = self.mem_part_bytes[p].saturating_add(share);
             }
         }
+        self.record_hll(hashes);
         self.mem_chunks
             .push(RadixChunk::from_permuted(permuted, &ranges));
         self.total_mem_bytes = self.total_mem_bytes.saturating_add(batch_bytes);
@@ -370,6 +479,7 @@ impl RadixPartitionStore {
         self.mem_chunks.clear();
         self.part_non_empty.fill(false);
         self.mem_part_bytes.fill(0);
+        self.part_hll.fill(0);
         self.total_mem_bytes = 0;
     }
 
@@ -387,6 +497,11 @@ impl RadixPartitionStore {
                 self.mem_part_bytes[p].saturating_add(other.mem_part_bytes[p]);
             self.spill_files[p].append(&mut other.spill_files[p]);
         }
+        for (dst, &src) in self.part_hll.iter_mut().zip(other.part_hll.iter()) {
+            if src > *dst {
+                *dst = src;
+            }
+        }
     }
 }
 
@@ -398,6 +513,17 @@ pub(super) trait RadixGroupMerger: Send + Sync + 'static {
     fn partial_schema(&self) -> &SchemaRef;
     fn num_group_cols(&self) -> usize;
     fn new_table(&self, reservation: MemoryReservation) -> Result<Self::Table>;
+    /// Construct a Phase-2 partition table with an estimated distinct-group
+    /// capacity hint. Returns `(table, presized)` where `presized` is `true`
+    /// only when the memory reservation succeeded and capacity was actually
+    /// pre-reserved.
+    fn new_table_with_capacity(
+        &self,
+        reservation: MemoryReservation,
+        _estimated_groups: usize,
+    ) -> Result<(Self::Table, bool)> {
+        Ok((self.new_table(reservation)?, false))
+    }
     fn merge_partial_batch(
         &self,
         table: &mut Self::Table,
@@ -509,6 +635,24 @@ impl<M: RadixGroupMerger> SharedRadixAggState<M> {
             Arc::clone(&self.activated),
             Arc::clone(&self.activated_notify),
         )
+    }
+
+    /// Returns `true` if workers may retain worker-local pre-agg hash table
+    /// capacity across `flush_to_radix` calls without risking starving a
+    /// reactive `mem_chunks -> SharedRadixAggState` transition.
+    #[inline]
+    pub(super) fn allow_keep_preagg_capacity(&self, retained_bytes: usize) -> bool {
+        if self.is_activated() {
+            return false;
+        }
+        match self.memory_pool.memory_limit() {
+            MemoryLimit::Infinite => true,
+            MemoryLimit::Finite(limit) if limit > 0 => {
+                let half = limit / 2;
+                self.memory_pool.reserved().saturating_add(retained_bytes) < half
+            }
+            MemoryLimit::Unknown | MemoryLimit::Finite(_) => false,
+        }
     }
 
     /// Returns `true` if shared radix deduplication is already active or if
@@ -849,6 +993,8 @@ pub(super) struct RadixFinalizeConfig<'a> {
     pub(super) consumer_name: &'static str,
     pub(super) result_operators: ResultOpsRef,
     pub(super) measurement: Option<Arc<RunMetrics>>,
+    pub(super) presized_partitions: Option<Arc<AtomicUsize>>,
+    pub(super) presized_groups: Option<Arc<AtomicUsize>>,
 }
 
 /// Parallelize partition finalization when in-memory, or stream-replay spilled
@@ -875,6 +1021,7 @@ pub(super) async fn finalize_and_emit_radix<M: RadixGroupMerger>(
     let mut mem_chunks = std::mem::take(&mut store.mem_chunks);
     let part_non_empty = std::mem::take(&mut store.part_non_empty);
     let mem_part_bytes = std::mem::take(&mut store.mem_part_bytes);
+    let part_hll = std::mem::take(&mut store.part_hll);
     let mut spill_files = std::mem::take(&mut store.spill_files);
     drop(store);
 
@@ -977,6 +1124,7 @@ pub(super) async fn finalize_and_emit_radix<M: RadixGroupMerger>(
     let mem_chunks = Arc::new(mem_chunks);
     let part_non_empty = Arc::new(part_non_empty);
     let mem_part_bytes = Arc::new(mem_part_bytes);
+    let part_hll = Arc::new(part_hll);
     let input_reservation = Arc::new(Mutex::new(input_reservation));
     let next_part = Arc::new(AtomicUsize::new(0));
     let mut worker_count = cfg.workers.min(non_empty).max(1);
@@ -997,6 +1145,7 @@ pub(super) async fn finalize_and_emit_radix<M: RadixGroupMerger>(
         let mem_chunks = Arc::clone(&mem_chunks);
         let part_non_empty = Arc::clone(&part_non_empty);
         let mem_part_bytes = Arc::clone(&mem_part_bytes);
+        let part_hll = Arc::clone(&part_hll);
         let input_res = Arc::clone(&input_reservation);
         let next_part = Arc::clone(&next_part);
         let pool = Arc::clone(cfg.memory_pool);
@@ -1006,6 +1155,8 @@ pub(super) async fn finalize_and_emit_radix<M: RadixGroupMerger>(
         let batch_size = cfg.batch_size;
         let tx = tx.clone();
         let measurement = cfg.measurement.clone();
+        let presized_partitions = cfg.presized_partitions.clone();
+        let presized_groups = cfg.presized_groups.clone();
 
         tasks.spawn(async move {
             loop {
@@ -1020,10 +1171,29 @@ pub(super) async fn finalize_and_emit_radix<M: RadixGroupMerger>(
                     continue;
                 }
                 let est = mem_part_bytes[p];
+                let part_rows: usize =
+                    mem_chunks.iter().map(|chunk| chunk.part_range(p).1).sum();
+                let est_distinct = if part_hll.len() == num_parts * PART_HLL_M {
+                    let regs = &part_hll[p * PART_HLL_M..(p + 1) * PART_HLL_M];
+                    estimate_hll_distinct(regs, part_rows)
+                } else {
+                    part_rows
+                };
+                let presize_hint =
+                    compute_phase2_presize_hint(est_distinct, worker_count, &pool);
                 let part_res = MemoryConsumer::new(consumer_name)
                     .with_can_spill(spill.is_some())
                     .register(&pool);
-                let mut table = merger.new_table(part_res)?;
+                let (mut table, presized) =
+                    merger.new_table_with_capacity(part_res, presize_hint)?;
+                if presized {
+                    if let Some(counter) = presized_partitions.as_ref() {
+                        counter.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if let Some(counter) = presized_groups.as_ref() {
+                        counter.fetch_add(presize_hint, Ordering::Relaxed);
+                    }
+                }
                 let mut merge_err = None;
                 for chunk in mem_chunks.iter() {
                     let (off, len) = chunk.part_range(p);
