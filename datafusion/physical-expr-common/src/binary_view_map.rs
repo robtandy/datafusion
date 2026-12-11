@@ -155,6 +155,11 @@ where
     V: Debug + PartialEq + Eq + Clone + Copy + Default,
 {
     pub fn new(output_type: OutputType) -> Self {
+        Self::with_random_state(output_type, RandomState::default())
+    }
+
+    /// Creates a new map configured with a specific [`RandomState`] hash seed.
+    pub fn with_random_state(output_type: OutputType, random_state: RandomState) -> Self {
         Self {
             output_type,
             map: hashbrown::hash_table::HashTable::with_capacity(INITIAL_MAP_CAPACITY),
@@ -163,16 +168,22 @@ where
             in_progress: Vec::new(),
             completed: Vec::new(),
             nulls: NullBufferBuilder::new(0),
-            random_state: RandomState::default(),
+            random_state,
             hashes_buffer: vec![],
             null: None,
         }
     }
 
+    /// Returns the [`RandomState`] used to hash inserted values.
+    pub fn random_state(&self) -> &RandomState {
+        &self.random_state
+    }
+
     /// Return the contents of this map and replace it with a new empty map with
-    /// the same output type
+    /// the same output type and hash seed.
     pub fn take(&mut self) -> Self {
-        let mut new_self = Self::new(self.output_type);
+        let mut new_self =
+            Self::with_random_state(self.output_type, self.random_state.clone());
         std::mem::swap(self, &mut new_self);
         new_self
     }
@@ -234,6 +245,46 @@ where
         };
     }
 
+    /// Like [`Self::insert_if_new`], but uses caller-provided precomputed `u64`
+    /// hashes instead of computing hashes via `create_hashes`.
+    ///
+    /// Callers must ensure `hashes.len() == values.len()`. When mixing calls to
+    /// [`Self::insert_if_new`] and [`Self::insert_if_new_with_hashes`] on the
+    /// same map instance, `hashes` must have been computed with the same hash
+    /// function (`create_hashes`) and [`RandomState`] seed as this map.
+    pub fn insert_if_new_with_hashes<MP, OP>(
+        &mut self,
+        values: &ArrayRef,
+        hashes: &[u64],
+        make_payload_fn: MP,
+        observe_payload_fn: OP,
+    ) where
+        MP: FnMut(Option<&[u8]>) -> V,
+        OP: FnMut(V),
+    {
+        match self.output_type {
+            OutputType::BinaryView => {
+                assert!(matches!(values.data_type(), DataType::BinaryView));
+                self.insert_if_new_with_hashes_inner::<MP, OP, BinaryViewType>(
+                    values,
+                    hashes,
+                    make_payload_fn,
+                    observe_payload_fn,
+                )
+            }
+            OutputType::Utf8View => {
+                assert!(matches!(values.data_type(), DataType::Utf8View));
+                self.insert_if_new_with_hashes_inner::<MP, OP, StringViewType>(
+                    values,
+                    hashes,
+                    make_payload_fn,
+                    observe_payload_fn,
+                )
+            }
+            _ => unreachable!("Utf8/Binary should use `ArrowBytesSet`"),
+        };
+    }
+
     /// Generic version of [`Self::insert_if_new`] that handles `ByteViewType`
     /// (both StringView and BinaryView)
     ///
@@ -245,6 +296,37 @@ where
     fn insert_if_new_inner<MP, OP, B>(
         &mut self,
         values: &ArrayRef,
+        make_payload_fn: MP,
+        observe_payload_fn: OP,
+    ) where
+        MP: FnMut(Option<&[u8]>) -> V,
+        OP: FnMut(V),
+        B: ByteViewType,
+    {
+        // step 1: compute hashes
+        let mut batch_hashes = std::mem::take(&mut self.hashes_buffer);
+        batch_hashes.clear();
+        batch_hashes.resize(values.len(), 0);
+        create_hashes([values], &self.random_state, &mut batch_hashes)
+            // hash is supported for all types and create_hashes only
+            // returns errors for unsupported types
+            .unwrap();
+
+        // step 2: insert each value into the set, if not already present
+        self.insert_if_new_with_hashes_inner::<MP, OP, B>(
+            values,
+            &batch_hashes,
+            make_payload_fn,
+            observe_payload_fn,
+        );
+
+        self.hashes_buffer = batch_hashes;
+    }
+
+    fn insert_if_new_with_hashes_inner<MP, OP, B>(
+        &mut self,
+        values: &ArrayRef,
+        hashes: &[u64],
         mut make_payload_fn: MP,
         mut observe_payload_fn: OP,
     ) where
@@ -252,27 +334,17 @@ where
         OP: FnMut(V),
         B: ByteViewType,
     {
-        // step 1: compute hashes
-        let batch_hashes = &mut self.hashes_buffer;
-        batch_hashes.clear();
-        batch_hashes.resize(values.len(), 0);
-        create_hashes([values], &self.random_state, batch_hashes)
-            // hash is supported for all types and create_hashes only
-            // returns errors for unsupported types
-            .unwrap();
-
-        // step 2: insert each value into the set, if not already present
         let values = values.as_byte_view::<B>();
 
         // Get raw views buffer for direct comparison
         let input_views = values.views();
 
         // Ensure lengths are equivalent
-        assert_eq!(values.len(), self.hashes_buffer.len());
+        assert_eq!(values.len(), hashes.len());
 
         for i in 0..values.len() {
             let view_u128 = input_views[i];
-            let hash = self.hashes_buffer[i];
+            let hash = hashes[i];
 
             // handle null value via validity bitmap check
             if values.is_null(i) {
@@ -372,6 +444,24 @@ where
                 payload
             };
             observe_payload_fn(payload);
+        }
+    }
+
+    /// Copies the stored `u64` hash for each entry into `out_hashes`,
+    /// placing each entry at `payload_to_index(entry.payload)`.
+    ///
+    /// Any `NULL` entry stays `0`, matching the output of `create_hashes` on a
+    /// zero-initialized buffer.
+    pub fn copy_hashes(
+        &self,
+        out_hashes: &mut Vec<u64>,
+        mut payload_to_index: impl FnMut(V) -> usize,
+    ) {
+        out_hashes.clear();
+        out_hashes.resize(self.len(), 0);
+        for entry in self.map.iter() {
+            let idx = payload_to_index(entry.payload);
+            out_hashes[idx] = entry.hash;
         }
     }
 
@@ -866,5 +956,203 @@ mod tests {
         test_map.insert(&input); // put it in twice
         let expected_output: ArrayRef = Arc::new(StringViewArray::from(input));
         assert_eq!(&test_map.into_array(), &expected_output);
+    }
+
+    #[test]
+    fn test_insert_if_new_with_hashes_parity_and_memory_accounting() {
+        let seed = RandomState::with_seed(0x9e37_79b9_7f4a_7c15);
+        let batch1: ArrayRef = Arc::new(StringViewArray::from(vec![
+            Some("a"),
+            Some("https://example.com/clickbench/url/00000001?q=search"),
+            None,
+            Some("short_12byte"),
+            Some("https://example.com/clickbench/url/00000002?q=other"),
+            Some("a"),
+            None,
+            Some("https://example.com/clickbench/url/00000001?q=search"),
+        ]));
+        let batch2_full: ArrayRef = Arc::new(StringViewArray::from(vec![
+            Some("prefix_ignored"),
+            Some("https://example.com/clickbench/url/00000002?q=other"),
+            Some("https://example.com/clickbench/url/00000003?q=third"),
+            Some(""),
+            None,
+            Some("short_12byte"),
+        ]));
+        // Exercise sliced input array (offset > 0)
+        let batch2 = batch2_full.slice(1, batch2_full.len() - 1);
+
+        let mut h1 = vec![0u64; batch1.len()];
+        create_hashes([&batch1], &seed, &mut h1).unwrap();
+        let mut h2 = vec![0u64; batch2.len()];
+        create_hashes([&batch2], &seed, &mut h2).unwrap();
+
+        let mut map_default = ArrowBytesViewMap::<usize>::with_random_state(
+            OutputType::Utf8View,
+            seed.clone(),
+        );
+        let mut map_prehashed = ArrowBytesViewMap::<usize>::with_random_state(
+            OutputType::Utf8View,
+            seed.clone(),
+        );
+        let mut map_mixed = ArrowBytesViewMap::<usize>::with_random_state(
+            OutputType::Utf8View,
+            seed.clone(),
+        );
+
+        let mut next_a = 0usize;
+        let mut next_b = 0usize;
+        let mut next_c = 0usize;
+        let mut out_a = Vec::new();
+        let mut out_b = Vec::new();
+        let mut out_c = Vec::new();
+
+        map_default.insert_if_new(
+            &batch1,
+            |_| {
+                let id = next_a;
+                next_a += 1;
+                id
+            },
+            |id| out_a.push(id),
+        );
+        map_prehashed.insert_if_new_with_hashes(
+            &batch1,
+            &h1,
+            |_| {
+                let id = next_b;
+                next_b += 1;
+                id
+            },
+            |id| out_b.push(id),
+        );
+        map_mixed.insert_if_new(
+            &batch1,
+            |_| {
+                let id = next_c;
+                next_c += 1;
+                id
+            },
+            |id| out_c.push(id),
+        );
+
+        assert_eq!(out_a, out_b);
+        assert_eq!(out_a, out_c);
+        assert_eq!(map_default.len(), map_prehashed.len());
+        // `map_prehashed` never allocates `hashes_buffer`, whereas `map_default` does.
+        assert_eq!(
+            map_default.size() - map_default.hashes_buffer.allocated_size(),
+            map_prehashed.size()
+        );
+
+        // Second batch (sliced): prehashed vs default vs mixed (intern then intern_with_hashes)
+        out_a.clear();
+        out_b.clear();
+        out_c.clear();
+        map_default.insert_if_new(
+            &batch2,
+            |_| {
+                let id = next_a;
+                next_a += 1;
+                id
+            },
+            |id| out_a.push(id),
+        );
+        map_prehashed.insert_if_new_with_hashes(
+            &batch2,
+            &h2,
+            |_| {
+                let id = next_b;
+                next_b += 1;
+                id
+            },
+            |id| out_b.push(id),
+        );
+        map_mixed.insert_if_new_with_hashes(
+            &batch2,
+            &h2,
+            |_| {
+                let id = next_c;
+                next_c += 1;
+                id
+            },
+            |id| out_c.push(id),
+        );
+
+        assert_eq!(out_a, out_b);
+        assert_eq!(out_a, out_c);
+        assert_eq!(
+            map_default.size() - map_default.hashes_buffer.allocated_size(),
+            map_prehashed.size()
+        );
+
+        // Verify `copy_hashes` matches `create_hashes` on emitted state bit-for-bit
+        let mut copied = Vec::new();
+        map_prehashed.copy_hashes(&mut copied, |id| id);
+
+        let emitted_default = map_default.into_state();
+        let emitted_prehashed = map_prehashed.into_state();
+        let emitted_mixed = map_mixed.into_state();
+        assert_eq!(&emitted_default, &emitted_prehashed);
+        assert_eq!(&emitted_default, &emitted_mixed);
+
+        let mut recomputed = vec![0u64; emitted_prehashed.len()];
+        create_hashes([&emitted_prehashed], &seed, &mut recomputed).unwrap();
+        assert_eq!(copied, recomputed);
+    }
+
+    #[test]
+    fn test_insert_if_new_with_hashes_binary_view_and_collisions() {
+        let arr: ArrayRef = Arc::new(BinaryViewArray::from(vec![
+            Some(b"short".as_slice()),
+            Some(b"long_binary_payload_1_exceeds_12_bytes".as_slice()),
+            Some(b"long_binary_payload_2_exceeds_12_bytes".as_slice()),
+            None,
+            Some(b"long_binary_payload_1_exceeds_12_bytes".as_slice()),
+            Some(b"short".as_slice()),
+            None,
+        ]));
+        // Force every row to collide on the exact same hash value
+        let colliding_hashes = vec![0xdead_beef_cafe_babe_u64; arr.len()];
+        let seed = RandomState::with_seed(42);
+        let mut map =
+            ArrowBytesViewMap::<usize>::with_random_state(OutputType::BinaryView, seed);
+        let mut next = 0usize;
+        let mut ids = Vec::new();
+        map.insert_if_new_with_hashes(
+            &arr,
+            &colliding_hashes,
+            |_| {
+                let id = next;
+                next += 1;
+                id
+            },
+            |id| ids.push(id),
+        );
+        assert_eq!(ids, vec![0, 1, 2, 3, 1, 0, 3]);
+        assert_eq!(map.len(), 4);
+
+        // `take()` preserves random_state
+        let old = map.take();
+        assert_eq!(old.len(), 4);
+        assert_eq!(map.len(), 0);
+        let mut probe_hashes = Vec::new();
+        let single: ArrayRef = Arc::new(BinaryViewArray::from(vec![Some(
+            b"check_seed_preserved_after_take".as_slice(),
+        )]));
+        let mut expected = vec![0u64; 1];
+        create_hashes([&single], &RandomState::with_seed(42), &mut expected).unwrap();
+        let mut next2 = 0usize;
+        map.insert_if_new(
+            &single,
+            |_| {
+                let id = next2;
+                next2 += 1;
+                id
+            },
+            |_| {},
+        );
+        map.copy_hashes(&mut probe_hashes, |id| id);
+        assert_eq!(probe_hashes, expected);
     }
 }

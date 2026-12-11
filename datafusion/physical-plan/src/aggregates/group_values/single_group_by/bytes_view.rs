@@ -17,6 +17,7 @@
 
 use crate::aggregates::group_values::GroupValues;
 use arrow::array::{Array, ArrayRef};
+use datafusion_common::hash_utils::RandomState;
 use datafusion_expr::EmitTo;
 use datafusion_physical_expr::binary_map::OutputType;
 use datafusion_physical_expr_common::binary_view_map::ArrowBytesViewMap;
@@ -37,6 +38,13 @@ impl GroupValuesBytesView {
     pub fn new(output_type: OutputType) -> Self {
         Self {
             map: ArrowBytesViewMap::new(output_type),
+            num_groups: 0,
+        }
+    }
+
+    pub fn with_random_state(output_type: OutputType, random_state: RandomState) -> Self {
+        Self {
+            map: ArrowBytesViewMap::with_random_state(output_type, random_state),
             num_groups: 0,
         }
     }
@@ -70,6 +78,34 @@ impl GroupValues for GroupValuesBytesView {
         );
 
         // ensure we assigned a group to for each row
+        assert_eq!(groups.len(), arr.len());
+        Ok(())
+    }
+
+    fn intern_with_hashes(
+        &mut self,
+        cols: &[ArrayRef],
+        hashes: &[u64],
+        groups: &mut Vec<usize>,
+    ) -> datafusion_common::Result<()> {
+        assert_eq!(cols.len(), 1);
+        let arr = &cols[0];
+        assert_eq!(arr.len(), hashes.len());
+
+        groups.clear();
+        self.map.insert_if_new_with_hashes(
+            arr,
+            hashes,
+            |_value| {
+                let group_idx = self.num_groups;
+                self.num_groups += 1;
+                group_idx
+            },
+            |group_idx| {
+                groups.push(group_idx);
+            },
+        );
+
         assert_eq!(groups.len(), arr.len());
         Ok(())
     }
@@ -121,6 +157,28 @@ impl GroupValues for GroupValuesBytesView {
         };
 
         Ok(vec![group_values])
+    }
+
+    fn emit_with_hashes(
+        &mut self,
+        emit_to: EmitTo,
+        hashes: &mut Vec<u64>,
+    ) -> datafusion_common::Result<(Vec<ArrayRef>, bool)> {
+        match emit_to {
+            EmitTo::All => {
+                self.map.copy_hashes(hashes, |group_idx| group_idx);
+                let map_contents = self.map.take_state_keeping_capacity();
+                self.num_groups -= map_contents.len();
+                Ok((vec![map_contents], true))
+            }
+            EmitTo::First(n) if n == self.len() => {
+                self.map.copy_hashes(hashes, |group_idx| group_idx);
+                let map_contents = self.map.take_state_keeping_capacity();
+                self.num_groups -= map_contents.len();
+                Ok((vec![map_contents], true))
+            }
+            EmitTo::First(_) => Ok((self.emit(emit_to)?, false)),
+        }
     }
 
     fn clear_shrink(&mut self, _num_rows: usize) {

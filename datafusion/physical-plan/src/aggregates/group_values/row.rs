@@ -85,6 +85,13 @@ pub struct GroupValuesRows {
 
 impl GroupValuesRows {
     pub fn try_new(schema: SchemaRef) -> Result<Self> {
+        Self::try_new_with_random_state(schema, crate::aggregates::AGGREGATION_HASH_SEED)
+    }
+
+    pub fn try_new_with_random_state(
+        schema: SchemaRef,
+        random_state: RandomState,
+    ) -> Result<Self> {
         // Print a debugging message, so it is clear when the (slower) fallback
         // GroupValuesRows is used.
         debug!("Creating GroupValuesRows for schema: {schema}");
@@ -111,13 +118,16 @@ impl GroupValuesRows {
             group_values: None,
             hashes_buffer: Default::default(),
             rows_buffer,
-            random_state: crate::aggregates::AGGREGATION_HASH_SEED,
+            random_state,
         })
     }
-}
 
-impl GroupValues for GroupValuesRows {
-    fn intern(&mut self, cols: &[ArrayRef], groups: &mut Vec<usize>) -> Result<()> {
+    fn intern_inner(
+        &mut self,
+        cols: &[ArrayRef],
+        precomputed_hashes: Option<&[u64]>,
+        groups: &mut Vec<usize>,
+    ) -> Result<()> {
         // Normalize -0.0 → +0.0 so RowConverter (IEEE 754 totalOrder) and
         // primitive hashing both group ±0 together. No-op for non-float
         // columns.
@@ -139,11 +149,20 @@ impl GroupValues for GroupValuesRows {
         // tracks to which group each of the input rows belongs
         groups.clear();
 
-        // 1.1 Calculate the group keys for the group values
-        let batch_hashes = &mut self.hashes_buffer;
-        batch_hashes.clear();
-        batch_hashes.resize(n_rows, 0);
-        create_hashes(cols, &self.random_state, batch_hashes)?;
+        // 1.1 Use caller-provided hashes or calculate them
+        let batch_hashes: &[u64] = match precomputed_hashes {
+            Some(hashes) => {
+                assert_eq!(n_rows, hashes.len());
+                hashes
+            }
+            None => {
+                let batch_hashes = &mut self.hashes_buffer;
+                batch_hashes.clear();
+                batch_hashes.resize(n_rows, 0);
+                create_hashes(cols, &self.random_state, batch_hashes)?;
+                batch_hashes.as_slice()
+            }
+        };
 
         for (row, &target_hash) in batch_hashes.iter().enumerate() {
             let entry = self.map.find_mut(target_hash, |(exist_hash, group_idx)| {
@@ -182,6 +201,21 @@ impl GroupValues for GroupValuesRows {
         self.group_values = Some(group_values);
 
         Ok(())
+    }
+}
+
+impl GroupValues for GroupValuesRows {
+    fn intern(&mut self, cols: &[ArrayRef], groups: &mut Vec<usize>) -> Result<()> {
+        self.intern_inner(cols, None, groups)
+    }
+
+    fn intern_with_hashes(
+        &mut self,
+        cols: &[ArrayRef],
+        hashes: &[u64],
+        groups: &mut Vec<usize>,
+    ) -> Result<()> {
+        self.intern_inner(cols, Some(hashes), groups)
     }
 
     fn size(&self) -> usize {
