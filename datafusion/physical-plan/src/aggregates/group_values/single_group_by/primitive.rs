@@ -120,13 +120,17 @@ pub struct GroupValuesPrimitive<T: ArrowPrimitiveType> {
 
 impl<T: ArrowPrimitiveType> GroupValuesPrimitive<T> {
     pub fn new(data_type: DataType) -> Self {
+        Self::with_random_state(data_type, crate::aggregates::AGGREGATION_HASH_SEED)
+    }
+
+    pub fn with_random_state(data_type: DataType, random_state: RandomState) -> Self {
         assert!(PrimitiveArray::<T>::is_compatible(&data_type));
         Self {
             data_type,
             map: HashTable::with_capacity(128),
             values: Vec::with_capacity(128),
             null_group: None,
-            random_state: crate::aggregates::AGGREGATION_HASH_SEED,
+            random_state,
         }
     }
 }
@@ -173,6 +177,50 @@ where
                 }
             };
             groups.push(group_id)
+        }
+        Ok(())
+    }
+
+    fn intern_with_hashes(
+        &mut self,
+        cols: &[ArrayRef],
+        hashes: &[u64],
+        groups: &mut Vec<usize>,
+    ) -> Result<()> {
+        assert_eq!(cols.len(), 1);
+        let arr = cols[0].as_primitive::<T>();
+        assert_eq!(arr.len(), hashes.len());
+        groups.clear();
+
+        for (v, &hash) in arr.iter().zip(hashes.iter()) {
+            let group_id = match v {
+                None => *self.null_group.get_or_insert_with(|| {
+                    let group_id = self.values.len();
+                    self.values.push(Default::default());
+                    group_id
+                }),
+                Some(key) => {
+                    let key = key.canonicalize();
+                    let insert = self.map.entry(
+                        hash,
+                        |&(g, h)| unsafe {
+                            hash == h && self.values.get_unchecked(g).is_eq(key)
+                        },
+                        |&(_, h)| h,
+                    );
+
+                    match insert {
+                        hashbrown::hash_table::Entry::Occupied(o) => o.get().0,
+                        hashbrown::hash_table::Entry::Vacant(v) => {
+                            let g = self.values.len();
+                            v.insert((g, hash));
+                            self.values.push(key);
+                            g
+                        }
+                    }
+                }
+            };
+            groups.push(group_id);
         }
         Ok(())
     }
@@ -237,6 +285,24 @@ where
         };
 
         Ok(vec![Arc::new(array.with_data_type(self.data_type.clone()))])
+    }
+
+    fn emit_with_hashes(
+        &mut self,
+        emit_to: EmitTo,
+        hashes: &mut Vec<u64>,
+    ) -> Result<(Vec<ArrayRef>, bool)> {
+        match emit_to {
+            EmitTo::All => {
+                hashes.clear();
+                hashes.resize(self.values.len(), 0);
+                for &(g, h) in self.map.iter() {
+                    hashes[g] = h;
+                }
+                Ok((self.emit(EmitTo::All)?, true))
+            }
+            EmitTo::First(_) => Ok((self.emit(emit_to)?, false)),
+        }
     }
 
     fn clear_shrink(&mut self, num_rows: usize) {

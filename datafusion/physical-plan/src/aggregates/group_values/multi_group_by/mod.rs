@@ -279,6 +279,15 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
 
     /// Create a new instance of GroupValuesColumn if supported for the specified schema
     pub fn try_new(schema: SchemaRef) -> Result<Self> {
+        Self::try_new_with_random_state(schema, crate::aggregates::AGGREGATION_HASH_SEED)
+    }
+
+    /// Create a new instance of [`GroupValuesColumn`] with an explicit
+    /// [`RandomState`] hash seed.
+    pub fn try_new_with_random_state(
+        schema: SchemaRef,
+        random_state: RandomState,
+    ) -> Result<Self> {
         let map = HashTable::with_capacity(0);
         let group_values = Self::build_group_columns(&schema)?;
         Ok(Self {
@@ -290,7 +299,7 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
             map_size: 0,
             group_values,
             hashes_buffer: Default::default(),
-            random_state: crate::aggregates::AGGREGATION_HASH_SEED,
+            random_state,
         })
     }
 
@@ -359,14 +368,28 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
     ) -> Result<()> {
         let n_rows = cols[0].len();
 
-        // tracks to which group each of the input rows belongs
-        groups.clear();
-
         // 1.1 Calculate the group keys for the group values
-        let batch_hashes = &mut self.hashes_buffer;
+        let mut batch_hashes = mem::take(&mut self.hashes_buffer);
         batch_hashes.clear();
         batch_hashes.resize(n_rows, 0);
-        create_hashes(cols, &self.random_state, batch_hashes)?;
+        create_hashes(cols, &self.random_state, &mut batch_hashes)?;
+
+        let result = self.scalarized_intern_with_hashes(cols, &batch_hashes, groups);
+        self.hashes_buffer = batch_hashes;
+        result
+    }
+
+    fn scalarized_intern_with_hashes(
+        &mut self,
+        cols: &[ArrayRef],
+        batch_hashes: &[u64],
+        groups: &mut Vec<usize>,
+    ) -> Result<()> {
+        let n_rows = cols[0].len();
+        assert_eq!(n_rows, batch_hashes.len());
+
+        // tracks to which group each of the input rows belongs
+        groups.clear();
 
         for (row, &target_hash) in batch_hashes.iter().enumerate() {
             let entry = self
@@ -460,14 +483,28 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
     ) -> Result<()> {
         let n_rows = cols[0].len();
 
-        // tracks to which group each of the input rows belongs
-        groups.clear();
-        groups.resize(n_rows, usize::MAX);
-
         let mut batch_hashes = mem::take(&mut self.hashes_buffer);
         batch_hashes.clear();
         batch_hashes.resize(n_rows, 0);
         create_hashes(cols, &self.random_state, &mut batch_hashes)?;
+
+        let result = self.vectorized_intern_with_hashes(cols, &batch_hashes, groups);
+        self.hashes_buffer = batch_hashes;
+        result
+    }
+
+    fn vectorized_intern_with_hashes(
+        &mut self,
+        cols: &[ArrayRef],
+        batch_hashes: &[u64],
+        groups: &mut Vec<usize>,
+    ) -> Result<()> {
+        let n_rows = cols[0].len();
+        assert_eq!(n_rows, batch_hashes.len());
+
+        // tracks to which group each of the input rows belongs
+        groups.clear();
+        groups.resize(n_rows, usize::MAX);
 
         // General steps for one round `vectorized equal_to & append`:
         //   1. Collect vectorized context by checking hash values of `cols` in `map`,
@@ -490,7 +527,7 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
         //
 
         // 1. Collect vectorized context by checking hash values of `cols` in `map`
-        self.collect_vectorized_process_context(&batch_hashes, groups);
+        self.collect_vectorized_process_context(batch_hashes, groups);
 
         // 2. Perform `vectorized_append`
         self.vectorized_append(cols)?;
@@ -500,9 +537,7 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
 
         // 4. Perform scalarized inter for remaining rows
         // (about remaining rows, can see comments for `remaining_row_indices`)
-        self.scalarized_intern_remaining(cols, &batch_hashes, groups)?;
-
-        self.hashes_buffer = batch_hashes;
+        self.scalarized_intern_remaining(cols, batch_hashes, groups)?;
 
         Ok(())
     }
@@ -1161,6 +1196,19 @@ impl<const STREAMING: bool> GroupValues for GroupValuesColumn<STREAMING> {
         }
     }
 
+    fn intern_with_hashes(
+        &mut self,
+        cols: &[ArrayRef],
+        hashes: &[u64],
+        groups: &mut Vec<usize>,
+    ) -> Result<()> {
+        if !STREAMING {
+            self.vectorized_intern_with_hashes(cols, hashes, groups)
+        } else {
+            self.scalarized_intern_with_hashes(cols, hashes, groups)
+        }
+    }
+
     fn size(&self) -> usize {
         let group_values_size: usize = self.group_values.iter().map(|v| v.size()).sum();
         group_values_size + self.map_size + self.hashes_buffer.allocated_size()
@@ -1284,6 +1332,34 @@ impl<const STREAMING: bool> GroupValues for GroupValuesColumn<STREAMING> {
         }
 
         Ok(output)
+    }
+
+    fn emit_with_hashes(
+        &mut self,
+        emit_to: EmitTo,
+        hashes: &mut Vec<u64>,
+    ) -> Result<(Vec<ArrayRef>, bool)> {
+        match emit_to {
+            EmitTo::All => {
+                let n = self.len();
+                hashes.clear();
+                if n > 0 {
+                    hashes.resize(n, 0);
+                    for &(hash, group_idx_view) in self.map.iter() {
+                        if !STREAMING && group_idx_view.is_non_inlined() {
+                            let list_offset = group_idx_view.value() as usize;
+                            for &group_idx in &self.group_index_lists[list_offset] {
+                                hashes[group_idx] = hash;
+                            }
+                        } else {
+                            hashes[group_idx_view.value() as usize] = hash;
+                        }
+                    }
+                }
+                Ok((self.emit(EmitTo::All)?, true))
+            }
+            EmitTo::First(_) => Ok((self.emit(emit_to)?, false)),
+        }
     }
 
     fn clear_shrink(&mut self, num_rows: usize) {
