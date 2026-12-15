@@ -140,6 +140,12 @@ impl AggregateUDF {
         &self.inner
     }
 
+    /// Optional wrapped built-in [`AggregateUDF`] when this UDAF is a thin
+    /// wrapper with identical non-empty group semantics.
+    pub fn inner_aggregate_udf(&self) -> Option<&AggregateUDF> {
+        self.inner.inner_aggregate_udf()
+    }
+
     /// Adds additional names that can be used to invoke this function, in
     /// addition to `name`
     ///
@@ -811,6 +817,13 @@ pub trait AggregateUDFImpl: Debug + DynEq + DynHash + Send + Sync + Any {
     ///
     /// Note: this is used to use special aggregate implementations in certain conditions
     fn is_descending(&self) -> Option<bool> {
+        None
+    }
+
+    /// If this UDAF is a thin wrapper around a built-in aggregate whose
+    /// non-empty group semantics match the wrapped function (differing only on
+    /// empty-input / all-null fill policy), return the wrapped [`AggregateUDF`].
+    fn inner_aggregate_udf(&self) -> Option<&AggregateUDF> {
         None
     }
 

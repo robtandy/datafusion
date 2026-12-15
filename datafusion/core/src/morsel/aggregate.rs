@@ -294,7 +294,10 @@ pub(super) fn validate_aggregate(
             order_by,
             null_treatment,
         } = &function.params;
-        let inner = function.func.inner();
+        let inner = function
+            .func
+            .inner_aggregate_udf()
+            .map_or(function.func.inner(), |u| u.inner());
         let supported_func = inner.is::<Count>()
             || inner.is::<Sum>()
             || inner.is::<Min>()
@@ -1024,7 +1027,10 @@ impl PhysAggSpec {
                 {
                     return false;
                 }
-                let inner = aggr.fun().inner();
+                let inner = aggr
+                    .fun()
+                    .inner_aggregate_udf()
+                    .map_or(aggr.fun().inner(), |u| u.inner());
                 inner.is::<Min>()
                     || inner.is::<Max>()
                     || inner.is::<Avg>()
@@ -1050,6 +1056,31 @@ impl AggregatePlan {
             count_star_idx: None,
         }
     }
+}
+
+/// Return the wrapped built-in [`AggregateUDFImpl`] when `aggr` is a thin
+/// wrapper whose results are provably identical to the inner function for
+/// every emitted row under this plan (either nullable output matching standard
+/// SQL empty semantics, or grouped with all non-nullable input arguments so
+/// every emitted group has at least one non-null value).
+fn fast_path_inner<'a>(
+    aggr: &'a AggregateFunctionExpr,
+    is_grouped: bool,
+    input_schema: &SchemaRef,
+) -> Result<&'a Arc<dyn datafusion_expr::AggregateUDFImpl>> {
+    if let Some(wrapped) = aggr.fun().inner_aggregate_udf() {
+        let same_empty_semantics = aggr.field().is_nullable()
+            || (is_grouped
+                && !aggr.expressions().is_empty()
+                && aggr
+                    .expressions()
+                    .iter()
+                    .all(|e| !e.nullable(input_schema).unwrap_or(true)));
+        if same_empty_semantics {
+            return Ok(wrapped.inner());
+        }
+    }
+    Ok(aggr.fun().inner())
 }
 
 fn is_count_star_aggr(
@@ -1142,9 +1173,10 @@ enum AvgShareCandidate {
 
 fn classify_shareable_avg(
     aggr: &AggregateFunctionExpr,
+    is_grouped: bool,
     input_schema: &SchemaRef,
 ) -> Result<Option<AvgShareCandidate>> {
-    if !aggr.fun().inner().is::<Avg>()
+    if !fast_path_inner(aggr, is_grouped, input_schema)?.is::<Avg>()
         || aggr.is_distinct()
         || aggr.ignore_nulls()
         || !aggr.order_bys().is_empty()
@@ -1189,6 +1221,7 @@ fn classify_shareable_avg(
 
 fn build_aggregate_plan(
     aggr_exprs: &[Arc<AggregateFunctionExpr>],
+    is_grouped: bool,
     input_schema: &SchemaRef,
 ) -> Result<AggregatePlan> {
     if aggr_exprs.is_empty() {
@@ -1208,7 +1241,7 @@ fn build_aggregate_plan(
         if is_count_star_aggr(aggr, input_schema)? {
             has_explicit_count_star = true;
         }
-        let cand = classify_shareable_avg(aggr, input_schema)?;
+        let cand = classify_shareable_avg(aggr, is_grouped, input_schema)?;
         if matches!(
             cand,
             Some(
@@ -1277,7 +1310,7 @@ fn build_aggregate_plan(
             output_plan[out_idx] = Some(OutputAggPlan::Direct { phys_idx: idx });
             continue;
         }
-        let inner = aggr.fun().inner();
+        let inner = fast_path_inner(aggr, is_grouped, input_schema)?;
         let simple =
             !aggr.is_distinct() && !aggr.ignore_nulls() && aggr.order_bys().is_empty();
         if simple && inner.is::<Count>() && aggr.expressions().len() == 1 {
@@ -1724,7 +1757,7 @@ fn try_build_direct_grouped_spec(
                 if aggr.is_distinct() {
                     return None;
                 }
-                let inner = aggr.fun().inner();
+                let inner = fast_path_inner(aggr, true, input_schema).ok()?;
                 let exprs = aggr.expressions();
                 let [arg] = exprs.as_slice() else {
                     return None;
@@ -1958,7 +1991,8 @@ impl AggregateSink {
             input_schema.metadata().clone(),
         ));
 
-        let mut plan = build_aggregate_plan(&aggr_exprs, input_schema)?;
+        let mut plan =
+            build_aggregate_plan(&aggr_exprs, !group_exprs.is_empty(), input_schema)?;
         let mut all_exprs: Vec<Arc<dyn PhysicalExpr>> = group_exprs.clone();
         for phys in &plan.phys_aggrs {
             all_exprs.extend(phys.args.iter().cloned());

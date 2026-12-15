@@ -2167,15 +2167,13 @@ impl DagBuilder<'_, '_> {
             let field = aggr.field();
             // Parquet min/max statistics exclude NaN, while Arrow's total order
             // for MIN/MAX includes NaN. Guard non-empty floating-point MIN/MAX.
+            let stats_inner = aggr
+                .fun()
+                .inner_aggregate_udf()
+                .map_or(aggr.fun().inner(), |u| u.inner());
             if num_rows > 0
-                && (aggr
-                    .fun()
-                    .inner()
-                    .is::<datafusion_functions_aggregate::min_max::Min>()
-                    || aggr
-                        .fun()
-                        .inner()
-                        .is::<datafusion_functions_aggregate::min_max::Max>())
+                && (stats_inner.is::<datafusion_functions_aggregate::min_max::Min>()
+                    || stats_inner.is::<datafusion_functions_aggregate::min_max::Max>())
                 && matches!(
                     field.data_type(),
                     DataType::Float16 | DataType::Float32 | DataType::Float64
@@ -2933,12 +2931,8 @@ impl DagBuilder<'_, '_> {
                 LogicalPlan::TableScan(scan) => {
                     // Fold scan.skip/scan.fetch into the enclosing Limit so scan+LIMIT
                     // stays a single streaming Sink::Limit over an open scan with no stage.
-                    let (skip, fetch) = combine_limit(
-                        combined_skip,
-                        combined_fetch,
-                        0,
-                        scan.fetch,
-                    );
+                    let (skip, fetch) =
+                        combine_limit(combined_skip, combined_fetch, 0, scan.fetch);
                     between_projections.extend(projs);
                     let mut open =
                         match self.lower_scan_open(scan, between_projections).await? {
