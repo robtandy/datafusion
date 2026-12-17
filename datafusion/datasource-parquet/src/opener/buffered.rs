@@ -10,8 +10,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use arrow::array::RecordBatch;
-use arrow::datatypes::{Schema, SchemaRef};
+use arrow::array::{ArrayRef, AsArray, RecordBatch};
+use arrow::datatypes::{
+    DataType, Int8Type, Int16Type, Int32Type, Int64Type, Schema, SchemaRef, UInt8Type,
+    UInt16Type, UInt32Type, UInt64Type,
+};
 use bytes::Bytes;
 use datafusion_common::instant::Instant;
 use datafusion_common::{
@@ -8014,6 +8017,78 @@ struct BufferedReaderIter {
     cache_metrics: Option<PredicateCacheMetrics>,
 }
 
+fn array_has_byte_view(dt: &DataType) -> bool {
+    match dt {
+        DataType::Utf8View | DataType::BinaryView => true,
+        DataType::Dictionary(_, val) => array_has_byte_view(val),
+        _ => false,
+    }
+}
+
+fn detach_byte_view_array(array: &ArrayRef) -> Result<ArrayRef> {
+    match array.data_type() {
+        DataType::Utf8View => {
+            let view = array.as_string_view();
+            if view.data_buffers().is_empty() {
+                Ok(Arc::clone(array))
+            } else {
+                Ok(Arc::new(view.gc()))
+            }
+        }
+        DataType::BinaryView => {
+            let view = array.as_binary_view();
+            if view.data_buffers().is_empty() {
+                Ok(Arc::clone(array))
+            } else {
+                Ok(Arc::new(view.gc()))
+            }
+        }
+        DataType::Dictionary(key_type, val_type) if array_has_byte_view(val_type) => {
+            macro_rules! detach_dict {
+                ($kt:ty) => {{
+                    let dict = array.as_dictionary::<$kt>();
+                    let detached_values = detach_byte_view_array(dict.values())?;
+                    Ok(Arc::new(dict.with_values(detached_values)) as ArrayRef)
+                }};
+            }
+            match key_type.as_ref() {
+                DataType::Int8 => detach_dict!(Int8Type),
+                DataType::Int16 => detach_dict!(Int16Type),
+                DataType::Int32 => detach_dict!(Int32Type),
+                DataType::Int64 => detach_dict!(Int64Type),
+                DataType::UInt8 => detach_dict!(UInt8Type),
+                DataType::UInt16 => detach_dict!(UInt16Type),
+                DataType::UInt32 => detach_dict!(UInt32Type),
+                DataType::UInt64 => detach_dict!(UInt64Type),
+                _ => Ok(Arc::clone(array)),
+            }
+        }
+        _ => Ok(Arc::clone(array)),
+    }
+}
+
+/// Detach any `Utf8View`/`BinaryView` data buffers emitted by a split Parquet
+/// slice so output [`RecordBatch`]es never retain `TrackedBytes` /
+/// [`SplitBufferLease`] references past the lifetime of the slice reader
+/// (for example on uncompressed pages or DataPage V2 pages written with
+/// `is_compressed=false`).
+fn detach_split_view_buffers(batch: RecordBatch) -> Result<RecordBatch> {
+    if !batch
+        .columns()
+        .iter()
+        .any(|col| array_has_byte_view(col.data_type()))
+    {
+        return Ok(batch);
+    }
+    let schema = batch.schema();
+    let detached_cols = batch
+        .columns()
+        .iter()
+        .map(detach_byte_view_array)
+        .collect::<Result<Vec<_>>>()?;
+    Ok(RecordBatch::try_new(schema, detached_cols)?)
+}
+
 impl Iterator for BufferedReaderIter {
     type Item = Result<RecordBatch>;
 
@@ -8027,6 +8102,13 @@ impl Iterator for BufferedReaderIter {
             batch
                 .map_err(DataFusionError::from)
                 .and_then(|batch| self.projection.map(&batch))
+                .and_then(|batch| {
+                    if self.row_context.is_some() {
+                        detach_split_view_buffers(batch)
+                    } else {
+                        Ok(batch)
+                    }
+                })
                 .map_err(|err| match &self.row_context {
                     Some((rg, rows)) => err.context(format!(
                         "Decoding Parquet split morsel from {} (row_group={rg}, rows={}..{})",
@@ -10977,5 +11059,124 @@ mod tests {
         assert_eq!(merging.live_allocated(), 0);
         assert_eq!(split_ctx.budget.live_bytes(), 0);
         assert_eq!(pool.reserved(), 0);
+    }
+
+    #[tokio::test]
+    async fn uncompressed_utf8_view_split_releases_leases_while_batches_retained() {
+        use arrow::array::StringViewArray;
+        use parquet::basic::Compression;
+
+        let n = 2400usize;
+        let ids = Arc::new(Int64Array::from_iter_values(0..n as i64));
+        // High-cardinality 64-byte plain strings (non-inline > 12 bytes) written
+        // UNCOMPRESSED with dictionary disabled so parquet-rs zero-copy aliases
+        // the input page Bytes into Utf8View data_buffers.
+        let strings = Arc::new(StringViewArray::from_iter_values(
+            (0..n).map(|i| format!("payload_row_{i:08}_{:040}", i * 31 + 7)),
+        ));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("s", DataType::Utf8View, false),
+        ]));
+        let batch =
+            RecordBatch::try_new(Arc::clone(&schema), vec![ids, strings]).unwrap();
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(n))
+            .set_write_batch_size(64)
+            .set_data_page_row_count_limit(128)
+            .set_compression(Compression::UNCOMPRESSED)
+            .set_dictionary_enabled(false)
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .build();
+        let data = write_parquet_bytes(&batch, props);
+
+        let reader_metadata = load_metadata(&data, true);
+        let file_schema = Arc::clone(reader_metadata.schema());
+        assert_eq!(file_schema.field(1).data_type(), &DataType::Utf8View);
+        let projection_exprs = ProjectionExprs::from_indices(&[0, 1], &file_schema);
+        let projection = Arc::new(
+            DecoderProjection::try_new(
+                &projection_exprs,
+                &file_schema,
+                reader_metadata.parquet_schema(),
+                &file_schema,
+                None,
+            )
+            .unwrap(),
+        );
+        let rg_bytes = reader_metadata.metadata().row_group(0).compressed_size() as u64;
+        // Split buffer cap strictly smaller than the whole uncompressed RG so
+        // any retained TrackedBytes lease in collected batches would fail!
+        let small_cap = (rg_bytes as usize) / 2;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(small_cap * 2));
+        let metrics = ExecutionPlanMetricsSet::new();
+        let cfg = ParquetSplitConfig {
+            enabled: true,
+            min_row_group_rows: 800,
+            target_slice_rows: 400,
+            split_buffer_cap_bytes: small_cap,
+            ..Default::default()
+        };
+        let split_ctx = Arc::new(SplitContext::new(
+            cfg,
+            Some(Arc::clone(&pool)),
+            metrics.clone(),
+        ));
+        let planner = Box::new(
+            BufferedReaders::try_split_plain(SplitPlainBufferedReadersConfig {
+                pending: vec![(
+                    RowGroupSelection::new(0, None),
+                    RgPlanEntry {
+                        rg_index: 0,
+                        bytes: rg_bytes,
+                        fully_matched: false,
+                    },
+                )],
+                reader_metadata,
+                projection,
+                batch_size: 128,
+                force_filter_selections: false,
+                enable_page_index: true,
+                arrow_reader_metrics: ArrowReaderMetrics::enabled(),
+                file_name: Arc::from("uncompressed_view.parquet"),
+                baseline: BaselineMetrics::new(&metrics, 0),
+                byte_progress: ByteProgress::new(
+                    rg_bytes,
+                    MetricBuilder::new(&metrics).counter("bytes_processed", 0),
+                ),
+                reader: Box::new(RecordingReader::new(data.clone())),
+                split_context: Arc::clone(&split_ctx),
+                row_group_pruner: None,
+                row_groups_pruned_dynamic: Count::new(),
+            })
+            .unwrap_or_else(|_| panic!("expected uncompressed Utf8View RG to split")),
+        );
+
+        let (batches, morsels) = drive_planner_collect(planner).await.unwrap();
+        assert!(morsels >= 4);
+        // CRITICAL: even while ALL output RecordBatches are still alive in
+        // `batches`, SplitBudget::live_bytes and MemoryPool::reserved MUST be 0!
+        assert_eq!(
+            split_ctx.budget.live_bytes(),
+            0,
+            "retained Utf8View batches must not pin SplitBufferLease"
+        );
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "retained Utf8View batches must not pin MemoryPool reservations"
+        );
+        let mut seen = 0usize;
+        for b in &batches {
+            let s = b.column(1).as_string_view();
+            for row in 0..b.num_rows() {
+                assert_eq!(
+                    s.value(row),
+                    format!("payload_row_{seen:08}_{:040}", seen * 31 + 7)
+                );
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, n);
     }
 }

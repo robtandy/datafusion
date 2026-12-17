@@ -8976,3 +8976,211 @@ async fn adaptive_intra_rg_splitting_preserves_bulk_decode_fast_path_metrics()
 
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adaptive_intra_rg_splitting_uncompressed_utf8_view_collect_releases_budget()
+-> Result<()> {
+    // Regression test: uncompressed plain-encoded Utf8 (and DataPage V2
+    // incompressible pages written with `is_compressed=false`) decoded as
+    // `Utf8View` must detach view data buffers so `collect()` retaining all
+    // output batches never pins `TrackedBytes`/`SplitBufferLease` and triggers
+    // `Parquet split buffer cap exhausted` or `MemoryPool` exhaustion.
+    use arrow::array::AsArray;
+    use datafusion::parquet::basic::Compression;
+    use datafusion::parquet::file::properties::WriterVersion;
+
+    let dir_uncompressed = TempDir::new()?;
+    let dir_v2_snappy = TempDir::new()?;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("s", DataType::Utf8, false),
+    ]));
+    let total_rows = 600_000usize;
+
+    let write_high_card_file = |path: &std::path::Path,
+                                version: WriterVersion,
+                                compression: Compression|
+     -> Result<()> {
+        let props = WriterProperties::builder()
+            .set_writer_version(version)
+            .set_max_row_group_row_count(Some(total_rows))
+            .set_write_batch_size(4096)
+            .set_data_page_row_count_limit(32_768)
+            .set_compression(compression)
+            .set_dictionary_enabled(false)
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .build();
+        let mut writer =
+            ArrowWriter::try_new(File::create(path)?, Arc::clone(&schema), Some(props))?;
+        let mut offset = 0usize;
+        while offset < total_rows {
+            let chunk = (total_rows - offset).min(65_536);
+            let ids: Vec<i64> = (offset as i64..(offset + chunk) as i64).collect();
+            // High-entropy ~64-byte strings (non-inline > 12 bytes, incompressible
+            // so DataPage V2 writes `is_compressed=false` even with SNAPPY).
+            let strs: Vec<String> = ids
+                .iter()
+                .map(|&i| {
+                    let h1 = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                    let h2 = h1.rotate_left(27).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                    let h3 = h2.rotate_left(31).wrapping_mul(0x94d0_49bb_1331_11eb);
+                    format!("r{i:07}_{h1:016x}_{h2:016x}_{h3:016x}")
+                })
+                .collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(ids)),
+                    Arc::new(StringArray::from(strs)),
+                ],
+            )?;
+            writer.write(&batch)?;
+            offset += chunk;
+        }
+        writer.close()?;
+        Ok(())
+    };
+
+    write_high_card_file(
+        &dir_uncompressed.path().join("uncompressed_600k.parquet"),
+        WriterVersion::PARQUET_1_0,
+        Compression::UNCOMPRESSED,
+    )?;
+    write_high_card_file(
+        &dir_v2_snappy
+            .path()
+            .join("v2_snappy_incompressible.parquet"),
+        WriterVersion::PARQUET_2_0,
+        Compression::SNAPPY,
+    )?;
+
+    let make_ctx = |dir: &std::path::Path,
+                    mode: &str,
+                    pushdown: bool,
+                    split_cfg: Option<ParquetSplitConfig>,
+                    pool: Option<Arc<dyn MemoryPool>>| {
+        let dir_path = dir.to_str().unwrap().to_owned();
+        let mode = mode.to_owned();
+        async move {
+            let mut cfg = SessionConfig::new().with_target_partitions(4);
+            cfg.options_mut().execution.parquet.pushdown_filters = pushdown;
+            cfg.options_mut().execution.parquet.enable_page_index = true;
+            cfg.options_mut().execution.parquet.schema_force_view_types = true;
+            cfg.options_mut().execution.collect_statistics = false;
+            if let Some(sc) = split_cfg {
+                cfg.set_extension(Arc::new(sc));
+            }
+            let ctx = if let Some(pool) = pool {
+                let rt = RuntimeEnvBuilder::new()
+                    .with_memory_pool(pool)
+                    .build_arc()?;
+                SessionContext::new_with_config_rt(cfg, rt)
+            } else {
+                SessionContext::new_with_config(cfg)
+            };
+            ctx.register_parquet("t", &dir_path, ParquetReadOptions::default())
+                .await?;
+            ctx.sql(&format!("SET datafusion.execution.morsel_mode = '{mode}'"))
+                .await?;
+            Ok::<_, datafusion::error::DataFusionError>(ctx)
+        }
+    };
+
+    let summarize = |batches: &[RecordBatch]| -> (usize, i64, u64) {
+        let mut rows = 0usize;
+        let mut id_sum = 0i64;
+        let mut len_sum = 0u64;
+        for b in batches {
+            assert_eq!(b.column(1).data_type(), &DataType::Utf8View);
+            let ids = b.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+            let s = b.column(1).as_string_view();
+            rows += b.num_rows();
+            for row in 0..b.num_rows() {
+                id_sum += ids.value(row);
+                len_sum += s.value(row).len() as u64;
+            }
+        }
+        (rows, id_sum, len_sum)
+    };
+
+    for (label, dir) in [
+        ("uncompressed_v1", dir_uncompressed.path()),
+        ("incompressible_v2_snappy", dir_v2_snappy.path()),
+    ] {
+        for pushdown in [false, true] {
+            let sql = if pushdown {
+                "SELECT id, s FROM t WHERE id >= 1000"
+            } else {
+                "SELECT id, s FROM t"
+            };
+            let stock = make_ctx(dir, "off", pushdown, None, None).await?;
+            let expected = stock.sql(sql).await?.collect().await?;
+            let expected_summary = summarize(&expected);
+
+            // 1. Default adaptive config under a 32 MiB memory pool (smaller
+            //    than the ~42 MiB uncompressed RG!): must split, collect all
+            //    batches without error, match stock, and release pool to 0
+            //    EVEN WHILE `actual` retains all batches!
+            let pool_32m: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 << 20));
+            let native_default =
+                make_ctx(dir, "required", pushdown, None, Some(Arc::clone(&pool_32m)))
+                    .await?;
+            let plan = native_default
+                .sql(sql)
+                .await?
+                .create_physical_plan()
+                .await?;
+            let actual = collect(Arc::clone(&plan), native_default.task_ctx()).await?;
+            assert_eq!(
+                pool_32m.reserved(),
+                0,
+                "{label} (pushdown={pushdown}, 32MiB pool): retained Utf8View batches pinned pool bytes"
+            );
+            assert_eq!(
+                summarize(&actual),
+                expected_summary,
+                "{label} (pushdown={pushdown}, 32MiB pool) parity mismatch"
+            );
+            assert_eq!(metric(plan.as_ref(), "parquet_split_row_groups"), 1);
+            assert!(metric(plan.as_ref(), "parquet_morsels_claimed") > 1);
+
+            // 2. Explicit small `split_buffer_cap_bytes` (16 MiB, well below the
+            //    ~42 MiB RG!) retaining all collected batches: must split and
+            //    succeed without `Parquet split buffer cap exhausted`.
+            let pool_cap: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+            let small_cap_cfg = ParquetSplitConfig {
+                split_buffer_cap_bytes: 16 << 20,
+                ..ParquetSplitConfig::adaptive(4)
+            };
+            let native_small_cap = make_ctx(
+                dir,
+                "required",
+                pushdown,
+                Some(small_cap_cfg),
+                Some(Arc::clone(&pool_cap)),
+            )
+            .await?;
+            let plan_cap = native_small_cap
+                .sql(sql)
+                .await?
+                .create_physical_plan()
+                .await?;
+            let actual_cap =
+                collect(Arc::clone(&plan_cap), native_small_cap.task_ctx()).await?;
+            assert_eq!(
+                pool_cap.reserved(),
+                0,
+                "{label} (pushdown={pushdown}, 16MiB cap): retained Utf8View batches pinned pool bytes"
+            );
+            assert_eq!(
+                summarize(&actual_cap),
+                expected_summary,
+                "{label} (pushdown={pushdown}, 16MiB cap) parity mismatch"
+            );
+            assert_eq!(metric(plan_cap.as_ref(), "parquet_split_row_groups"), 1);
+            assert!(metric(plan_cap.as_ref(), "parquet_morsels_claimed") > 1);
+        }
+    }
+
+    Ok(())
+}
