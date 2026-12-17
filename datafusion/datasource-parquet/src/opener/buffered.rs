@@ -1100,6 +1100,24 @@ pub struct RgProbeHandle {
 }
 
 impl RgProbeHandle {
+    /// Lightweight non-reporting handle for subsequent (`slice_idx > 0`)
+    /// `BulkDecode` slices of a split row group so workers still route them
+    /// through `BulkFilterPlan` without double-counting RG telemetry samples.
+    fn bulk_slice(controller: Arc<AdaptiveRowFilterContext>) -> Self {
+        Self {
+            controller,
+            mode: RgFilterMode::BulkDecode,
+            input_rows: 0,
+            output_rows: 0,
+            has_output_rows: false,
+            cpu_ns: 0,
+            bytes_fetched: 0,
+            track_mode_epoch: None,
+            rf_order_key: None,
+            finished: true,
+        }
+    }
+
     pub fn mode(&self) -> RgFilterMode {
         self.mode
     }
@@ -3660,34 +3678,23 @@ impl RangeBroker {
                 ));
             }
             total_returned += buf.len();
-            if req.members.len() == 1 {
-                let member = &req.members[0];
+            // Always detach every prefetched range into an independent buffer
+            // so a store's merged `get_ranges` backing allocation is never
+            // pinned past this call (keeping live allocations <= budget).
+            for member in &req.members {
+                let rel_start = (member.start - req.range.start) as usize;
+                let rel_end = (member.end - req.range.start) as usize;
                 let key = (member.start, member.end);
                 let last = last_consumer.get(&key).copied().unwrap_or(slice_idx);
+                let detached = Bytes::copy_from_slice(&buf[rel_start..rel_end]);
                 let member_lease = lease_iter
                     .next()
                     .expect("missing individual lease for prefetched range");
-                let tracked = wrap_tracked_bytes(buf, member_lease);
+                let tracked = wrap_tracked_bytes(detached, member_lease);
                 if last > slice_idx {
                     self.entries.insert(key, (tracked.clone(), last));
                 }
                 fetched_map.insert(key, tracked);
-            } else {
-                for member in &req.members {
-                    let rel_start = (member.start - req.range.start) as usize;
-                    let rel_end = (member.end - req.range.start) as usize;
-                    let key = (member.start, member.end);
-                    let last = last_consumer.get(&key).copied().unwrap_or(slice_idx);
-                    let detached = Bytes::copy_from_slice(&buf[rel_start..rel_end]);
-                    let member_lease = lease_iter
-                        .next()
-                        .expect("missing individual lease for prefetched range");
-                    let tracked = wrap_tracked_bytes(detached, member_lease);
-                    if last > slice_idx {
-                        self.entries.insert(key, (tracked.clone(), last));
-                    }
-                    fetched_map.insert(key, tracked);
-                }
             }
         }
         if !coalesced.is_empty() {
@@ -3926,33 +3933,22 @@ impl AsyncRangeBroker {
                 ));
             }
             total_returned += buf.len();
-            if req.members.len() == 1 {
-                let member = &req.members[0];
+            // Always detach every prefetched range into an independent buffer
+            // so a store's merged `get_ranges` backing allocation is never
+            // pinned by shared or prefetched entries in this broker.
+            for member in &req.members {
+                let rel_start = (member.start - req.range.start) as usize;
+                let rel_end = (member.end - req.range.start) as usize;
                 let key = (member.start, member.end);
+                let detached = Bytes::copy_from_slice(&buf[rel_start..rel_end]);
                 let lease = lease_iter
                     .next()
                     .expect("missing lease for prefetched member");
-                let tracked = wrap_tracked_bytes(buf, lease);
+                let tracked = wrap_tracked_bytes(detached, lease);
                 if shared_set.contains(&key) {
                     completed_shared.insert(key, tracked);
                 } else {
                     completed_private.push((key, tracked));
-                }
-            } else {
-                for member in &req.members {
-                    let rel_start = (member.start - req.range.start) as usize;
-                    let rel_end = (member.end - req.range.start) as usize;
-                    let key = (member.start, member.end);
-                    let detached = Bytes::copy_from_slice(&buf[rel_start..rel_end]);
-                    let lease = lease_iter
-                        .next()
-                        .expect("missing lease for prefetched member");
-                    let tracked = wrap_tracked_bytes(detached, lease);
-                    if shared_set.contains(&key) {
-                        completed_shared.insert(key, tracked);
-                    } else {
-                        completed_private.push((key, tracked));
-                    }
                 }
             }
         }
@@ -4625,6 +4621,10 @@ enum FilteredRgWork {
     Unsplit {
         selection: RowGroupSelection,
         entry: RgPlanEntry,
+        /// Pre-assigned `(install_filter, use_bulk_projection, rg_handle)`
+        /// carried over when a split RG falls back to unsplit on slice 0 so
+        /// `AdaptiveRowFilterContext::assign_rg` is never called twice.
+        preassigned: Option<(bool, bool, Option<RgProbeHandle>)>,
     },
     Split {
         rg_index: usize,
@@ -4636,10 +4636,14 @@ enum FilteredRgWork {
 
 struct ActiveSplitFilteredRg {
     rg_index: usize,
+    rg_rows: u64,
     original_selection: RowGroupSelection,
     entry: RgPlanEntry,
     plan: RowGroupSplitPlan,
     slices_published: usize,
+    install_filter: bool,
+    use_bulk_projection: bool,
+    first_slice_handle: Option<RgProbeHandle>,
     frontier_guard: Option<FrontierGuard>,
     broker: Arc<AsyncRangeBroker>,
     split_context: Arc<SplitContext>,
@@ -4777,6 +4781,11 @@ impl BufferedReaders {
 
         let metadata = config.reader_metadata.metadata();
         let proj_mask = config.projection.projection_mask();
+        let bulk_proj_mask = config.bulk_projection.as_ref().map(|p| p.projection_mask());
+        let force_bulk = config
+            .adaptive_context
+            .as_deref()
+            .is_some_and(AdaptiveRowFilterContext::is_force_bulk);
         let should_split_scan = config
             .split_context
             .as_ref()
@@ -4794,15 +4803,24 @@ impl BufferedReaders {
                     .then_some(config.split_context.as_ref())
                     .flatten()
                 else {
-                    return FilteredRgWork::Unsplit { selection, entry };
+                    return FilteredRgWork::Unsplit {
+                        selection,
+                        entry,
+                        preassigned: None,
+                    };
                 };
                 let install_filter =
                     !entry.fully_matched || config.row_group_pruner.is_some();
                 if install_filter
+                    && !force_bulk
                     && has_phase2_payload
                     && !split_ctx.config.split_two_phase_filter
                 {
-                    return FilteredRgWork::Unsplit { selection, entry };
+                    return FilteredRgWork::Unsplit {
+                        selection,
+                        entry,
+                        preassigned: None,
+                    };
                 }
                 let multi_pred = config.row_filter_context.num_predicates() > 1;
                 match plan_row_group_splits_with_pred(
@@ -4811,10 +4829,12 @@ impl BufferedReaders {
                     selection.selection(),
                     |leaf_idx| {
                         proj_mask.leaf_included(leaf_idx)
+                            || bulk_proj_mask.is_some_and(|m| m.leaf_included(leaf_idx))
                             || config.row_filter_context.reads_leaf(leaf_idx)
                     },
                     |leaf_idx| {
-                        !entry.fully_matched
+                        !force_bulk
+                            && !entry.fully_matched
                             && config.row_filter_context.reads_leaf(leaf_idx)
                             && (multi_pred || proj_mask.leaf_included(leaf_idx))
                     },
@@ -4832,7 +4852,11 @@ impl BufferedReaders {
                     },
                     Err(reason) => {
                         split_ctx.metrics.record_unsplit_rg(reason);
-                        FilteredRgWork::Unsplit { selection, entry }
+                        FilteredRgWork::Unsplit {
+                            selection,
+                            entry,
+                            preassigned: None,
+                        }
                     }
                 }
             })
@@ -4848,11 +4872,12 @@ impl BufferedReaders {
                 ..
             } => selection.selection().is_none(),
         });
-        let all_fully_matched = config.row_group_pruner.is_none()
-            && pending.iter().all(|work| match work {
-                FilteredRgWork::Unsplit { entry, .. }
-                | FilteredRgWork::Split { entry, .. } => entry.fully_matched,
-            });
+        let all_combined = force_bulk
+            || (config.row_group_pruner.is_none()
+                && pending.iter().all(|work| match work {
+                    FilteredRgWork::Unsplit { entry, .. }
+                    | FilteredRgWork::Split { entry, .. } => entry.fully_matched,
+                }));
         let allow_prefetch = !any_split
             || (no_rg_selection
                 && config
@@ -4870,7 +4895,7 @@ impl BufferedReaders {
                     FilteredRgWork::Split { rg_index, .. } => *rg_index,
                 })
                 .collect();
-            let prefetcher_controller = if all_fully_matched {
+            let prefetcher_controller = if all_combined {
                 None
             } else {
                 config.prefetch_controller.clone()
@@ -4881,14 +4906,16 @@ impl BufferedReaders {
                 metadata,
                 &surviving_rgs,
                 |leaf_idx| {
-                    if all_fully_matched {
+                    if all_combined {
                         proj_mask.leaf_included(leaf_idx)
+                            || bulk_proj_mask.is_some_and(|m| m.leaf_included(leaf_idx))
                     } else {
                         config.row_filter_context.reads_leaf(leaf_idx)
                     }
                 },
                 |leaf_idx| {
                     proj_mask.leaf_included(leaf_idx)
+                        || bulk_proj_mask.is_some_and(|m| m.leaf_included(leaf_idx))
                         || config.row_filter_context.reads_leaf(leaf_idx)
                 },
                 prefetcher_controller,
@@ -6656,7 +6683,15 @@ impl FilteredBufferedReaders {
         projection: &DecoderProjection,
         install_filter: bool,
         rg_handle: &mut Option<RgProbeHandle>,
+        split_slice_rows: Option<usize>,
     ) -> Result<ParquetPushDecoder> {
+        let rg_rows = usize::try_from(
+            self.reader_metadata
+                .metadata()
+                .row_group(selection.rg_index)
+                .num_rows(),
+        )
+        .unwrap_or(0);
         let mut builder = apply_row_group_selections(
             ParquetPushDecoderBuilder::new_with_metadata(self.reader_metadata.clone())
                 .with_projection(projection.projection_mask().clone())
@@ -6678,6 +6713,20 @@ impl FilteredBufferedReaders {
             // Bloom, TopN, skip-bulk-probe, fixed-width, and high-selectivity
             // scans all remain on `Auto`.
             builder = builder.with_row_selection_policy(RowSelectionPolicy::Selectors);
+        } else if let Some(slice_rows) = split_slice_rows
+            && slice_rows > 0
+            && rg_rows > slice_rows
+        {
+            // `parquet`'s `Auto` policy checks `rg_rows < run_count * threshold`
+            // (default threshold = 32). A split slice wraps its rows in outer
+            // `skip(lo)` + `skip(rg_rows - hi)`, inflating `rg_rows` by
+            // `rg_rows / slice_rows` relative to the slice's runs; scale
+            // `threshold` by that ratio so dense predicates still choose fast
+            // vectorized `Mask` execution instead of per-run `Selectors`.
+            let scale = rg_rows.div_ceil(slice_rows);
+            builder = builder.with_row_selection_policy(RowSelectionPolicy::Auto {
+                threshold: 32usize.saturating_mul(scale),
+            });
         }
         if install_filter {
             let row_filter = if let (Some(adaptive), Some(rf_plan)) =
@@ -6728,7 +6777,10 @@ impl FilteredBufferedReaders {
 
     /// Before any slice of the active split row group has been published, fall
     /// back cleanly to the unsplit reader instead of failing on memory pressure.
-    fn fallback_active_split_to_unsplit(&mut self) {
+    fn fallback_active_split_to_unsplit(
+        &mut self,
+        mut restored_handle: Option<RgProbeHandle>,
+    ) {
         let Some(split_rg) = self.active_split.take() else {
             return;
         };
@@ -6736,6 +6788,15 @@ impl FilteredBufferedReaders {
         let original_selection = split_rg.original_selection;
         let entry = split_rg.entry;
         let split_context = split_rg.split_context;
+        let mut handle = restored_handle.take().or(split_rg.first_slice_handle);
+        if let Some(h) = handle.as_mut() {
+            h.input_rows = split_rg.rg_rows;
+        }
+        let preassigned = Some((
+            split_rg.install_filter,
+            split_rg.use_bulk_projection,
+            handle,
+        ));
         // Release frontier_guard and broker before re-queuing unsplit work.
         drop(split_rg.frontier_guard);
         drop(split_rg.broker);
@@ -6745,6 +6806,7 @@ impl FilteredBufferedReaders {
         self.pending.push_front(FilteredRgWork::Unsplit {
             selection: original_selection,
             entry,
+            preassigned,
         });
     }
 
@@ -6755,7 +6817,7 @@ impl FilteredBufferedReaders {
         if let Some(rg) = self.active_split.as_mut() {
             if rg.slices_published == 0 {
                 rg.split_context.metrics.record_split_rg();
-                if fully_matched {
+                if fully_matched && self.row_group_pruner.is_none() {
                     self.row_filter_skipped_fully_matched.add_one();
                 }
             }
@@ -7097,7 +7159,7 @@ impl FilteredBufferedReaders {
                                 Err(DataFusionError::ResourcesExhausted(_))
                                     if is_first_slice =>
                                 {
-                                    self.fallback_active_split_to_unsplit();
+                                    self.fallback_active_split_to_unsplit(None);
                                 }
                                 Err(err) => return Err(err),
                             }
@@ -7113,8 +7175,19 @@ impl FilteredBufferedReaders {
                 let is_last = split_rg.plan.slices.is_empty();
                 let is_first_slice = split_rg.slices_published == 0;
                 let credit_entry_bytes = is_last.then_some(split_rg.entry.bytes);
-                let install_filter =
-                    !split_rg.entry.fully_matched || self.row_group_pruner.is_some();
+                let install_filter = split_rg.install_filter;
+                let use_bulk_projection = split_rg.use_bulk_projection;
+                let mut slice_handle =
+                    if let Some(mut handle) = split_rg.first_slice_handle.take() {
+                        handle.input_rows = slice.selected_rows as u64;
+                        Some(handle)
+                    } else if use_bulk_projection {
+                        self.adaptive_context.as_ref().map(|adaptive| {
+                            RgProbeHandle::bulk_slice(Arc::clone(adaptive))
+                        })
+                    } else {
+                        None
+                    };
                 let shared_keys = split_rg
                     .plan
                     .shared_ranges_per_slice
@@ -7130,13 +7203,18 @@ impl FilteredBufferedReaders {
                     slice.row_range.start,
                     slice.row_range.end
                 );
-                let mut no_handle = None;
+                let decoder_projection = if use_bulk_projection {
+                    self.bulk_projection.as_ref().unwrap_or(&self.projection)
+                } else {
+                    &self.projection
+                };
                 let mut decoder = self
                     .build_rg_decoder(
                         RowGroupSelection::new(split_rg.rg_index, Some(slice.selection)),
-                        &self.projection,
+                        decoder_projection,
                         install_filter,
-                        &mut no_handle,
+                        &mut slice_handle,
+                        Some(slice.selected_rows),
                     )
                     .map_err(|e| {
                         e.context(format!("Building Parquet split decoder ({ctx})"))
@@ -7257,7 +7335,9 @@ impl FilteredBufferedReaders {
                                     {
                                         drop(tracker);
                                         drop(admitted);
-                                        self.fallback_active_split_to_unsplit();
+                                        self.fallback_active_split_to_unsplit(
+                                            slice_handle,
+                                        );
                                         return Ok(Box::new(BufferedReaders::Filtered(
                                             self,
                                         ))
@@ -7286,7 +7366,7 @@ impl FilteredBufferedReaders {
                                         ranges,
                                         bytes,
                                         split_meta: Some(meta),
-                                        rg_handle: None,
+                                        rg_handle: slice_handle,
                                     }
                                 } else {
                                     InFlight::FullyMatched {
@@ -7296,8 +7376,8 @@ impl FilteredBufferedReaders {
                                         bytes,
                                         fetched_bytes: 0,
                                         split_meta: Some(meta),
-                                        use_bulk_projection: false,
-                                        rg_handle: None,
+                                        use_bulk_projection,
+                                        rg_handle: slice_handle,
                                     }
                                 });
                                 Ok(Box::new(BufferedReaders::Filtered(self))
@@ -7309,10 +7389,17 @@ impl FilteredBufferedReaders {
                         let decoded_lease = split_context
                             .budget
                             .try_reserve_decoded_sync(decoded_estimate);
+                        let slice_projection = if use_bulk_projection {
+                            self.bulk_projection
+                                .as_ref()
+                                .map_or_else(|| Arc::clone(&self.projection), Arc::clone)
+                        } else {
+                            Arc::clone(&self.projection)
+                        };
                         let Some(decoded_lease) = decoded_lease else {
                             let row_range = slice.row_range;
                             let selected_rows = slice.selected_rows;
-                            let projection = Arc::clone(&self.projection);
+                            let projection = slice_projection;
                             let file_name = Arc::clone(&self.file_name);
                             let cache_metrics = self.cache_metrics();
                             let elapsed_compute_owned = elapsed_compute.clone();
@@ -7328,7 +7415,9 @@ impl FilteredBufferedReaders {
                                             if is_first_slice =>
                                         {
                                             drop(tracker);
-                                            self.fallback_active_split_to_unsplit();
+                                            self.fallback_active_split_to_unsplit(
+                                                slice_handle,
+                                            );
                                             return Ok(
                                                 Box::new(BufferedReaders::Filtered(self))
                                                     as Box<dyn MorselPlanner>,
@@ -7356,7 +7445,7 @@ impl FilteredBufferedReaders {
                                         cache_metrics: Some(cache_metrics),
                                         decoded_lease: Some(decoded_lease),
                                         in_flight_guard: Some(in_flight_guard),
-                                        rg_handle: None,
+                                        rg_handle: slice_handle,
                                     });
                                     Ok(Box::new(PublishReadyMorsel {
                                         morsel: Some(morsel),
@@ -7378,14 +7467,14 @@ impl FilteredBufferedReaders {
                         let morsel = Box::new(BufferedReader {
                             reader,
                             compressed_bytes: 0,
-                            projection: Arc::clone(&self.projection),
+                            projection: slice_projection,
                             file_name: Arc::clone(&self.file_name),
                             row_context: Some((rg_index, slice.row_range)),
                             elapsed_compute: elapsed_compute.clone(),
                             cache_metrics: Some(self.cache_metrics()),
                             decoded_lease: Some(decoded_lease),
                             in_flight_guard: Some(in_flight_guard),
-                            rg_handle: None,
+                            rg_handle: slice_handle,
                         });
                         return Ok(Some(self.publish_morsel(morsel)));
                     }
@@ -7424,6 +7513,32 @@ impl FilteredBufferedReaders {
                     entry,
                     plan,
                 } => {
+                    let rg_rows = self
+                        .reader_metadata
+                        .metadata()
+                        .row_group(rg_index)
+                        .num_rows()
+                        .max(0) as u64;
+                    let (install_filter, use_bulk_projection, first_slice_handle) =
+                        if entry.fully_matched && self.row_group_pruner.is_none() {
+                            (false, false, None)
+                        } else if let Some(adaptive) = &self.adaptive_context {
+                            let can_skip = self.can_row_filter_skip_columns();
+                            let skip_bulk_probe_rg =
+                                self.is_wide_non_pred_payload(rg_index);
+                            let handle = adaptive.assign_rg(
+                                can_skip,
+                                skip_bulk_probe_rg,
+                                self.file_surviving_rgs,
+                                rg_rows,
+                            );
+                            match handle.mode() {
+                                RgFilterMode::RowFilter => (true, false, Some(handle)),
+                                RgFilterMode::BulkDecode => (false, true, Some(handle)),
+                            }
+                        } else {
+                            (true, false, None)
+                        };
                     let split_context = Arc::clone(
                         self.split_context
                             .as_ref()
@@ -7440,18 +7555,31 @@ impl FilteredBufferedReaders {
                     ));
                     self.active_split = Some(Box::new(ActiveSplitFilteredRg {
                         rg_index,
+                        rg_rows,
                         original_selection,
                         entry,
                         plan,
                         slices_published: 0,
+                        install_filter,
+                        use_bulk_projection,
+                        first_slice_handle,
                         frontier_guard,
                         broker,
                         split_context,
                     }));
                 }
-                FilteredRgWork::Unsplit { selection, entry } => {
+                FilteredRgWork::Unsplit {
+                    selection,
+                    entry,
+                    preassigned,
+                } => {
                     let (install_filter, use_bulk_projection, mut rg_handle) =
-                        if entry.fully_matched && self.row_group_pruner.is_none() {
+                        if let Some(assigned) = preassigned {
+                            if entry.fully_matched && self.row_group_pruner.is_none() {
+                                self.row_filter_skipped_fully_matched.add_one();
+                            }
+                            assigned
+                        } else if entry.fully_matched && self.row_group_pruner.is_none() {
                             self.row_filter_skipped_fully_matched.add_one();
                             (false, false, None)
                         } else if let Some(adaptive) = &self.adaptive_context {
@@ -7487,6 +7615,7 @@ impl FilteredBufferedReaders {
                         decoder_projection,
                         install_filter,
                         &mut rg_handle,
+                        None,
                     )?;
                     match decoder.try_next_reader()? {
                         DecodeResult::NeedsData(ranges) => {
@@ -10622,6 +10751,231 @@ mod tests {
         assert_eq!(ids, (0..n as i64).collect::<Vec<_>>());
         assert_eq!(split_ctx.budget.live_bytes(), 0);
         assert_eq!(split_ctx.budget.admitted_frontier_bytes(), 0);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[tokio::test]
+    async fn merging_reader_range_broker_prefetch_live_allocations_bounded_by_budget() {
+        let n = 2400usize;
+        let (data, _) = build_indexed_dict_fixture(n);
+        let reader_metadata = load_metadata(&data, true);
+        let file_schema = Arc::clone(reader_metadata.schema());
+        let proj_indices = [0usize, 1];
+        let output_schema = Arc::new(file_schema.project(&proj_indices).unwrap());
+        let projection_exprs = ProjectionExprs::from_indices(&proj_indices, &file_schema);
+        let projection = Arc::new(
+            DecoderProjection::try_new(
+                &projection_exprs,
+                &file_schema,
+                reader_metadata.parquet_schema(),
+                &output_schema,
+                None,
+            )
+            .unwrap(),
+        );
+        let rg_bytes = reader_metadata.metadata().row_group(0).compressed_size() as u64;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+        let metrics = ExecutionPlanMetricsSet::new();
+        let cfg = ParquetSplitConfig {
+            enabled: true,
+            min_row_group_rows: 800,
+            target_slice_rows: 400,
+            prefetch_rg_ranges: true,
+            ..Default::default()
+        };
+        let split_ctx = Arc::new(SplitContext::new(
+            cfg,
+            Some(Arc::clone(&pool)),
+            metrics.clone(),
+        ));
+        let merging = MergingAllocReader::new(data.clone());
+        let pending = vec![(
+            RowGroupSelection::new(0, None),
+            RgPlanEntry {
+                rg_index: 0,
+                bytes: rg_bytes,
+                fully_matched: false,
+            },
+        )];
+        let readers = BufferedReaders::try_split_plain(SplitPlainBufferedReadersConfig {
+            pending,
+            reader_metadata,
+            projection,
+            batch_size: 64,
+            force_filter_selections: false,
+            enable_page_index: true,
+            arrow_reader_metrics: ArrowReaderMetrics::enabled(),
+            file_name: Arc::from("merging_prefetch.parquet"),
+            baseline: BaselineMetrics::new(&metrics, 0),
+            byte_progress: ByteProgress::new(
+                rg_bytes,
+                MetricBuilder::new(&metrics).counter("bytes_processed", 0),
+            ),
+            reader: Box::new(merging.clone()),
+            split_context: Arc::clone(&split_ctx),
+            row_group_pruner: None,
+            row_groups_pruned_dynamic: Count::new(),
+        })
+        .unwrap_or_else(|_| panic!("expected row group to split"));
+
+        let mut planner: Box<dyn MorselPlanner> = Box::new(readers);
+        let mut total_rows = 0usize;
+        let mut morsels = 0usize;
+        while let Some(mut step) = planner.plan().unwrap() {
+            for morsel in step.take_morsels() {
+                morsels += 1;
+                // Every prefetched range is detached before caching/returning,
+                // so the reader's merged backing buffer is never pinned.
+                assert_eq!(
+                    merging.live_allocated(),
+                    0,
+                    "while slice {morsels} live: merged store buffer still pinned ({} B vs budget {} B)",
+                    merging.live_allocated(),
+                    split_ctx.budget.live_bytes()
+                );
+                assert!(merging.live_allocated() <= split_ctx.budget.live_bytes());
+                let mut stream = morsel.into_stream();
+                while let Some(batch) = stream.next().await {
+                    total_rows += batch.unwrap().num_rows();
+                }
+                drop(stream);
+                assert_eq!(
+                    merging.live_allocated(),
+                    0,
+                    "after slice {morsels} dropped: merged store buffer still pinned"
+                );
+                assert!(merging.live_allocated() <= split_ctx.budget.live_bytes());
+            }
+            let mut ready = step.take_ready_planners();
+            let pending = step.take_pending_planner();
+            planner = if let Some(io) = pending {
+                io.await.unwrap()
+            } else if let Some(next) = ready.pop() {
+                next
+            } else {
+                break;
+            };
+        }
+
+        assert!(morsels >= 4);
+        assert_eq!(total_rows, n);
+        assert!(
+            merging.merged_calls.load(Ordering::SeqCst) > 0,
+            "test must exercise multi-range merging in MergingAllocReader"
+        );
+        assert_eq!(merging.live_allocated(), 0);
+        assert_eq!(split_ctx.budget.live_bytes(), 0);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[tokio::test]
+    async fn merging_reader_async_range_broker_prefetch_live_allocations_bounded_by_budget()
+     {
+        // Separated ranges (100-byte gaps so `coalesce_adjacent_ranges_bounded`
+        // keeps them as single-member requests while `MergingAllocReader` merges
+        // them into one backing allocation covering 0..2475).
+        let data =
+            Bytes::from((0..5000usize).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+        let merging = MergingAllocReader::new(data.clone());
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+        let metrics = ExecutionPlanMetricsSet::new();
+        let split_ctx = Arc::new(SplitContext::new(
+            ParquetSplitConfig {
+                enabled: true,
+                prefetch_rg_ranges: true,
+                ..Default::default()
+            },
+            Some(Arc::clone(&pool)),
+            metrics,
+        ));
+
+        let shared_key = (0u64, 375u64);
+        let priv0_key = (375u64, 1375u64);
+        let priv1_key = (1375u64, 2375u64);
+        let counts = HashMap::from([(shared_key, 2usize)]);
+        // Column-chunk boundaries keep all three contiguous ranges as
+        // single-member requests while MergingAllocReader merges all 2375 bytes
+        // into one backing allocation.
+        let broker = Arc::new(AsyncRangeBroker::new_with_boundaries(
+            counts,
+            vec![375, 1375],
+            Arc::clone(&split_ctx),
+        ));
+
+        let mut reader: Box<dyn AsyncFileReader> = Box::new(merging.clone());
+        broker
+            .prefetch_ranges(
+                &[shared_key, priv0_key, priv1_key],
+                "prefetch_test",
+                &mut reader,
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            merging.merged_calls.load(Ordering::SeqCst) > 0,
+            "MergingAllocReader must merge the single-member requests into one allocation"
+        );
+        // Every shared and private entry is detached, so the merged backing
+        // buffer is dropped immediately and never exceeds `budget.live_bytes()`.
+        assert_eq!(
+            merging.live_allocated(),
+            0,
+            "prefetched entries must not pin merged store allocation ({} B vs budget {} B)",
+            merging.live_allocated(),
+            split_ctx.budget.live_bytes()
+        );
+        assert_eq!(split_ctx.budget.live_bytes(), 2375);
+        assert!(merging.live_allocated() <= split_ctx.budget.live_bytes());
+
+        // Resolve slice 0 & slice 1 from the broker with zero additional storage reads.
+        let mut tracker0 = Phase2SliceTracker::new(Arc::clone(&broker), vec![shared_key]);
+        let mut admitted0: Option<(Phase2BudgetLease, SplitDecodedLease)> = None;
+        let views0 = broker
+            .resolve_ranges(
+                &[0..375, 375..1375],
+                &mut tracker0,
+                RangeAdmission::Phase1 {
+                    phase2_candidates: &[],
+                    decoded_estimate: 512,
+                    out_leases: &mut admitted0,
+                },
+                "slice0",
+                |_| async { panic!("slice 0 must be served from prefetch cache") },
+            )
+            .await
+            .unwrap();
+        assert_eq!(views0[0], data.slice(0..375));
+        assert_eq!(views0[1], data.slice(375..1375));
+        drop(views0);
+        drop(admitted0);
+        drop(tracker0);
+        assert_eq!(merging.live_allocated(), 0);
+        assert_eq!(split_ctx.budget.live_bytes(), 375 + 1000);
+
+        let mut tracker1 = Phase2SliceTracker::new(Arc::clone(&broker), vec![shared_key]);
+        let mut admitted1: Option<(Phase2BudgetLease, SplitDecodedLease)> = None;
+        let views1 = broker
+            .resolve_ranges(
+                &[0..375, 1375..2375],
+                &mut tracker1,
+                RangeAdmission::Phase1 {
+                    phase2_candidates: &[],
+                    decoded_estimate: 512,
+                    out_leases: &mut admitted1,
+                },
+                "slice1",
+                |_| async { panic!("slice 1 must be served from prefetch cache") },
+            )
+            .await
+            .unwrap();
+        assert_eq!(views1[0], data.slice(0..375));
+        assert_eq!(views1[1], data.slice(1375..2375));
+        drop(views1);
+        drop(admitted1);
+        drop(tracker1);
+        assert_eq!(merging.live_allocated(), 0);
+        assert_eq!(split_ctx.budget.live_bytes(), 0);
         assert_eq!(pool.reserved(), 0);
     }
 }

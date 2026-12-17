@@ -8867,3 +8867,112 @@ async fn adaptive_intra_rg_splitting_filtered_prefetch_tight_cap_multi_lane_no_f
     }
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adaptive_intra_rg_splitting_preserves_bulk_decode_fast_path_metrics()
+-> Result<()> {
+    // Regression test: split row groups in `FilteredBufferedReaders` must route
+    // through `AdaptiveRowFilterContext::assign_rg` so zero-payload fast-path
+    // BulkDecode and narrow-payload ForceBulk survive auto-splitting instead of
+    // forcing every slice through RowFilter.
+    let dir = TempDir::new()?;
+    write_tsbs_like_parquet(
+        &dir.path().join("bulk_split.parquet"),
+        &[(0, 300_000), (300_000, 300_000)],
+        true,
+    )?;
+
+    let make_ctx = |mode: &str, adaptive_cfg: Option<AdaptiveRowFilterConfig>| {
+        let dir_path = dir.path().to_str().unwrap().to_owned();
+        let mode = mode.to_owned();
+        async move {
+            let mut cfg = SessionConfig::new().with_target_partitions(4);
+            cfg.options_mut().execution.parquet.pushdown_filters = true;
+            cfg.options_mut().execution.parquet.enable_page_index = true;
+            cfg.options_mut().execution.collect_statistics = false;
+            if let Some(ac) = adaptive_cfg {
+                cfg.set_extension(Arc::new(ac));
+            }
+            let ctx = SessionContext::new_with_config(cfg);
+            ctx.register_parquet("t", &dir_path, ParquetReadOptions::default())
+                .await?;
+            ctx.sql(&format!("SET datafusion.execution.morsel_mode = '{mode}'"))
+                .await?;
+            Ok::<_, datafusion::error::DataFusionError>(ctx)
+        }
+    };
+
+    let stock = make_ctx("off", None).await?;
+    let native = make_ctx("required", None).await?;
+
+    // 1. Zero-payload fast-path BulkDecode: predicate column IS the only
+    //    projected column -> must split both RGs AND preserve fast-path BulkDecode!
+    let sql_fast_bulk = "SELECT SUM(usage_system) AS s FROM t WHERE usage_system > 10";
+    let expected_fast = stock.sql(sql_fast_bulk).await?.collect().await?;
+    let plan_fast = native
+        .sql(sql_fast_bulk)
+        .await?
+        .create_physical_plan()
+        .await?;
+    let actual_fast = collect(Arc::clone(&plan_fast), native.task_ctx()).await?;
+    assert_eq!(
+        batches_to_sort_string(&actual_fast),
+        batches_to_sort_string(&expected_fast)
+    );
+    assert_eq!(metric(plan_fast.as_ref(), "parquet_split_row_groups"), 2);
+    assert!(metric(plan_fast.as_ref(), "parquet_split_slices") >= 4);
+    assert_eq!(
+        metric(plan_fast.as_ref(), "adaptive_fast_path_bulk_rgs"),
+        2,
+        "zero-payload filtered split RGs must use fast-path BulkDecode"
+    );
+    assert_eq!(metric(plan_fast.as_ref(), "adaptive_bulk_decode_rgs"), 2);
+    assert_eq!(metric(plan_fast.as_ref(), "adaptive_row_filter_rgs"), 0);
+
+    // 2. Narrow static payload (`usage_user` 8B + `ts_sec` 8B in predicate vs
+    //    `usage_system` 4B payload: 4*3 < 16) selects ForceBulk automatically
+    //    and matches partially in both RGs -> must split both RGs AND run BulkDecode!
+    let sql_narrow = "SELECT MAX(usage_user) AS mu, MAX(ts_sec) AS mt, SUM(usage_system) AS s \
+                      FROM t WHERE usage_user > 25.0 AND (ts_sec % 100) > 10";
+    let expected_narrow = stock.sql(sql_narrow).await?.collect().await?;
+    let plan_narrow = native.sql(sql_narrow).await?.create_physical_plan().await?;
+    let actual_narrow = collect(Arc::clone(&plan_narrow), native.task_ctx()).await?;
+    assert_eq!(
+        batches_to_sort_string(&actual_narrow),
+        batches_to_sort_string(&expected_narrow)
+    );
+    assert_eq!(metric(plan_narrow.as_ref(), "parquet_split_row_groups"), 2);
+    assert!(metric(plan_narrow.as_ref(), "parquet_split_slices") >= 4);
+    assert_eq!(
+        metric(plan_narrow.as_ref(), "adaptive_bulk_decode_rgs"),
+        2,
+        "narrow-payload filtered split RGs must preserve BulkDecode"
+    );
+    assert_eq!(metric(plan_narrow.as_ref(), "adaptive_row_filter_rgs"), 0);
+
+    // 3. Alternating mode across 2 split RGs exercises both RowFilter (1 RG,
+    //    including scaled Auto Mask policy on dense predicates) and BulkDecode
+    //    (1 RG) with exact parity against stock DataFusion.
+    let sql_dense = "SELECT MAX(usage_user) AS m, SUM(usage_system) AS s \
+                     FROM t WHERE usage_system > 50";
+    let expected_dense = stock.sql(sql_dense).await?.collect().await?;
+    let alt = make_ctx(
+        "required",
+        Some(AdaptiveRowFilterConfig {
+            mode: AdaptiveRowFilterMode::AlternateForTest,
+            ..Default::default()
+        }),
+    )
+    .await?;
+    let plan_alt = alt.sql(sql_dense).await?.create_physical_plan().await?;
+    let actual_alt = collect(Arc::clone(&plan_alt), alt.task_ctx()).await?;
+    assert_eq!(
+        batches_to_sort_string(&actual_alt),
+        batches_to_sort_string(&expected_dense)
+    );
+    assert_eq!(metric(plan_alt.as_ref(), "parquet_split_row_groups"), 2);
+    assert_eq!(metric(plan_alt.as_ref(), "adaptive_row_filter_rgs"), 1);
+    assert_eq!(metric(plan_alt.as_ref(), "adaptive_bulk_decode_rgs"), 1);
+
+    Ok(())
+}
