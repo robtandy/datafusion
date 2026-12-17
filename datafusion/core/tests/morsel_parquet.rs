@@ -8129,3 +8129,592 @@ async fn adaptive_intra_rg_splitting_with_access_plan_evolution_source_and_hash_
 
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adaptive_intra_rg_splitting_wrapper_skipped_file_does_not_hang() -> Result<()> {
+    // Regression test for WaitSplitWave hang: a wrapping FileSource may return
+    // `Ok(None)` from `MorselPlanner::plan` for a file without ever calling
+    // into `ParquetOpenState::record_file_pruned`. The remaining lane holding
+    // a >256Ki-row RG must settle as soon as the sibling lane exits instead of
+    // waiting forever.
+    use datafusion::datasource::listing::PartitionedFile;
+    use datafusion::datasource::physical_plan::{
+        FileGroup, FileScanConfigBuilder, ParquetSource,
+    };
+    use datafusion::datasource::source::DataSourceExec;
+    use datafusion::execution::object_store::ObjectStoreUrl;
+    use datafusion_datasource::morsel::{MorselPlan, MorselPlanner, Morselizer};
+    use object_store::ObjectMeta;
+    use object_store::path::Path as ObjectPath;
+
+    #[derive(Debug)]
+    struct EmptySkipPlanner;
+    impl MorselPlanner for EmptySkipPlanner {
+        fn plan(self: Box<Self>) -> Result<Option<MorselPlan>> {
+            Ok(None)
+        }
+    }
+
+    #[derive(Debug)]
+    struct SkippingWrapperMorselizer {
+        inner: Box<dyn Morselizer>,
+        skipped_path: String,
+    }
+    impl Morselizer for SkippingWrapperMorselizer {
+        fn plan_file(&self, file: PartitionedFile) -> Result<Box<dyn MorselPlanner>> {
+            if file.object_meta.location.as_ref() == self.skipped_path {
+                return Ok(Box::new(EmptySkipPlanner));
+            }
+            self.inner.plan_file(file)
+        }
+    }
+
+    #[derive(Debug)]
+    struct SkippingWrapperSource {
+        inner: ParquetSource,
+        skipped_path: String,
+    }
+    impl datafusion::datasource::physical_plan::FileSource for SkippingWrapperSource {
+        fn create_file_opener(
+            &self,
+            args: &datafusion::datasource::physical_plan::FileSourceArgs,
+            partition: usize,
+        ) -> Result<Arc<dyn datafusion_datasource::file_stream::FileOpener>> {
+            self.inner.create_file_opener(args, partition)
+        }
+        fn inner_parquet_source(&self) -> Option<&dyn std::any::Any> {
+            Some(&self.inner)
+        }
+        fn create_buffered_morselizer(
+            &self,
+            base_config: &datafusion::datasource::physical_plan::FileScanConfig,
+            context: &Arc<datafusion::execution::TaskContext>,
+            adaptive_context: Option<Arc<dyn std::any::Any + Send + Sync>>,
+        ) -> Result<Option<Box<dyn Morselizer>>> {
+            let Some(inner) =
+                datafusion::datasource::physical_plan::FileSource::create_buffered_morselizer(
+                    &self.inner,
+                    base_config,
+                    context,
+                    adaptive_context,
+                )?
+            else {
+                return Ok(None);
+            };
+            Ok(Some(Box::new(SkippingWrapperMorselizer {
+                inner,
+                skipped_path: self.skipped_path.clone(),
+            })))
+        }
+        fn table_schema(&self) -> &datafusion_datasource::TableSchema {
+            self.inner.table_schema()
+        }
+        fn filter(&self) -> Option<Arc<dyn datafusion::physical_plan::PhysicalExpr>> {
+            self.inner.filter()
+        }
+        fn projection(
+            &self,
+        ) -> Option<&datafusion_physical_expr::projection::ProjectionExprs> {
+            self.inner.projection()
+        }
+        fn metrics(
+            &self,
+        ) -> &datafusion::physical_plan::metrics::ExecutionPlanMetricsSet {
+            self.inner.metrics()
+        }
+        fn file_type(&self) -> &str {
+            "skipping_wrapper_parquet"
+        }
+        fn try_pushdown_projection(
+            &self,
+            projection: &datafusion_physical_expr::projection::ProjectionExprs,
+        ) -> Result<Option<Arc<dyn datafusion::datasource::physical_plan::FileSource>>>
+        {
+            let Some(updated) = self.inner.try_pushdown_projection(projection)? else {
+                return Ok(None);
+            };
+            Ok(Some(Arc::new(Self {
+                inner: updated.downcast_ref::<ParquetSource>().unwrap().clone(),
+                skipped_path: self.skipped_path.clone(),
+            })))
+        }
+        fn apply_expressions(
+            &self,
+            f: &mut dyn FnMut(
+                &Arc<dyn datafusion::physical_plan::PhysicalExpr>,
+            )
+                -> Result<datafusion::common::tree_node::TreeNodeRecursion>,
+        ) -> Result<datafusion::common::tree_node::TreeNodeRecursion> {
+            self.inner.apply_expressions(f)
+        }
+    }
+
+    #[derive(Debug)]
+    struct SkippingWrapperProvider {
+        schema: Arc<Schema>,
+        files: Vec<PartitionedFile>,
+        skipped_path: String,
+    }
+    #[async_trait::async_trait]
+    impl datafusion::catalog::TableProvider for SkippingWrapperProvider {
+        fn schema(&self) -> Arc<Schema> {
+            Arc::clone(&self.schema)
+        }
+        fn table_type(&self) -> datafusion::logical_expr::TableType {
+            datafusion::logical_expr::TableType::Base
+        }
+        async fn scan(
+            &self,
+            _state: &dyn datafusion::catalog::Session,
+            projection: Option<&Vec<usize>>,
+            _filters: &[datafusion::prelude::Expr],
+            limit: Option<usize>,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            let source = Arc::new(SkippingWrapperSource {
+                inner: ParquetSource::new(Arc::clone(&self.schema)),
+                skipped_path: self.skipped_path.clone(),
+            });
+            let config =
+                FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source)
+                    .with_file_group(FileGroup::new(self.files.clone()))
+                    .with_projection_indices(projection.cloned())?
+                    .with_limit(limit)
+                    .build();
+            Ok(DataSourceExec::from_data_source(config))
+        }
+    }
+
+    let dir = TempDir::new()?;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("val", DataType::Int32, false),
+    ]));
+    let real_path = dir.path().join("real_300k.parquet");
+    let skipped_path = dir.path().join("skipped_by_wrapper.parquet");
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(300_000))
+        .set_data_page_row_count_limit(32_768)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .build();
+    let mut writer = ArrowWriter::try_new(
+        File::create(&real_path)?,
+        Arc::clone(&schema),
+        Some(props),
+    )?;
+    let ids: Vec<i64> = (0..300_000).collect();
+    let vals: Vec<i32> = ids.iter().map(|&i| (i % 97) as i32).collect();
+    let expected_sum: i64 = vals.iter().map(|&v| i64::from(v)).sum();
+    writer.write(&RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(Int32Array::from(vals)),
+        ],
+    )?)?;
+    writer.close()?;
+    // Create an empty placeholder file for the skipped entry (never opened by Parquet).
+    File::create(&skipped_path)?;
+
+    let real_loc = ObjectPath::from_filesystem_path(&real_path).unwrap();
+    let skipped_loc = ObjectPath::from_filesystem_path(&skipped_path).unwrap();
+    let files = vec![
+        PartitionedFile::from(ObjectMeta {
+            location: real_loc,
+            last_modified: Default::default(),
+            size: std::fs::metadata(&real_path)?.len(),
+            e_tag: None,
+            version: None,
+        }),
+        PartitionedFile::from(ObjectMeta {
+            location: skipped_loc.clone(),
+            last_modified: Default::default(),
+            size: 0,
+            e_tag: None,
+            version: None,
+        }),
+    ];
+    let provider = Arc::new(SkippingWrapperProvider {
+        schema,
+        files,
+        skipped_path: skipped_loc.to_string(),
+    });
+
+    let cfg = SessionConfig::new().with_target_partitions(4);
+    let ctx = SessionContext::new_with_config(cfg);
+    ctx.register_table("evo", provider)?;
+    ctx.sql("SET datafusion.execution.morsel_mode = 'required'")
+        .await?;
+
+    let plan = ctx
+        .sql("SELECT COUNT(*) AS n, SUM(val) AS s FROM evo")
+        .await?
+        .create_physical_plan()
+        .await?;
+    let actual = timeout(
+        Duration::from_secs(10),
+        collect(Arc::clone(&plan), ctx.task_ctx()),
+    )
+    .await
+    .expect("WaitSplitWave hung when wrapping FileSource skipped a file")?;
+    assert_eq!(
+        actual[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        300_000
+    );
+    assert_eq!(
+        actual[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        expected_sum
+    );
+    assert_eq!(metric(plan.as_ref(), "parquet_split_row_groups"), 1);
+    assert!(metric(plan.as_ref(), "parquet_morsels_claimed") > 1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adaptive_intra_rg_splitting_remote_latency_store_batches_requests() -> Result<()>
+{
+    // Regression test for remote-store per-request latency: on a simulated
+    // remote ObjectStore injecting 20ms latency per GET, a split row group must
+    // batch/prefetch its slice ranges rather than issuing one sequential
+    // get_byte_ranges request per slice.
+    use bytes::Bytes;
+    use datafusion::datasource::listing::PartitionedFile;
+    use datafusion::datasource::physical_plan::{
+        FileGroup, FileScanConfigBuilder, ParquetSource,
+    };
+    use datafusion::datasource::source::DataSourceExec;
+    use datafusion::execution::object_store::ObjectStoreUrl;
+    use futures::stream::BoxStream;
+    use object_store::local::LocalFileSystem;
+    use object_store::path::Path as ObjectPath;
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+        ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    };
+    use std::ops::Range;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use url::Url;
+
+    #[derive(Debug)]
+    struct LatencyObjectStore {
+        inner: Arc<LocalFileSystem>,
+        latency: Duration,
+        get_requests: Arc<AtomicUsize>,
+    }
+
+    impl std::fmt::Display for LatencyObjectStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "LatencyObjectStore({:?})", self.latency)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for LatencyObjectStore {
+        async fn put_opts(
+            &self,
+            _location: &ObjectPath,
+            _payload: PutPayload,
+            _opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            unimplemented!()
+        }
+        async fn put_multipart_opts(
+            &self,
+            _location: &ObjectPath,
+            _opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            unimplemented!()
+        }
+        async fn get_opts(
+            &self,
+            location: &ObjectPath,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            if !options.head {
+                self.get_requests.fetch_add(1, Ordering::Relaxed);
+                tokio::time::sleep(self.latency).await;
+            }
+            self.inner.get_opts(location, options).await
+        }
+        async fn get_ranges(
+            &self,
+            location: &ObjectPath,
+            ranges: &[Range<u64>],
+        ) -> object_store::Result<Vec<Bytes>> {
+            self.get_requests.fetch_add(1, Ordering::Relaxed);
+            tokio::time::sleep(self.latency).await;
+            self.inner.get_ranges(location, ranges).await
+        }
+        fn list(
+            &self,
+            prefix: Option<&ObjectPath>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+        fn list_with_offset(
+            &self,
+            prefix: Option<&ObjectPath>,
+            offset: &ObjectPath,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list_with_offset(prefix, offset)
+        }
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&ObjectPath>,
+        ) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        fn delete_stream(
+            &self,
+            _locations: BoxStream<'static, object_store::Result<ObjectPath>>,
+        ) -> BoxStream<'static, object_store::Result<ObjectPath>> {
+            unimplemented!()
+        }
+        async fn copy_opts(
+            &self,
+            _from: &ObjectPath,
+            _to: &ObjectPath,
+            _options: CopyOptions,
+        ) -> object_store::Result<()> {
+            unimplemented!()
+        }
+    }
+
+    #[derive(Debug)]
+    struct RemoteTableProvider {
+        url: ObjectStoreUrl,
+        schema: Arc<Schema>,
+        files: Vec<PartitionedFile>,
+    }
+    #[async_trait::async_trait]
+    impl datafusion::catalog::TableProvider for RemoteTableProvider {
+        fn schema(&self) -> Arc<Schema> {
+            Arc::clone(&self.schema)
+        }
+        fn table_type(&self) -> datafusion::logical_expr::TableType {
+            datafusion::logical_expr::TableType::Base
+        }
+        fn supports_filters_pushdown(
+            &self,
+            filters: &[&datafusion::prelude::Expr],
+        ) -> Result<Vec<datafusion::logical_expr::TableProviderFilterPushDown>> {
+            Ok(vec![
+                datafusion::logical_expr::TableProviderFilterPushDown::Inexact;
+                filters.len()
+            ])
+        }
+        async fn scan(
+            &self,
+            _state: &dyn datafusion::catalog::Session,
+            projection: Option<&Vec<usize>>,
+            _filters: &[datafusion::prelude::Expr],
+            limit: Option<usize>,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            let source = Arc::new(ParquetSource::new(Arc::clone(&self.schema)));
+            let config = FileScanConfigBuilder::new(self.url.clone(), source)
+                .with_file_group(FileGroup::new(self.files.clone()))
+                .with_projection_indices(projection.cloned())?
+                .with_limit(limit)
+                .build();
+            Ok(DataSourceExec::from_data_source(config))
+        }
+    }
+
+    let dir = TempDir::new()?;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("ts_sec", DataType::Int64, false),
+        Field::new("host", DataType::Utf8, false),
+        Field::new("usage_user", DataType::Float64, false),
+        Field::new("usage_system", DataType::Int32, true),
+    ]));
+    // 1 file x 4 large RGs x 300K rows = 1.2M rows (on workers=4, 4 RGs < 2*4 -> splits!)
+    let multi_rg_path = dir.path().join("multi_rg.parquet");
+    write_tsbs_like_parquet(
+        &multi_rg_path,
+        &[
+            (0, 300_000),
+            (300_000, 300_000),
+            (600_000, 300_000),
+            (900_000, 300_000),
+        ],
+        true,
+    )?;
+    // 1 file x 1 giant RG x 1M rows (TSBS single-RG pattern -> ~8 slices!)
+    let single_rg_path = dir.path().join("single_1m.parquet");
+    write_tsbs_like_parquet(&single_rg_path, &[(0, 1_000_000)], true)?;
+
+    let local_fs = Arc::new(LocalFileSystem::new_with_prefix(dir.path())?);
+    let latency = Duration::from_millis(20);
+    let remote_url = ObjectStoreUrl::parse("mock://remote")?;
+
+    let make_ctx = |mode: &str, pushdown: bool| {
+        let local_fs = Arc::clone(&local_fs);
+        let remote_url = remote_url.clone();
+        let schema = Arc::clone(&schema);
+        let multi_size = std::fs::metadata(&multi_rg_path).unwrap().len();
+        let single_size = std::fs::metadata(&single_rg_path).unwrap().len();
+        let mode = mode.to_owned();
+        async move {
+            let get_requests = Arc::new(AtomicUsize::new(0));
+            let store = Arc::new(LatencyObjectStore {
+                inner: local_fs,
+                latency,
+                get_requests: Arc::clone(&get_requests),
+            });
+            let mut cfg = SessionConfig::new().with_target_partitions(4);
+            cfg.options_mut().execution.parquet.pushdown_filters = pushdown;
+            cfg.options_mut().execution.parquet.enable_page_index = true;
+            cfg.options_mut().execution.collect_statistics = false;
+            let ctx = SessionContext::new_with_config(cfg);
+            ctx.register_object_store(&Url::parse("mock://remote").unwrap(), store);
+            ctx.sql("SET datafusion.runtime.metadata_cache_limit = '0'")
+                .await?;
+            ctx.register_table(
+                "multi_rg",
+                Arc::new(RemoteTableProvider {
+                    url: remote_url.clone(),
+                    schema: Arc::clone(&schema),
+                    files: vec![PartitionedFile::from(ObjectMeta {
+                        location: ObjectPath::from("multi_rg.parquet"),
+                        last_modified: Default::default(),
+                        size: multi_size,
+                        e_tag: None,
+                        version: None,
+                    })],
+                }),
+            )?;
+            ctx.register_table(
+                "single_rg",
+                Arc::new(RemoteTableProvider {
+                    url: remote_url,
+                    schema,
+                    files: vec![PartitionedFile::from(ObjectMeta {
+                        location: ObjectPath::from("single_1m.parquet"),
+                        last_modified: Default::default(),
+                        size: single_size,
+                        e_tag: None,
+                        version: None,
+                    })],
+                }),
+            )?;
+            ctx.sql(&format!("SET datafusion.execution.morsel_mode = '{mode}'"))
+                .await?;
+            Ok::<_, datafusion::error::DataFusionError>((ctx, get_requests))
+        }
+    };
+
+    for pushdown in [false, true] {
+        let (stock, _) = make_ctx("off", pushdown).await?;
+        let (native, native_reqs) = make_ctx("required", pushdown).await?;
+
+        // Workload 1: 1 file x 4 RGs x 300K rows, GROUP BY (8+ split slices across 4 RGs)
+        let sql_multi = "SELECT host, COUNT(*) AS n, MAX(usage_user) AS max_u FROM multi_rg GROUP BY host ORDER BY host";
+        let expected = stock.sql(sql_multi).await?.collect().await?;
+        native_reqs.store(0, Ordering::Relaxed);
+        let plan = native.sql(sql_multi).await?.create_physical_plan().await?;
+        let actual = collect(Arc::clone(&plan), native.task_ctx()).await?;
+        let reqs_multi = native_reqs.load(Ordering::Relaxed);
+        assert_eq!(
+            batches_to_sort_string(&actual),
+            batches_to_sort_string(&expected),
+            "remote multi_rg parity mismatch (pushdown={pushdown})"
+        );
+        let split_rgs = metric(plan.as_ref(), "parquet_split_row_groups");
+        let split_slices = metric(plan.as_ref(), "parquet_split_slices");
+        assert_eq!(split_rgs, 4);
+        assert!(
+            split_slices >= 8,
+            "expected >= 8 slices, got {split_slices}"
+        );
+        // Must NOT issue one sequential GET per slice (footer + page index +
+        // coalesced RG fetches stay well below split_slices + overhead).
+        let storage_fetches = metric(plan.as_ref(), "parquet_split_storage_requests");
+        assert!(
+            storage_fetches <= split_rgs * 2,
+            "expected batched storage requests <= {} (got {storage_fetches} across {split_slices} slices, total store GETs={reqs_multi}, pushdown={pushdown})",
+            split_rgs * 2
+        );
+        assert!(
+            reqs_multi <= split_slices,
+            "expected total store GETs ({reqs_multi}) <= split_slices ({split_slices}) (pushdown={pushdown})"
+        );
+
+        // Workload 2: 1 file x 1 RG x 1M rows, TSBS groupby-orderby-limit (~8 slices)
+        // `ts_sec < 1452400000` partially matches (~793K of 1M rows), exercising
+        // both plain batched prefetch (pushdown=false) and Phase-1 batched
+        // prefetch + concurrent Phase-2 lanes (pushdown=true).
+        let sql_tsbs = "SELECT (ts_sec / 60) * 60 AS minute, MAX(usage_user) AS max_u \
+                        FROM single_rg WHERE ts_sec < 1452400000 \
+                        GROUP BY minute ORDER BY minute DESC LIMIT 5";
+        let expected_tsbs = stock.sql(sql_tsbs).await?.collect().await?;
+        native_reqs.store(0, Ordering::Relaxed);
+        let plan_tsbs = native.sql(sql_tsbs).await?.create_physical_plan().await?;
+        let start = std::time::Instant::now();
+        let actual_tsbs = collect(Arc::clone(&plan_tsbs), native.task_ctx()).await?;
+        let elapsed_tsbs = start.elapsed();
+        let reqs_tsbs = native_reqs.load(Ordering::Relaxed);
+        assert_eq!(
+            batches_to_sort_string(&actual_tsbs),
+            batches_to_sort_string(&expected_tsbs),
+            "remote single_rg TSBS parity mismatch (pushdown={pushdown})"
+        );
+        let tsbs_slices = metric(plan_tsbs.as_ref(), "parquet_split_slices");
+        assert_eq!(metric(plan_tsbs.as_ref(), "parquet_split_row_groups"), 1);
+        assert!(
+            tsbs_slices >= 6,
+            "expected >= 6 slices on 1M-row RG, got {tsbs_slices}"
+        );
+        // Sequential per-slice GETs would require >= tsbs_slices * 20ms in serial
+        // RTTs alone; batched prefetching + concurrent Phase-2 keeps store GETs
+        // bounded and avoids sequential per-slice stalls.
+        if !pushdown {
+            assert!(
+                reqs_tsbs < tsbs_slices,
+                "plain batched prefetch should use < {tsbs_slices} total GETs (got {reqs_tsbs}, elapsed={elapsed_tsbs:?})"
+            );
+        } else {
+            // Even with RowFilter Phase-1 + Phase-2, batched Phase-1 + concurrent
+            // Phase-2 completes far faster than sequential per-slice RTTs.
+            assert!(
+                elapsed_tsbs < Duration::from_millis(1500),
+                "expected remote TSBS query to avoid sequential per-slice stalls (elapsed={elapsed_tsbs:?}, reqs={reqs_tsbs}, slices={tsbs_slices})"
+            );
+
+            // Also test the fully-matched RG path (TSBS RG 0: predicate matches
+            // entire RG so `install_filter == false`), verifying all slices
+            // prefetch in < tsbs_slices total GETs instead of 1 GET per slice!
+            let sql_full = "SELECT (ts_sec / 60) * 60 AS minute, MAX(usage_user) AS max_u \
+                            FROM single_rg WHERE ts_sec < 2000000000 \
+                            GROUP BY minute ORDER BY minute DESC LIMIT 5";
+            let expected_full = stock.sql(sql_full).await?.collect().await?;
+            native_reqs.store(0, Ordering::Relaxed);
+            let plan_full = native.sql(sql_full).await?.create_physical_plan().await?;
+            let actual_full = collect(Arc::clone(&plan_full), native.task_ctx()).await?;
+            let reqs_full = native_reqs.load(Ordering::Relaxed);
+            assert_eq!(
+                batches_to_sort_string(&actual_full),
+                batches_to_sort_string(&expected_full),
+                "remote fully-matched RG parity mismatch"
+            );
+            let full_slices = metric(plan_full.as_ref(), "parquet_split_slices");
+            assert_eq!(metric(plan_full.as_ref(), "parquet_split_row_groups"), 1);
+            assert!(full_slices >= 6);
+            assert!(
+                reqs_full < full_slices,
+                "fully-matched split RG should batch prefetch in < {full_slices} GETs (got {reqs_full})"
+            );
+        }
+    }
+
+    Ok(())
+}

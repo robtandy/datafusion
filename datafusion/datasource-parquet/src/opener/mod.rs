@@ -1997,6 +1997,16 @@ impl RowGroupsPrunedParquetOpen {
                     row_groups_pruned_dynamic,
                 }) {
                     Ok(split_readers) => {
+                        let split_readers = match (split_readers, prepared.direct_store) {
+                            (BufferedReaders::SplitPlain(split), Some(store)) => {
+                                BufferedReaders::SplitPlain(split.attach_prefetcher(
+                                    store,
+                                    prepared.partitioned_file.object_meta.location,
+                                    prepared.metric_set,
+                                ))
+                            }
+                            (readers, _) => readers,
+                        };
                         return Ok(ParquetOpenState::Buffered(Box::new(split_readers)));
                     }
                     Err(returned) => {

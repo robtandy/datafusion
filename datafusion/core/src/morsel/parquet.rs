@@ -3408,19 +3408,30 @@ impl Drop for LimitedDistinctSeedGuard {
     }
 }
 
-struct SplitWaveAbortGuard(Option<Arc<ParquetSplitScanInfo>>);
+struct SplitWaveLaneGuard {
+    info: Arc<ParquetSplitScanInfo>,
+    completed_cleanly: bool,
+}
 
-impl SplitWaveAbortGuard {
-    fn disarm(&mut self) {
-        self.0 = None;
+impl SplitWaveLaneGuard {
+    fn new(info: Arc<ParquetSplitScanInfo>) -> Self {
+        Self {
+            info,
+            completed_cleanly: false,
+        }
+    }
+
+    fn mark_clean(&mut self) {
+        self.completed_cleanly = true;
     }
 }
 
-impl Drop for SplitWaveAbortGuard {
+impl Drop for SplitWaveLaneGuard {
     fn drop(&mut self) {
-        if let Some(info) = self.0.take() {
-            info.notify_lane_abort();
+        if !self.completed_cleanly {
+            self.info.notify_lane_abort();
         }
+        self.info.notify_lane_exit();
     }
 }
 
@@ -3439,14 +3450,14 @@ struct FileWork {
 
 impl FileWork {
     async fn produce(&self, lane_id: usize) -> Result<()> {
-        let mut wave_guard = SplitWaveAbortGuard(Some(Arc::clone(&self.split_scan_info)));
+        let mut wave_guard = SplitWaveLaneGuard::new(Arc::clone(&self.split_scan_info));
         let is_seed_lane = lane_id < self.seed_lanes;
         if !is_seed_lane && let Some(t) = &self.topn_threshold {
             let mut cancel_rx = self.publish.cancel_rx();
             tokio::select! {
                 biased;
                 _ = cancel_rx.wait_for(|&c| c) => {
-                    wave_guard.disarm();
+                    wave_guard.mark_clean();
                     return Ok(());
                 }
                 () = t.wait_seed_gate() => {}
@@ -3460,7 +3471,7 @@ impl FileWork {
             tokio::select! {
                 biased;
                 _ = cancel_rx.wait_for(|&c| c) => {
-                    wave_guard.disarm();
+                    wave_guard.mark_clean();
                     return Ok(());
                 }
                 () = ld.wait_seed() => {}
@@ -3497,7 +3508,7 @@ impl FileWork {
             // Files pruned without publishing a reader may not suspend in I/O.
             tokio::task::coop::consume_budget().await;
         }
-        wave_guard.disarm();
+        wave_guard.mark_clean();
         Ok(())
     }
 
