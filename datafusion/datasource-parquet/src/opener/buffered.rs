@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use arrow::array::RecordBatch;
@@ -1229,6 +1229,7 @@ pub fn capture_rg_handle<R>(f: impl FnOnce() -> R) -> (R, Option<RgProbeHandle>)
 }
 
 const DEFAULT_MIN_ROW_GROUP_ROWS: usize = 1 << 20;
+const DEFAULT_AUTO_MIN_ROW_GROUP_ROWS: usize = (1 << 18) + 1;
 const DEFAULT_TARGET_SLICE_ROWS: usize = 1 << 17;
 const DEFAULT_SPLIT_BUFFER_CAP_BYTES: usize = 256 << 20;
 const DEFAULT_MAX_SLICE_COMPRESSED_BYTES: usize = 16 << 20;
@@ -1269,6 +1270,18 @@ pub struct ParquetSplitConfig {
     /// Maximum ratio of summed per-slice requested bytes to unique requested
     /// bytes before rejecting a row group (default: 2.0).
     pub max_decode_amplification: f64,
+    /// Optional upper bound on total surviving row groups across the scan;
+    /// when `Some(limit)`, splitting is skipped once the scan has at least
+    /// `limit` surviving row groups (`None` = always split eligible RGs).
+    pub max_surviving_row_groups: Option<usize>,
+    /// Optional target slice count per row group; when `Some(k)`, scales the
+    /// slice row target up to `max(target_slice_rows, rg_rows.div_ceil(k))`
+    /// so very large row groups stay near `k` slices (~2–4× workers).
+    pub target_slices_per_rg: Option<usize>,
+    /// Allow uniform row-range splitting when a row group lacks a Parquet
+    /// `OffsetIndex` (sharing compressed column chunks once via the range
+    /// broker within `split_buffer_cap_bytes`).
+    pub allow_unindexed: bool,
 }
 
 impl Default for ParquetSplitConfig {
@@ -1282,7 +1295,97 @@ impl Default for ParquetSplitConfig {
             max_coalesced_request_bytes: DEFAULT_MAX_COALESCED_REQUEST_BYTES,
             max_decoded_bytes: DEFAULT_MAX_DECODED_BYTES,
             max_decode_amplification: DEFAULT_MAX_DECODE_AMPLIFICATION,
+            max_surviving_row_groups: None,
+            target_slices_per_rg: None,
+            allow_unindexed: false,
         }
+    }
+}
+
+impl ParquetSplitConfig {
+    /// Default adaptive intra-row-group splitting policy used when no explicit
+    /// [`ParquetSplitConfig`] extension is attached to `SessionConfig`.
+    ///
+    /// Splits large surviving row groups (`> 256 Ki` rows) only when the scan
+    /// has fewer than `2 * workers` surviving row groups, targeting `~4 * workers`
+    /// slices with at least `128 Ki` rows per slice.
+    pub fn adaptive(workers: usize) -> Self {
+        Self {
+            enabled: workers > 1,
+            min_row_group_rows: DEFAULT_AUTO_MIN_ROW_GROUP_ROWS,
+            target_slice_rows: DEFAULT_TARGET_SLICE_ROWS,
+            max_surviving_row_groups: Some(workers.saturating_mul(2)),
+            target_slices_per_rg: Some(workers.saturating_mul(4)),
+            allow_unindexed: true,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn effective_target_slice_rows(&self, total_rows: usize) -> usize {
+        let base = self.target_slice_rows;
+        match self.target_slices_per_rg {
+            Some(target_slices) if target_slices > 0 && base > 0 => {
+                total_rows.div_ceil(target_slices).max(base)
+            }
+            _ => base,
+        }
+    }
+}
+
+/// Scan-level context passed from `ParquetScan::start` to
+/// `ParquetSource::create_adaptive_buffered_morselizer` via `SessionConfig`
+/// extensions so adaptive intra-RG splitting works transparently through
+/// wrapping [`FileSource`](datafusion_datasource::file::FileSource)
+/// implementations (such as `EvolutionSource`).
+///
+/// # Public Only for Internal Use:
+/// This is not a public API and is for internal use only; see [API policy] for details.
+///
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct ParquetSplitScanInfo {
+    /// Active morsel worker count for this scan.
+    pub workers: usize,
+    /// Total files in this scan.
+    pub total_files: usize,
+    /// Number of concurrent file-opening I/O lanes spawned for this scan.
+    pub io_lanes: usize,
+    /// True when a predicate or per-file `ParquetAccessPlan` may prune row groups.
+    pub may_prune_row_groups: bool,
+    /// True when TopN / LimitedDistinct seed gating is active on this scan.
+    pub seed_gated: bool,
+    aborted: Arc<AtomicBool>,
+    wave_tx: Arc<watch::Sender<u64>>,
+    wave_rx: watch::Receiver<u64>,
+}
+
+impl ParquetSplitScanInfo {
+    pub fn new(
+        workers: usize,
+        total_files: usize,
+        io_lanes: usize,
+        may_prune_row_groups: bool,
+        seed_gated: bool,
+    ) -> Self {
+        let (wave_tx, wave_rx) = watch::channel(0u64);
+        Self {
+            workers,
+            total_files,
+            io_lanes,
+            may_prune_row_groups,
+            seed_gated,
+            aborted: Arc::new(AtomicBool::new(false)),
+            wave_tx: Arc::new(wave_tx),
+            wave_rx,
+        }
+    }
+
+    /// Wake any file lanes waiting on the initial footer-pruning wave when a
+    /// sibling lane exits with an error or cancellation.
+    pub fn notify_lane_abort(&self) {
+        self.aborted.store(true, Ordering::Release);
+        self.wave_tx.send_modify(|v| *v = v.wrapping_add(1));
     }
 }
 
@@ -1426,17 +1529,147 @@ impl SplitMetrics {
     }
 }
 
+/// Adaptive low-row-group-count gate shared across all file lanes of one scan.
+struct SplitGate {
+    threshold: usize,
+    total_files: usize,
+    wave_size: usize,
+    may_prune_row_groups: bool,
+    files_pruned: AtomicUsize,
+    surviving_rgs: AtomicUsize,
+    aborted: Arc<AtomicBool>,
+    wave_tx: Arc<watch::Sender<u64>>,
+    wave_rx: watch::Receiver<u64>,
+}
+
+impl SplitGate {
+    fn new(threshold: usize, scan_info: Option<&ParquetSplitScanInfo>) -> Self {
+        match scan_info {
+            Some(info) => {
+                let total_files = info.total_files.max(1);
+                let wave_size = info.io_lanes.min(total_files).max(1);
+                Self {
+                    threshold,
+                    total_files,
+                    wave_size,
+                    may_prune_row_groups: info.may_prune_row_groups,
+                    files_pruned: AtomicUsize::new(0),
+                    surviving_rgs: AtomicUsize::new(0),
+                    aborted: Arc::clone(&info.aborted),
+                    wave_tx: Arc::clone(&info.wave_tx),
+                    wave_rx: info.wave_rx.clone(),
+                }
+            }
+            None => {
+                let (wave_tx, wave_rx) = watch::channel(0u64);
+                Self {
+                    threshold,
+                    total_files: 1,
+                    wave_size: 1,
+                    may_prune_row_groups: false,
+                    files_pruned: AtomicUsize::new(0),
+                    surviving_rgs: AtomicUsize::new(0),
+                    aborted: Arc::new(AtomicBool::new(false)),
+                    wave_tx: Arc::new(wave_tx),
+                    wave_rx,
+                }
+            }
+        }
+    }
+
+    fn record_file_pruned(&self, file_surviving_rgs: usize) {
+        if file_surviving_rgs > 0 {
+            self.surviving_rgs
+                .fetch_add(file_surviving_rgs, Ordering::AcqRel);
+        }
+        self.files_pruned.fetch_add(1, Ordering::AcqRel);
+        self.wave_tx.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    fn record_rgs_pruned_late(&self, pruned_count: usize) {
+        if pruned_count == 0 {
+            return;
+        }
+        let _ =
+            self.surviving_rgs
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    Some(cur.saturating_sub(pruned_count))
+                });
+        self.wave_tx.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    fn wave_settled(&self) -> bool {
+        if self.aborted.load(Ordering::Acquire) {
+            return true;
+        }
+        if !self.may_prune_row_groups && self.total_files >= self.threshold {
+            return true;
+        }
+        self.surviving_rgs.load(Ordering::Acquire) >= self.threshold
+            || self.files_pruned.load(Ordering::Acquire) >= self.wave_size
+    }
+
+    fn needs_wave_wait(&self, has_large_rg: bool) -> bool {
+        has_large_rg && self.wave_size > 1 && !self.wave_settled()
+    }
+
+    async fn wait_wave_settled(&self) {
+        let mut rx = self.wave_rx.clone();
+        loop {
+            let _ = *rx.borrow_and_update();
+            if self.wave_settled() {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    fn should_split_scan(&self) -> bool {
+        let surviving = self.surviving_rgs.load(Ordering::Acquire);
+        if surviving >= self.threshold {
+            return false;
+        }
+        let pruned = self.files_pruned.load(Ordering::Acquire);
+        if pruned >= self.total_files {
+            return true;
+        }
+        if !self.may_prune_row_groups && self.total_files >= self.threshold {
+            return false;
+        }
+        if pruned == 0 {
+            return self.total_files < self.threshold;
+        }
+        let remaining = self.total_files - pruned;
+        let projected = surviving
+            .saturating_add(remaining.saturating_mul(surviving).div_ceil(pruned));
+        projected < self.threshold
+    }
+}
+
 /// Query-wide splitting configuration, budget, and metrics shared across all
 /// file lanes of one buffered Parquet scan.
 pub(crate) struct SplitContext {
     pub(super) config: ParquetSplitConfig,
     budget: Arc<SplitBudget>,
     metrics: Arc<SplitMetrics>,
+    gate: Option<SplitGate>,
 }
 
 impl SplitContext {
+    #[cfg(test)]
     pub(crate) fn new(
         config: ParquetSplitConfig,
+        memory_pool: Option<Arc<dyn MemoryPool>>,
+        metrics: ExecutionPlanMetricsSet,
+    ) -> Self {
+        Self::new_with_scan_info(config, None, memory_pool, metrics)
+    }
+
+    pub(crate) fn new_with_scan_info(
+        config: ParquetSplitConfig,
+        scan_info: Option<&ParquetSplitScanInfo>,
         memory_pool: Option<Arc<dyn MemoryPool>>,
         metrics: ExecutionPlanMetricsSet,
     ) -> Self {
@@ -1446,15 +1679,52 @@ impl SplitContext {
             memory_pool,
             Arc::clone(&metrics),
         ));
+        let gate = config
+            .max_surviving_row_groups
+            .map(|threshold| SplitGate::new(threshold, scan_info));
         Self {
             config,
             budget,
             metrics,
+            gate,
         }
     }
 
     pub(super) fn is_enabled(&self) -> bool {
         self.config.enabled && self.config.target_slice_rows > 0
+    }
+
+    pub(super) fn record_file_pruned(&self, file_surviving_rgs: usize) {
+        if let Some(gate) = &self.gate {
+            gate.record_file_pruned(file_surviving_rgs);
+        }
+    }
+
+    pub(super) fn record_rgs_pruned_late(&self, pruned_count: usize) {
+        if let Some(gate) = &self.gate {
+            gate.record_rgs_pruned_late(pruned_count);
+        }
+    }
+
+    pub(super) fn needs_wave_wait(&self, has_large_rg: bool) -> bool {
+        self.is_enabled()
+            && self
+                .gate
+                .as_ref()
+                .is_some_and(|gate| gate.needs_wave_wait(has_large_rg))
+    }
+
+    pub(super) async fn wait_wave_settled(&self) {
+        if let Some(gate) = &self.gate {
+            gate.wait_wave_settled().await;
+        }
+    }
+
+    pub(super) fn should_split_scan(&self) -> bool {
+        if !self.is_enabled() {
+            return false;
+        }
+        self.gate.as_ref().is_none_or(SplitGate::should_split_scan)
     }
 
     /// Cheap metadata-only check used by `should_load_page_index` to decide
@@ -1465,7 +1735,7 @@ impl SplitContext {
         rg_indexes: impl Iterator<Item = usize>,
         reads_leaf: impl Fn(usize) -> bool,
     ) -> bool {
-        if !self.is_enabled() {
+        if !self.should_split_scan() {
             return false;
         }
         let schema_descr = metadata.file_metadata().schema_descr();
@@ -1475,7 +1745,7 @@ impl SplitContext {
                 continue;
             }
             any_leaf = true;
-            if is_flat_fixed_width_leaf(&schema_descr.column(leaf_idx)).is_none() {
+            if classify_flat_leaf(&schema_descr.column(leaf_idx)).is_none() {
                 return false;
             }
         }
@@ -1487,9 +1757,8 @@ impl SplitContext {
             let Ok(num_rows) = usize::try_from(rg.num_rows()) else {
                 continue;
             };
-            if num_rows < self.config.min_row_group_rows
-                || num_rows <= self.config.target_slice_rows
-            {
+            let effective_target = self.config.effective_target_slice_rows(num_rows);
+            if num_rows < self.config.min_row_group_rows || num_rows <= effective_target {
                 continue;
             }
             let all_have_offset = (0..schema_descr.num_columns()).all(|leaf_idx| {
@@ -2121,7 +2390,13 @@ fn wrap_shared_tracked_bytes(data: Bytes, lease: Arc<SplitBufferLease>) -> Bytes
     })
 }
 
-fn is_flat_fixed_width_leaf(col_desc: &ColumnDescriptor) -> Option<usize> {
+#[derive(Debug, Clone, Copy)]
+enum LeafByteWidth {
+    Fixed(usize),
+    Variable,
+}
+
+fn classify_flat_leaf(col_desc: &ColumnDescriptor) -> Option<LeafByteWidth> {
     if col_desc.max_rep_level() != 0
         || col_desc.max_def_level() > 1
         || col_desc.path().parts().len() != 1
@@ -2129,14 +2404,15 @@ fn is_flat_fixed_width_leaf(col_desc: &ColumnDescriptor) -> Option<usize> {
         return None;
     }
     match col_desc.physical_type() {
-        PhysicalType::BOOLEAN => Some(1),
-        PhysicalType::INT32 | PhysicalType::FLOAT => Some(4),
-        PhysicalType::INT64 | PhysicalType::DOUBLE => Some(8),
-        PhysicalType::INT96 => Some(12),
+        PhysicalType::BOOLEAN => Some(LeafByteWidth::Fixed(1)),
+        PhysicalType::INT32 | PhysicalType::FLOAT => Some(LeafByteWidth::Fixed(4)),
+        PhysicalType::INT64 | PhysicalType::DOUBLE => Some(LeafByteWidth::Fixed(8)),
+        PhysicalType::INT96 => Some(LeafByteWidth::Fixed(12)),
         PhysicalType::FIXED_LEN_BYTE_ARRAY => usize::try_from(col_desc.type_length())
             .ok()
-            .filter(|&n| n > 0),
-        PhysicalType::BYTE_ARRAY => None,
+            .filter(|&n| n > 0)
+            .map(LeafByteWidth::Fixed),
+        PhysicalType::BYTE_ARRAY => Some(LeafByteWidth::Variable),
     }
 }
 
@@ -2412,25 +2688,25 @@ fn plan_row_group_splits(
     if !config.enabled || config.target_slice_rows == 0 {
         return Err(UnsplitReason::Disabled);
     }
-    if !enable_page_index {
+    if !enable_page_index && !config.allow_unindexed {
         return Err(UnsplitReason::PageIndexDisabled);
     }
     let rg_meta = metadata.row_group(rg_index);
     let Ok(total_rows) = usize::try_from(rg_meta.num_rows()) else {
         return Err(UnsplitReason::BelowThreshold);
     };
-    if total_rows < config.min_row_group_rows || total_rows <= config.target_slice_rows {
+    let effective_target = config.effective_target_slice_rows(total_rows);
+    if total_rows < config.min_row_group_rows || total_rows <= effective_target {
         return Err(UnsplitReason::BelowThreshold);
     }
 
     let schema_descr = metadata.file_metadata().schema_descr();
-    let mut read_leaves: Vec<(usize, usize)> = Vec::new();
+    let mut read_leaves: Vec<(usize, LeafByteWidth)> = Vec::new();
     for leaf_idx in 0..schema_descr.num_columns() {
         if !reads_leaf(leaf_idx) {
             continue;
         }
-        let Some(byte_width) = is_flat_fixed_width_leaf(&schema_descr.column(leaf_idx))
-        else {
+        let Some(byte_width) = classify_flat_leaf(&schema_descr.column(leaf_idx)) else {
             return Err(UnsplitReason::UnsupportedColumnType);
         };
         read_leaves.push((leaf_idx, byte_width));
@@ -2439,55 +2715,114 @@ fn plan_row_group_splits(
         return Err(UnsplitReason::MetadataOnly);
     }
 
-    let Some(offset_indexes) = metadata.offset_index() else {
-        return Err(UnsplitReason::MissingOffsetIndex);
-    };
-    struct LeafOffsetInfo<'a> {
-        locations: &'a [PageLocation],
-        dict_range: Option<Range<u64>>,
-        cached: bool,
-        byte_width: usize,
+    enum LeafRangeKind<'a> {
+        Indexed {
+            locations: &'a [PageLocation],
+            dict_range: Option<Range<u64>>,
+        },
+        WholeChunk {
+            chunk_range: Range<u64>,
+        },
     }
+    struct LeafOffsetInfo<'a> {
+        range_kind: LeafRangeKind<'a>,
+        cached: bool,
+        decoded_bytes_per_row: usize,
+    }
+
+    // Match `parquet`'s `InMemoryRowGroup` lookup: when an `OffsetIndex` is
+    // loaded on `metadata` for this row group, `ParquetPushDecoder` requests
+    // page ranges; otherwise it requests whole column chunks.
+    let rg_offset_index = metadata
+        .offset_index()
+        .filter(|idx| !idx.is_empty())
+        .and_then(|idx| idx.get(rg_index));
+    let use_indexed = match rg_offset_index {
+        Some(_) => true,
+        None => {
+            if !config.allow_unindexed {
+                return Err(if !enable_page_index {
+                    UnsplitReason::PageIndexDisabled
+                } else {
+                    UnsplitReason::MissingOffsetIndex
+                });
+            }
+            false
+        }
+    };
+
     let mut leaf_offsets: Vec<LeafOffsetInfo<'_>> = Vec::with_capacity(read_leaves.len());
     let mut any_cached_leaf = false;
     let mut total_one_page_scratch: usize = 0;
     for &(leaf_idx, byte_width) in &read_leaves {
-        let Some(offset_index) = offset_indexes
-            .get(rg_index)
-            .and_then(|cols| cols.get(leaf_idx))
-        else {
-            return Err(UnsplitReason::MissingOffsetIndex);
-        };
-        let locations = offset_index.page_locations().as_slice();
         let (chunk_start, chunk_len) = rg_meta.column(leaf_idx).byte_range();
-        if !validate_offset_index(locations, total_rows, chunk_start, chunk_len) {
-            return Err(UnsplitReason::InvalidOffsetIndex);
-        }
-        let cached = is_cached_leaf(leaf_idx);
-        any_cached_leaf |= cached;
-        // ParquetRecordBatchReader decodes one decompressed page per leaf at a
-        // time, so size per-slice scratch to one average page per leaf rather
-        // than the whole row group's uncompressed size.
         let chunk_uncompressed =
             rg_meta.column(leaf_idx).uncompressed_size().max(0) as u64;
-        let num_pages = locations.len().max(1) as u64;
-        let one_page_uncompressed = chunk_uncompressed
-            .div_ceil(num_pages)
-            .min(usize::MAX as u64) as usize;
-        total_one_page_scratch =
-            total_one_page_scratch.saturating_add(one_page_uncompressed);
-        leaf_offsets.push(LeafOffsetInfo {
-            locations,
-            dict_range: dictionary_range(chunk_start, locations),
-            cached,
-            byte_width,
-        });
+        let decoded_bytes_per_row = match byte_width {
+            LeafByteWidth::Fixed(w) => w.saturating_add(3),
+            LeafByteWidth::Variable => {
+                let avg = chunk_uncompressed
+                    .div_ceil(total_rows.max(1) as u64)
+                    .min(usize::MAX as u64) as usize;
+                avg.saturating_add(16)
+            }
+        };
+        let cached = is_cached_leaf(leaf_idx);
+        any_cached_leaf |= cached;
+
+        if use_indexed {
+            let Some(offset_index) = rg_offset_index.and_then(|cols| cols.get(leaf_idx))
+            else {
+                return Err(UnsplitReason::MissingOffsetIndex);
+            };
+            let locations = offset_index.page_locations().as_slice();
+            if !validate_offset_index(locations, total_rows, chunk_start, chunk_len) {
+                return Err(UnsplitReason::InvalidOffsetIndex);
+            }
+            // ParquetRecordBatchReader decodes one decompressed page per leaf at a
+            // time, so size per-slice scratch to one average page per leaf rather
+            // than the whole row group's uncompressed size.
+            let num_pages = locations.len().max(1) as u64;
+            let one_page_uncompressed = chunk_uncompressed
+                .div_ceil(num_pages)
+                .min(usize::MAX as u64) as usize;
+            total_one_page_scratch =
+                total_one_page_scratch.saturating_add(one_page_uncompressed);
+            leaf_offsets.push(LeafOffsetInfo {
+                range_kind: LeafRangeKind::Indexed {
+                    locations,
+                    dict_range: dictionary_range(chunk_start, locations),
+                },
+                cached,
+                decoded_bytes_per_row,
+            });
+        } else {
+            let Some(chunk_end) = chunk_start.checked_add(chunk_len) else {
+                return Err(UnsplitReason::InvalidOffsetIndex);
+            };
+            let one_page_uncompressed =
+                chunk_uncompressed.min(1 << 20).min(usize::MAX as u64) as usize;
+            total_one_page_scratch =
+                total_one_page_scratch.saturating_add(one_page_uncompressed);
+            leaf_offsets.push(LeafOffsetInfo {
+                range_kind: LeafRangeKind::WholeChunk {
+                    chunk_range: chunk_start..chunk_end,
+                },
+                cached,
+                decoded_bytes_per_row,
+            });
+        }
     }
 
-    let leaf_locations: Vec<&[PageLocation]> =
-        leaf_offsets.iter().map(|info| info.locations).collect();
+    let leaf_locations: Vec<&[PageLocation]> = leaf_offsets
+        .iter()
+        .filter_map(|info| match &info.range_kind {
+            LeafRangeKind::Indexed { locations, .. } => Some(*locations),
+            LeafRangeKind::WholeChunk { .. } => None,
+        })
+        .collect();
     let row_ranges =
-        choose_aligned_boundaries(total_rows, config.target_slice_rows, &leaf_locations);
+        choose_aligned_boundaries(total_rows, effective_target, &leaf_locations);
     let mut slices = split_selection_into_slices_with_ranges(
         existing_selection,
         total_rows,
@@ -2509,9 +2844,7 @@ fn plan_row_group_splits(
         let slice_batch_rows = batch_size.min(slice.selected_rows.max(1));
         let batch_workspace: usize = leaf_offsets
             .iter()
-            .map(|info| {
-                slice_batch_rows.saturating_mul(info.byte_width.saturating_add(3))
-            })
+            .map(|info| slice_batch_rows.saturating_mul(info.decoded_bytes_per_row))
             .fold(0usize, usize::saturating_add);
         let decoded_estimate = batch_workspace.saturating_add(total_one_page_scratch);
         if decoded_estimate > config.max_decoded_bytes {
@@ -2519,7 +2852,7 @@ fn plan_row_group_splits(
         }
         slice.decoded_estimate = decoded_estimate;
 
-        let expanded_sel = if any_cached_leaf && batch_size > 0 {
+        let expanded_sel = if use_indexed && any_cached_leaf && batch_size > 0 {
             let exp_lo = (slice.row_range.start / batch_size) * batch_size;
             let exp_hi = slice
                 .row_range
@@ -2535,32 +2868,51 @@ fn plan_row_group_splits(
         let mut seen_in_slice = HashSet::new();
         let mut slice_bytes: usize = 0;
         for info in &leaf_offsets {
-            let sel = if info.cached {
-                expanded_sel.as_ref().unwrap_or(&slice.selection)
-            } else {
-                &slice.selection
-            };
-            let page_ranges = sel.scan_ranges(info.locations);
-            if page_ranges.is_empty() {
-                continue;
-            }
-            if let Some(dict) = &info.dict_range {
-                let key = (dict.start, dict.end);
-                if seen_in_slice.insert(key) {
-                    slice_bytes =
-                        slice_bytes.saturating_add((dict.end - dict.start) as usize);
-                    ranges.push(key);
+            match &info.range_kind {
+                LeafRangeKind::Indexed {
+                    locations,
+                    dict_range,
+                } => {
+                    let sel = if info.cached {
+                        expanded_sel.as_ref().unwrap_or(&slice.selection)
+                    } else {
+                        &slice.selection
+                    };
+                    let page_ranges = sel.scan_ranges(locations);
+                    if page_ranges.is_empty() {
+                        continue;
+                    }
+                    if let Some(dict) = dict_range {
+                        let key = (dict.start, dict.end);
+                        if seen_in_slice.insert(key) {
+                            slice_bytes = slice_bytes
+                                .saturating_add((dict.end - dict.start) as usize);
+                            ranges.push(key);
+                        }
+                    }
+                    for r in page_ranges {
+                        let key = (r.start, r.end);
+                        if seen_in_slice.insert(key) {
+                            slice_bytes =
+                                slice_bytes.saturating_add((r.end - r.start) as usize);
+                            ranges.push(key);
+                        }
+                    }
                 }
-            }
-            for r in page_ranges {
-                let key = (r.start, r.end);
-                if seen_in_slice.insert(key) {
-                    slice_bytes = slice_bytes.saturating_add((r.end - r.start) as usize);
-                    ranges.push(key);
+                LeafRangeKind::WholeChunk { chunk_range } => {
+                    if chunk_range.start < chunk_range.end {
+                        let key = (chunk_range.start, chunk_range.end);
+                        if seen_in_slice.insert(key) {
+                            slice_bytes = slice_bytes.saturating_add(
+                                (chunk_range.end - chunk_range.start) as usize,
+                            );
+                            ranges.push(key);
+                        }
+                    }
                 }
             }
         }
-        if slice_bytes > config.max_slice_compressed_bytes {
+        if use_indexed && slice_bytes > config.max_slice_compressed_bytes {
             return Err(UnsplitReason::SliceCompressedCap);
         }
         sum_slice_bytes = sum_slice_bytes.saturating_add(slice_bytes);
@@ -2576,7 +2928,8 @@ fn plan_row_group_splits(
         .keys()
         .map(|&(start, end)| (end - start) as usize)
         .sum();
-    if unique_bytes > 0
+    if use_indexed
+        && unique_bytes > 0
         && (sum_slice_bytes as f64)
             > config.max_decode_amplification * (unique_bytes as f64)
     {
@@ -3539,7 +3892,6 @@ pub(super) struct PlainBufferedReaders {
     pub(super) row_groups_pruned_dynamic: Count,
 }
 
-#[allow(dead_code)]
 pub(super) struct SplitPlainBufferedReadersConfig {
     pub(super) pending: Vec<(RowGroupSelection, RgPlanEntry)>,
     pub(super) reader_metadata: ArrowReaderMetadata,
@@ -3557,7 +3909,6 @@ pub(super) struct SplitPlainBufferedReadersConfig {
     pub(super) row_groups_pruned_dynamic: Count,
 }
 
-#[allow(dead_code)]
 enum PlainRgWork {
     Unsplit {
         selection: RowGroupSelection,
@@ -3709,10 +4060,9 @@ pub(super) struct FilteredBufferedReaders {
 
 impl BufferedReaders {
     /// Plan splits for a plain (non-RowFilter) buffered scan. Returns
-    /// `Ok(Some(SplitPlain))` when at least one row group splits, or `Ok(None)`
+    /// `Ok(SplitPlain)` when at least one row group splits, or `Err(config)`
     /// (returning the original `pending` items untouched) so the caller can use
     /// the zero-overhead single-decoder [`PlainBufferedReaders`] fast path.
-    #[allow(dead_code)]
     pub(super) fn try_split_plain(
         config: SplitPlainBufferedReadersConfig,
     ) -> std::result::Result<Self, Box<SplitPlainBufferedReadersConfig>> {
@@ -3725,6 +4075,9 @@ impl BufferedReaders {
                         .record_unsplit_rg(UnsplitReason::Disabled);
                 }
             }
+            return Err(Box::new(config));
+        }
+        if !config.split_context.should_split_scan() {
             return Err(Box::new(config));
         }
         let metadata = config.reader_metadata.metadata();
@@ -3801,49 +4154,18 @@ impl BufferedReaders {
 
         let metadata = config.reader_metadata.metadata();
         let proj_mask = config.projection.projection_mask();
-        let mut reader = config.async_file_reader;
-        let mut direct_fetcher = direct_fetcher;
-        if config.split_context.is_none()
-            && let Some(store) = config.direct_store
-        {
-            let surviving_rgs: Vec<usize> = config
-                .pending
-                .iter()
-                .map(|(_, entry)| entry.rg_index)
-                .collect();
-            if let Some(prefetcher) = WorkUnitPrefetcher::try_new(
-                store,
-                config.file_location,
-                metadata,
-                &surviving_rgs,
-                |leaf_idx| config.row_filter_context.reads_leaf(leaf_idx),
-                |leaf_idx| {
-                    proj_mask.leaf_included(leaf_idx)
-                        || config.row_filter_context.reads_leaf(leaf_idx)
-                },
-                config.prefetch_controller.clone(),
-            ) {
-                reader = Box::new(PrefetchingAsyncFileReader {
-                    inner: reader,
-                    prefetcher: Arc::clone(&prefetcher),
-                    file_metrics: config.file_metrics.clone(),
-                });
-                if let Some(fetcher) = direct_fetcher.take() {
-                    direct_fetcher = Some(Arc::new(DirectRangeFetcher {
-                        store: Arc::clone(&fetcher.store),
-                        location: fetcher.location.clone(),
-                        file_size: fetcher.file_size,
-                        file_metrics: fetcher.file_metrics.clone(),
-                        prefetcher: Some(prefetcher),
-                    }));
-                }
-            }
-        }
+        let should_split_scan = config
+            .split_context
+            .as_ref()
+            .is_some_and(|ctx| ctx.should_split_scan());
         let pending: VecDeque<FilteredRgWork> = config
             .pending
             .into_iter()
             .map(|(selection, entry)| {
-                let Some(split_ctx) = &config.split_context else {
+                let Some(split_ctx) = should_split_scan
+                    .then_some(config.split_context.as_ref())
+                    .flatten()
+                else {
                     return FilteredRgWork::Unsplit { selection, entry };
                 };
                 let multi_pred = config.row_filter_context.num_predicates() > 1;
@@ -3878,6 +4200,48 @@ impl BufferedReaders {
                 }
             })
             .collect();
+
+        let any_split = pending
+            .iter()
+            .any(|work| matches!(work, FilteredRgWork::Split { .. }));
+        let mut reader = config.async_file_reader;
+        let mut direct_fetcher = direct_fetcher;
+        if !any_split && let Some(store) = config.direct_store {
+            let surviving_rgs: Vec<usize> = pending
+                .iter()
+                .map(|work| match work {
+                    FilteredRgWork::Unsplit { entry, .. } => entry.rg_index,
+                    FilteredRgWork::Split { rg_index, .. } => *rg_index,
+                })
+                .collect();
+            if let Some(prefetcher) = WorkUnitPrefetcher::try_new(
+                store,
+                config.file_location,
+                metadata,
+                &surviving_rgs,
+                |leaf_idx| config.row_filter_context.reads_leaf(leaf_idx),
+                |leaf_idx| {
+                    proj_mask.leaf_included(leaf_idx)
+                        || config.row_filter_context.reads_leaf(leaf_idx)
+                },
+                config.prefetch_controller.clone(),
+            ) {
+                reader = Box::new(PrefetchingAsyncFileReader {
+                    inner: reader,
+                    prefetcher: Arc::clone(&prefetcher),
+                    file_metrics: config.file_metrics.clone(),
+                });
+                if let Some(fetcher) = direct_fetcher.take() {
+                    direct_fetcher = Some(Arc::new(DirectRangeFetcher {
+                        store: Arc::clone(&fetcher.store),
+                        location: fetcher.location.clone(),
+                        file_size: fetcher.file_size,
+                        file_metrics: fetcher.file_metrics.clone(),
+                        prefetcher: Some(prefetcher),
+                    }));
+                }
+            }
+        }
 
         let file_surviving_rgs = pending.len();
         let file_rf_plan = config.adaptive_context.as_ref().map(|adaptive| {
@@ -7128,8 +7492,23 @@ mod tests {
             Some(UnsplitReason::MetadataOnly)
         );
 
-        // Unsupported types: UTF-8 (leaf 2), Struct child (leaf 3), List child (leaf 4)
-        for bad_leaf in [2usize, 3, 4] {
+        // Flat UTF-8 (leaf 2) is eligible; nested Struct (leaf 3) & List (leaf 4) remain unsupported.
+        assert!(
+            plan_row_group_splits(
+                meta_indexed.metadata(),
+                0,
+                None,
+                |i| i == 2,
+                |_| false,
+                &cfg,
+                true,
+                64,
+                None,
+            )
+            .is_ok(),
+            "expected flat Utf8 leaf 2 to be split-eligible"
+        );
+        for bad_leaf in [3usize, 4] {
             assert_eq!(
                 plan_row_group_splits(
                     meta_indexed.metadata(),
@@ -8996,5 +9375,233 @@ mod tests {
             vec![id_idx, sp_idx, title_idx, url_idx],
             "expected id > 0 (tier 0) -> search_phrase <> '' (tier 1) -> title LIKE (tier 2) -> url NOT LIKE (tier 3)"
         );
+    }
+
+    #[test]
+    fn adaptive_split_config_and_effective_target_sizing() {
+        let single = ParquetSplitConfig::adaptive(1);
+        assert!(!single.enabled, "single worker must not auto-split");
+
+        let four = ParquetSplitConfig::adaptive(4);
+        assert!(four.enabled);
+        assert_eq!(four.max_surviving_row_groups, Some(8));
+        assert_eq!(four.target_slices_per_rg, Some(16));
+        assert!(four.allow_unindexed);
+        // <= 256 Ki rows stays below threshold
+        assert!((1 << 18) < four.min_row_group_rows);
+        // 1M rows on 4 workers -> target clamped to 128 Ki -> ~8 slices
+        assert_eq!(four.effective_target_slice_rows(1_000_000), 1 << 17);
+
+        let thirty = ParquetSplitConfig::adaptive(30);
+        assert!(thirty.enabled);
+        assert_eq!(thirty.max_surviving_row_groups, Some(60));
+        assert_eq!(thirty.target_slices_per_rg, Some(120));
+        // 25.6M rows on 30 workers -> 25.6M / 120 = 213,334 rows/slice (~120 slices)
+        let target_tsbs = thirty.effective_target_slice_rows(25_600_000);
+        assert_eq!(target_tsbs, 25_600_000usize.div_ceil(120));
+        // 100M rows on 30 workers -> scaled up to ~833K rows/slice (~120 slices, not 800)
+        assert_eq!(
+            thirty.effective_target_slice_rows(100_000_000),
+            100_000_000usize.div_ceil(120)
+        );
+    }
+
+    #[tokio::test]
+    async fn split_gate_adaptive_threshold_wave_settlement_and_abort() {
+        // Case 1: 12 files on 4 workers (threshold=8), 10 pruned -> 2 survive -> splits.
+        let info = ParquetSplitScanInfo::new(4, 12, 4, true, false);
+        let cfg = ParquetSplitConfig::adaptive(4);
+        let ctx = Arc::new(SplitContext::new_with_scan_info(
+            cfg,
+            Some(&info),
+            None,
+            ExecutionPlanMetricsSet::new(),
+        ));
+        assert!(ctx.needs_wave_wait(true));
+        assert!(!ctx.needs_wave_wait(false));
+        let waiter = {
+            let ctx = Arc::clone(&ctx);
+            SpawnedTask::spawn(async move {
+                ctx.wait_wave_settled().await;
+            })
+        };
+        // First 4 files: 3 pruned, 1 surviving -> projected = 1 + ceil(8 * 1/4) = 3 < 8
+        ctx.record_file_pruned(0);
+        ctx.record_file_pruned(0);
+        ctx.record_file_pruned(1);
+        ctx.record_file_pruned(0);
+        tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("wave waiter timed out")
+            .unwrap();
+        assert!(ctx.should_split_scan());
+
+        // Case 2: 8 files on 4 workers (threshold=8), no predicate -> never waits, never splits.
+        let info_many = ParquetSplitScanInfo::new(4, 8, 4, false, false);
+        let ctx_many = SplitContext::new_with_scan_info(
+            ParquetSplitConfig::adaptive(4),
+            Some(&info_many),
+            None,
+            ExecutionPlanMetricsSet::new(),
+        );
+        assert!(!ctx_many.needs_wave_wait(true));
+        assert!(!ctx_many.should_split_scan());
+
+        // Case 3: 8 files on 4 workers with predicate matching all files -> does not split.
+        let info_match = ParquetSplitScanInfo::new(4, 8, 4, true, false);
+        let ctx_match = SplitContext::new_with_scan_info(
+            ParquetSplitConfig::adaptive(4),
+            Some(&info_match),
+            None,
+            ExecutionPlanMetricsSet::new(),
+        );
+        for _ in 0..4 {
+            ctx_match.record_file_pruned(1);
+        }
+        assert!(!ctx_match.needs_wave_wait(true));
+        assert!(!ctx_match.should_split_scan());
+
+        // Case 4: Lane abort wakes wave waiter immediately without deadlock.
+        let info_abort = ParquetSplitScanInfo::new(4, 4, 4, true, false);
+        let ctx_abort = Arc::new(SplitContext::new_with_scan_info(
+            ParquetSplitConfig::adaptive(4),
+            Some(&info_abort),
+            None,
+            ExecutionPlanMetricsSet::new(),
+        ));
+        ctx_abort.record_file_pruned(1);
+        assert!(ctx_abort.needs_wave_wait(true));
+        let waiter = {
+            let ctx = Arc::clone(&ctx_abort);
+            SpawnedTask::spawn(async move {
+                ctx.wait_wave_settled().await;
+            })
+        };
+        info_abort.notify_lane_abort();
+        tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("aborted wave waiter timed out")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn unindexed_allow_unindexed_splits_and_fetches_chunk_once() {
+        let n = 2400usize;
+        let ids = Arc::new(Int64Array::from_iter_values(0..n as i64));
+        let labels = Arc::new(StringArray::from_iter_values(
+            (0..n).map(|i| format!("host_{}", i % 17)),
+        ));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("host", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(schema, vec![ids, labels]).unwrap();
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(n))
+            .set_write_batch_size(64)
+            .set_data_page_row_count_limit(128)
+            .set_data_page_size_limit(512)
+            .set_statistics_enabled(EnabledStatistics::Chunk)
+            .set_offset_index_disabled(true)
+            .build();
+        let data = write_parquet_bytes(&batch, props);
+
+        let reader_metadata = load_metadata(&data, false);
+        assert!(reader_metadata.metadata().offset_index().is_none());
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+        let metrics = ExecutionPlanMetricsSet::new();
+        let cfg = ParquetSplitConfig {
+            enabled: true,
+            min_row_group_rows: 800,
+            target_slice_rows: 400,
+            allow_unindexed: true,
+            ..Default::default()
+        };
+        let split_ctx = Arc::new(SplitContext::new(
+            cfg,
+            Some(Arc::clone(&pool)),
+            metrics.clone(),
+        ));
+        let recorder = RecordingReader::new(data.clone());
+
+        let file_schema = Arc::clone(reader_metadata.schema());
+        let projection_exprs = ProjectionExprs::from_indices(&[0, 1], &file_schema);
+        let projection = Arc::new(
+            DecoderProjection::try_new(
+                &projection_exprs,
+                &file_schema,
+                reader_metadata.parquet_schema(),
+                &file_schema,
+                None,
+            )
+            .unwrap(),
+        );
+        let rg_bytes = reader_metadata.metadata().row_group(0).compressed_size() as u64;
+        let planner = Box::new(
+            BufferedReaders::try_split_plain(SplitPlainBufferedReadersConfig {
+                pending: vec![(
+                    RowGroupSelection::new(0, None),
+                    RgPlanEntry {
+                        rg_index: 0,
+                        bytes: rg_bytes,
+                        fully_matched: false,
+                    },
+                )],
+                reader_metadata,
+                projection,
+                batch_size: 64,
+                force_filter_selections: false,
+                enable_page_index: false,
+                arrow_reader_metrics: ArrowReaderMetrics::enabled(),
+                file_name: Arc::from("unindexed.parquet"),
+                baseline: BaselineMetrics::new(&metrics, 0),
+                byte_progress: ByteProgress::new(
+                    rg_bytes,
+                    MetricBuilder::new(&metrics).counter("bytes_processed", 0),
+                ),
+                reader: Box::new(recorder.clone()),
+                split_context: Arc::clone(&split_ctx),
+                row_group_pruner: None,
+                row_groups_pruned_dynamic: Count::new(),
+            })
+            .unwrap_or_else(|_| {
+                panic!("unindexed RG must split when allow_unindexed=true")
+            }),
+        );
+
+        let (batches, morsels) = drive_planner_collect(planner).await.unwrap();
+        assert_eq!(morsels, 6, "expected 2400/400 = 6 uniform slices");
+        let mut seen_ids = Vec::with_capacity(n);
+        for b in &batches {
+            let id_arr = b.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+            let host_arr = b.column(1).as_any().downcast_ref::<StringArray>().unwrap();
+            for row in 0..b.num_rows() {
+                let id = id_arr.value(row);
+                seen_ids.push(id);
+                assert_eq!(host_arr.value(row), format!("host_{}", id % 17));
+            }
+        }
+        assert_eq!(seen_ids, (0..n as i64).collect::<Vec<_>>());
+
+        // Each column chunk is fetched exactly ONCE and shared across all 6 slices!
+        let mut recorded = recorder.recorded_ranges();
+        recorded.sort_unstable_by_key(|r| (r.start, r.end));
+        for win in recorded.windows(2) {
+            assert!(
+                win[0].end <= win[1].start,
+                "duplicate/overlapping read on unindexed split: {:?} and {:?}",
+                win[0],
+                win[1]
+            );
+        }
+        assert_eq!(
+            recorder.calls.load(Ordering::SeqCst),
+            1,
+            "expected all chunks fetched in 1 call on slice 0 and reused across slices 1..5"
+        );
+        assert_eq!(split_ctx.budget.live_bytes(), 0);
+        assert_eq!(split_ctx.budget.admitted_frontier_bytes(), 0);
+        assert_eq!(pool.reserved(), 0);
     }
 }

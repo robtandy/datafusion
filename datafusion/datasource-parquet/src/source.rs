@@ -25,6 +25,7 @@ use crate::ParquetFileReaderFactory;
 use crate::opener::AdaptiveRowFilterContext;
 use crate::opener::ParquetMorselizer;
 use crate::opener::ParquetSplitConfig;
+use crate::opener::ParquetSplitScanInfo;
 use crate::opener::SplitContext;
 use crate::opener::build_pruning_predicates;
 use crate::opener::build_virtual_columns_state;
@@ -642,14 +643,30 @@ impl ParquetSource {
                     .execution
                     .metrics_cardinality,
             );
-        let split_config = context
+        let scan_info = context
+            .session_config()
+            .get_extension::<ParquetSplitScanInfo>();
+        let split_config = match context
             .session_config()
             .get_extension::<ParquetSplitConfig>()
-            .map(|c| (*c).clone())
-            .unwrap_or_default();
+        {
+            Some(explicit) => (*explicit).clone(),
+            None => {
+                if scan_info.as_ref().is_some_and(|info| info.seed_gated) {
+                    ParquetSplitConfig::default()
+                } else {
+                    let workers = scan_info.as_ref().map_or_else(
+                        || context.session_config().target_partitions(),
+                        |info| info.workers,
+                    );
+                    ParquetSplitConfig::adaptive(workers)
+                }
+            }
+        };
         let split_context = split_config.enabled.then(|| {
-            Arc::new(SplitContext::new(
+            Arc::new(SplitContext::new_with_scan_info(
                 split_config,
+                scan_info.as_deref(),
                 Some(Arc::clone(context.memory_pool())),
                 self.metrics().clone(),
             ))

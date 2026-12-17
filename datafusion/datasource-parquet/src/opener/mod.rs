@@ -25,11 +25,12 @@ mod encryption;
 pub(crate) use self::buffered::SplitContext;
 pub use self::buffered::{
     AdaptiveRowFilterConfig, AdaptiveRowFilterContext, AdaptiveRowFilterMode,
-    ConjunctAnalyzer, ParquetSplitConfig, RgFilterMode, RgProbeHandle,
-    RowFilterSkipPredicate, capture_rg_handle,
+    ConjunctAnalyzer, ParquetSplitConfig, ParquetSplitScanInfo, RgFilterMode,
+    RgProbeHandle, RowFilterSkipPredicate, capture_rg_handle,
 };
 use self::buffered::{
     BufferedReaders, FilteredBufferedReadersConfig, PlainBufferedReaders,
+    SplitPlainBufferedReadersConfig,
 };
 use self::early_stop::EarlyStoppingStream;
 #[cfg(feature = "parquet_encryption")]
@@ -406,6 +407,12 @@ enum ParquetOpenState {
     PrepareFilters(Box<MetadataLoadedParquetOpen>),
     /// Pruning Row Groups
     PruneWithStatistics(Box<FiltersPreparedParquetOpen>),
+    /// Waiting for the initial concurrent footer-pruning wave to settle before
+    /// deciding whether adaptive intra-row-group splitting should activate.
+    WaitSplitWave(BoxFuture<'static, Result<RowGroupsPrunedParquetOpen>>),
+    /// Deciding whether to load page indexes after row-group pruning (and
+    /// optional split-wave settlement).
+    CheckPageIndex(Box<RowGroupsPrunedParquetOpen>),
     /// Loading [Parquet Page Index](https://parquet.apache.org/docs/file-format/pageindex/)
     LoadPageIndex(BoxFuture<'static, Result<RowGroupsPrunedParquetOpen>>),
     /// Loading bloom filters required for row-group pruning
@@ -433,6 +440,8 @@ impl fmt::Debug for ParquetOpenState {
             ParquetOpenState::PrepareFilters(_) => "PrepareFilters",
             ParquetOpenState::LoadPageIndex(_) => "LoadPageIndex",
             ParquetOpenState::PruneWithStatistics(_) => "PruneWithStatistics",
+            ParquetOpenState::WaitSplitWave(_) => "WaitSplitWave",
+            ParquetOpenState::CheckPageIndex(_) => "CheckPageIndex",
             ParquetOpenState::LoadBloomFilters(_) => "LoadBloomFilters",
             ParquetOpenState::PruneWithBloomFilters(_) => "PruneWithBloomFilters",
             ParquetOpenState::BuildStream(_) => "BuildStream",
@@ -671,28 +680,58 @@ impl ParquetOpenState {
                 )))
             }
             ParquetOpenState::PruneWithStatistics(prepared) => {
-                let mut prepared_row_groups = (*prepared).prune_row_groups()?;
+                let prepared_row_groups = (*prepared).prune_row_groups()?;
+                let surviving_rgs =
+                    prepared_row_groups.row_groups.remaining_row_group_count();
+                if let Some(split_ctx) = prepared_row_groups
+                    .prepared
+                    .loaded
+                    .prepared
+                    .split_context
+                    .as_ref()
+                {
+                    split_ctx.record_file_pruned(surviving_rgs);
+                }
                 if prepared_row_groups.row_groups.is_fully_pruned() {
                     return Ok(ParquetOpenState::Done);
                 }
-                if prepared_row_groups.should_load_page_index_for_mode(buffered)? {
-                    Ok(ParquetOpenState::LoadPageIndex(
-                        prepared_row_groups.load_page_index().boxed(),
-                    ))
-                } else {
-                    if prepared_row_groups
+                if buffered
+                    && let Some(split_ctx) = prepared_row_groups
                         .prepared
-                        .page_pruning_predicate
-                        .is_some()
-                        && !prepared_row_groups.row_groups.is_empty()
-                    {
-                        let prepared = &prepared_row_groups.prepared.loaded.prepared;
-                        prepared.metric_set.page_index_load_skipped.add(1);
+                        .loaded
+                        .prepared
+                        .split_context
+                        .as_ref()
+                {
+                    let metadata = prepared_row_groups
+                        .prepared
+                        .loaded
+                        .reader_metadata
+                        .metadata();
+                    let has_large_rg = prepared_row_groups
+                        .row_groups
+                        .row_group_indexes()
+                        .any(|idx| {
+                            usize::try_from(metadata.row_group(idx).num_rows())
+                                .is_ok_and(|n| n >= split_ctx.config.min_row_group_rows)
+                        });
+                    if split_ctx.needs_wave_wait(has_large_rg) {
+                        let split_ctx = Arc::clone(split_ctx);
+                        let future = async move {
+                            split_ctx.wait_wave_settled().await;
+                            Ok(prepared_row_groups)
+                        }
+                        .boxed();
+                        return Ok(ParquetOpenState::WaitSplitWave(future));
                     }
-                    Ok(ParquetOpenState::LoadBloomFilters(
-                        prepared_row_groups.load_bloom_filters().boxed(),
-                    ))
                 }
+                Self::transition_check_page_index(prepared_row_groups, buffered)
+            }
+            ParquetOpenState::WaitSplitWave(future) => {
+                Ok(ParquetOpenState::WaitSplitWave(future))
+            }
+            ParquetOpenState::CheckPageIndex(prepared_row_groups) => {
+                Self::transition_check_page_index(*prepared_row_groups, buffered)
             }
             ParquetOpenState::LoadPageIndex(future) => {
                 Ok(ParquetOpenState::LoadPageIndex(future))
@@ -714,6 +753,30 @@ impl ParquetOpenState {
             ParquetOpenState::Done => {
                 panic!("ParquetOpenFuture polled after completion");
             }
+        }
+    }
+
+    fn transition_check_page_index(
+        mut prepared_row_groups: RowGroupsPrunedParquetOpen,
+        buffered: bool,
+    ) -> Result<ParquetOpenState> {
+        if prepared_row_groups.should_load_page_index_for_mode(buffered)? {
+            Ok(ParquetOpenState::LoadPageIndex(
+                prepared_row_groups.load_page_index().boxed(),
+            ))
+        } else {
+            if prepared_row_groups
+                .prepared
+                .page_pruning_predicate
+                .is_some()
+                && !prepared_row_groups.row_groups.is_empty()
+            {
+                let prepared = &prepared_row_groups.prepared.loaded.prepared;
+                prepared.metric_set.page_index_load_skipped.add(1);
+            }
+            Ok(ParquetOpenState::LoadBloomFilters(
+                prepared_row_groups.load_bloom_filters().boxed(),
+            ))
         }
     }
 }
@@ -818,6 +881,11 @@ impl MorselPlanner for ParquetMorselPlanner {
             ParquetOpenState::LoadMetadata(future) => {
                 Ok(Some(Self::schedule_io(buffered, async move {
                     Ok(ParquetOpenState::PrepareFilters(Box::new(future.await?)))
+                })))
+            }
+            ParquetOpenState::WaitSplitWave(future) => {
+                Ok(Some(Self::schedule_io(buffered, async move {
+                    Ok(ParquetOpenState::CheckPageIndex(Box::new(future.await?)))
                 })))
             }
             ParquetOpenState::LoadPageIndex(future) => {
@@ -1040,6 +1108,9 @@ impl PreparedParquetOpen {
         if let Some(file_pruner) = &mut self.file_pruner
             && file_pruner.should_prune()?
         {
+            if let Some(split_ctx) = self.split_context.as_ref() {
+                split_ctx.record_file_pruned(0);
+            }
             self.metric_set.files_ranges_pruned_statistics.add_pruned(1);
             return Ok(None);
         }
@@ -1390,13 +1461,13 @@ impl RowGroupsPrunedParquetOpen {
         // Offset Indexes for large candidate groups even when no predicate
         // requires page statistics.
         if let Some(split_ctx) = self.prepared.loaded.prepared.split_context.as_ref()
-            && split_ctx.is_enabled()
+            && split_ctx.should_split_scan()
         {
             let has_large_rg = row_groups.row_group_indexes().any(|idx| {
                 usize::try_from(parquet_metadata.row_group(idx).num_rows()).is_ok_and(
                     |n| {
                         n >= split_ctx.config.min_row_group_rows
-                            && n > split_ctx.config.target_slice_rows
+                            && n > split_ctx.config.effective_target_slice_rows(n)
                     },
                 )
             });
@@ -1523,12 +1594,17 @@ impl RowGroupsPrunedParquetOpen {
     async fn load_page_index(mut self) -> Result<Self> {
         // Keep stock `FileStream` (`split_context == None`) unchanged; only
         // buffered split-candidate loads skip Column Index on fully matched RGs.
-        let skip_col_index_for_split_only =
-            self.prepared.loaded.prepared.split_context.is_some()
-                && self
-                    .row_groups
-                    .row_group_indexes()
-                    .all(|idx| self.row_groups.is_fully_matched()[idx]);
+        let skip_col_index_for_split_only = self
+            .prepared
+            .loaded
+            .prepared
+            .split_context
+            .as_ref()
+            .is_some_and(|ctx| ctx.should_split_scan())
+            && self
+                .row_groups
+                .row_group_indexes()
+                .all(|idx| self.row_groups.is_fully_matched()[idx]);
         let _need_column_index = self.prepared.page_pruning_predicate.is_some()
             && !skip_col_index_for_split_only;
         self.prepared.loaded.reader_metadata = load_page_index(
@@ -1655,11 +1731,24 @@ impl BloomFiltersLoadedParquetOpen {
             && self.prepared.prepared.loaded.prepared.enable_bloom_filter
             && !self.prepared.row_groups.is_empty()
         {
+            let before = self.prepared.row_groups.remaining_row_group_count();
             self.prepared.row_groups.prune_by_bloom_filters(
                 predicate,
                 &self.prepared.prepared.loaded.prepared.metric_set,
                 &self.row_group_bloom_filters,
             );
+            let after = self.prepared.row_groups.remaining_row_group_count();
+            if before > after
+                && let Some(split_ctx) = self
+                    .prepared
+                    .prepared
+                    .loaded
+                    .prepared
+                    .split_context
+                    .as_ref()
+            {
+                split_ctx.record_rgs_pruned_late(before - after);
+            }
         }
 
         self.prepared
@@ -1863,7 +1952,11 @@ impl RowGroupsPrunedParquetOpen {
                         byte_progress,
                         async_file_reader: prepared.async_file_reader,
                         direct_store: prepared.direct_store,
-                        split_context: prepared.split_context,
+                        split_context: prepared
+                            .limit
+                            .is_none()
+                            .then_some(prepared.split_context)
+                            .flatten(),
                         adaptive_context: prepared.adaptive_context,
                         prefetch_controller: prepared.prefetch_controller,
                         row_group_pruner,
@@ -1872,8 +1965,57 @@ impl RowGroupsPrunedParquetOpen {
                 )));
             }
 
+            let mut reader = prepared.async_file_reader;
+            let mut reader_metadata = reader_metadata;
+            let mut projection = Arc::new(decoder_projection);
+            let mut file_name: Arc<str> = prepared.file_name.into();
+            let mut baseline = baseline;
+            let mut byte_progress = byte_progress;
+            let mut row_group_pruner = row_group_pruner;
+            let mut row_groups_pruned_dynamic = row_groups_pruned_dynamic;
+            let mut buffered_rgs = buffered_rgs;
+            let mut arrow_reader_metrics = arrow_reader_metrics;
+
+            if prepared.limit.is_none()
+                && let Some(split_context) = prepared.split_context
+                && split_context.should_split_scan()
+            {
+                match BufferedReaders::try_split_plain(SplitPlainBufferedReadersConfig {
+                    pending: buffered_rgs,
+                    reader_metadata,
+                    projection,
+                    batch_size: prepared.batch_size,
+                    force_filter_selections: prepared.force_filter_selections,
+                    enable_page_index: prepared.enable_page_index,
+                    arrow_reader_metrics,
+                    file_name,
+                    baseline,
+                    byte_progress,
+                    reader,
+                    split_context,
+                    row_group_pruner,
+                    row_groups_pruned_dynamic,
+                }) {
+                    Ok(split_readers) => {
+                        return Ok(ParquetOpenState::Buffered(Box::new(split_readers)));
+                    }
+                    Err(returned) => {
+                        buffered_rgs = returned.pending;
+                        reader_metadata = returned.reader_metadata;
+                        projection = returned.projection;
+                        arrow_reader_metrics = returned.arrow_reader_metrics;
+                        file_name = returned.file_name;
+                        baseline = returned.baseline;
+                        byte_progress = returned.byte_progress;
+                        reader = returned.reader;
+                        row_group_pruner = returned.row_group_pruner;
+                        row_groups_pruned_dynamic = returned.row_groups_pruned_dynamic;
+                    }
+                }
+            }
+
             let decoder_config = DecoderBuilderConfig {
-                projection_mask: decoder_projection.projection_mask(),
+                projection_mask: projection.projection_mask(),
                 batch_size: prepared.batch_size,
                 arrow_reader_metrics: &arrow_reader_metrics,
                 force_filter_selections: prepared.force_filter_selections,
@@ -1884,11 +2026,10 @@ impl RowGroupsPrunedParquetOpen {
                 .build()?;
             let (rg_selections, rg_plan): (VecDeque<_>, VecDeque<_>) =
                 buffered_rgs.into_iter().unzip();
-            let mut reader = prepared.async_file_reader;
             if let Some(store) = prepared.direct_store {
                 let surviving_rgs: Vec<usize> =
                     rg_plan.iter().map(|entry| entry.rg_index).collect();
-                let proj_mask = decoder_projection.projection_mask();
+                let proj_mask = projection.projection_mask();
                 if let Some(prefetcher) = buffered::WorkUnitPrefetcher::try_new(
                     store,
                     prepared.partitioned_file.object_meta.location,
@@ -1909,8 +2050,8 @@ impl RowGroupsPrunedParquetOpen {
                 BufferedReaders::Plain(Box::new(PlainBufferedReaders {
                     decoder,
                     reader,
-                    projection: Arc::new(decoder_projection),
-                    file_name: prepared.file_name.into(),
+                    projection,
+                    file_name,
                     baseline,
                     rg_plan,
                     rg_selections,
