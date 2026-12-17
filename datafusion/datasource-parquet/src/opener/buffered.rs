@@ -1291,6 +1291,12 @@ pub struct ParquetSplitConfig {
     /// high-latency / remote stores do not pay one sequential round-trip per
     /// slice.
     pub prefetch_rg_ranges: bool,
+    /// Allow splitting row groups that require two-phase `RowFilter` execution
+    /// (Phase-1 predicate decode + Phase-2 payload fetches). Enabled by default
+    /// for local `file://` stores and explicit configs; disabled by default in
+    /// adaptive mode for remote stores so Phase-2 payload columns are not
+    /// fragmented into per-slice remote GETs.
+    pub split_two_phase_filter: bool,
 }
 
 impl Default for ParquetSplitConfig {
@@ -1308,6 +1314,7 @@ impl Default for ParquetSplitConfig {
             target_slices_per_rg: None,
             allow_unindexed: false,
             prefetch_rg_ranges: false,
+            split_two_phase_filter: true,
         }
     }
 }
@@ -1320,6 +1327,17 @@ impl ParquetSplitConfig {
     /// has fewer than `2 * workers` surviving row groups, targeting `~4 * workers`
     /// slices with at least `128 Ki` rows per slice.
     pub fn adaptive(workers: usize) -> Self {
+        Self::adaptive_for_store(workers, true)
+    }
+
+    /// Store-aware adaptive intra-row-group splitting policy.
+    ///
+    /// On local `file://` stores (`is_local == true`), splits both plain and
+    /// two-phase `RowFilter` row groups. On remote stores (`is_local == false`),
+    /// splits plain, predicate-only, and `fully_matched` row groups while
+    /// keeping two-phase `RowFilter` row groups with Phase-2 payload columns
+    /// unsplit so remote stores avoid per-slice Phase-2 request amplification.
+    pub fn adaptive_for_store(workers: usize, is_local: bool) -> Self {
         Self {
             enabled: workers > 1,
             min_row_group_rows: DEFAULT_AUTO_MIN_ROW_GROUP_ROWS,
@@ -1328,6 +1346,7 @@ impl ParquetSplitConfig {
             target_slices_per_rg: Some(workers.saturating_mul(4)),
             allow_unindexed: true,
             prefetch_rg_ranges: true,
+            split_two_phase_filter: is_local,
             ..Self::default()
         }
     }
@@ -1366,6 +1385,8 @@ pub struct ParquetSplitScanInfo {
     pub may_prune_row_groups: bool,
     /// True when TopN / LimitedDistinct seed gating is active on this scan.
     pub seed_gated: bool,
+    /// True when the backing `ObjectStoreUrl` is local (`file://`).
+    pub is_local: bool,
     active_lanes: Arc<AtomicUsize>,
     waiting_lanes: Arc<AtomicUsize>,
     wave_settled: Arc<AtomicBool>,
@@ -1382,6 +1403,7 @@ impl ParquetSplitScanInfo {
         io_lanes: usize,
         may_prune_row_groups: bool,
         seed_gated: bool,
+        is_local: bool,
     ) -> Self {
         let (wave_tx, wave_rx) = watch::channel(0u64);
         Self {
@@ -1390,6 +1412,7 @@ impl ParquetSplitScanInfo {
             io_lanes,
             may_prune_row_groups,
             seed_gated,
+            is_local,
             active_lanes: Arc::new(AtomicUsize::new(io_lanes)),
             waiting_lanes: Arc::new(AtomicUsize::new(0)),
             wave_settled: Arc::new(AtomicBool::new(false)),
@@ -1929,25 +1952,22 @@ impl SplitBudget {
     }
 
     /// Conservative non-blocking headroom for batching multiple future slices
-    /// into one storage `get_byte_ranges` call without risking backpressure or
-    /// starving peer lanes.
-    fn prefetch_headroom_bytes(
-        &self,
-        cur_bytes: usize,
-        decoded_estimate: usize,
-    ) -> usize {
+    /// into one storage `get_byte_ranges` call while strictly preserving every
+    /// admitted lane's full `admitted_frontier_bytes` (Phase-1 + Phase-2 +
+    /// decoded workspace) so speculative prefetching can never cause a slice-0
+    /// fallback or a mid-RG `ResourcesExhausted` error on this or any peer lane.
+    fn prefetch_headroom_bytes(&self) -> usize {
         let state = self.state.lock();
         let cap_avail = state
             .cap
             .saturating_sub(state.live_bytes)
-            .saturating_sub(cur_bytes);
+            .saturating_sub(state.admitted_frontier_bytes);
         let pool_avail = match (state.pool_limit, &self.memory_pool) {
             (Some(limit), Some(pool)) => {
                 let usable = limit.saturating_mul(3) / 4;
                 usable
                     .saturating_sub(pool.reserved())
-                    .saturating_sub(cur_bytes)
-                    .saturating_sub(decoded_estimate)
+                    .saturating_sub(state.admitted_pool_frontier_bytes)
             }
             _ => usize::MAX,
         };
@@ -1963,8 +1983,25 @@ impl SplitBudget {
     ) -> Option<(Vec<SplitBufferLease>, SplitDecodedLease)> {
         let compressed_needed: usize = member_lengths.iter().copied().sum();
         let mut state = self.state.lock();
-        if state.live_bytes.saturating_add(compressed_needed) > state.cap {
+        if state
+            .live_bytes
+            .saturating_add(compressed_needed)
+            .saturating_add(state.admitted_frontier_bytes)
+            > state.cap
+        {
             return None;
+        }
+        if let (Some(limit), Some(pool)) = (state.pool_limit, &self.memory_pool) {
+            let usable = limit.saturating_mul(3) / 4;
+            if pool
+                .reserved()
+                .saturating_add(compressed_needed)
+                .saturating_add(decoded_estimate)
+                .saturating_add(state.admitted_pool_frontier_bytes)
+                > usable
+            {
+                return None;
+            }
         }
         let Ok((compressed_res, decoded_res)) =
             self.try_reserve_pool_pair(compressed_needed, decoded_estimate)
@@ -1999,8 +2036,24 @@ impl SplitBudget {
             return Some(self.split_buffer_leases(member_lengths, None));
         }
         let mut state = self.state.lock();
-        if state.live_bytes.saturating_add(compressed_needed) > state.cap {
+        if state
+            .live_bytes
+            .saturating_add(compressed_needed)
+            .saturating_add(state.admitted_frontier_bytes)
+            > state.cap
+        {
             return None;
+        }
+        if let (Some(limit), Some(pool)) = (state.pool_limit, &self.memory_pool) {
+            let usable = limit.saturating_mul(3) / 4;
+            if pool
+                .reserved()
+                .saturating_add(compressed_needed)
+                .saturating_add(state.admitted_pool_frontier_bytes)
+                > usable
+            {
+                return None;
+            }
         }
         let Ok((compressed_res, _)) = self.try_reserve_pool_pair(compressed_needed, 0)
         else {
@@ -2861,6 +2914,10 @@ struct RowGroupSplitPlan {
     last_consumer: HashMap<(u64, u64), usize>,
     shared_ranges_per_slice: Vec<Vec<(u64, u64)>>,
     shared_consumer_counts: HashMap<(u64, u64), usize>,
+    /// Sorted column-chunk end offsets in this row group; coalescers never
+    /// merge across these boundaries so requests stay inside a single
+    /// column chunk (and therefore inside a single `WorkUnitPrefetcher` span).
+    chunk_boundaries: Vec<u64>,
     frontier_bytes: usize,
     pool_frontier_bytes: usize,
 }
@@ -3243,11 +3300,23 @@ fn plan_row_group_splits_with_pred(
         })
         .collect();
 
+    let mut chunk_boundaries: Vec<u64> = rg_meta
+        .columns()
+        .iter()
+        .filter_map(|col| {
+            let (start, len) = col.byte_range();
+            (len > 0).then(|| start.saturating_add(len))
+        })
+        .collect();
+    chunk_boundaries.sort_unstable();
+    chunk_boundaries.dedup();
+
     Ok(RowGroupSplitPlan {
         slices: slices.into(),
         last_consumer,
         shared_ranges_per_slice,
         shared_consumer_counts,
+        chunk_boundaries,
         frontier_bytes,
         pool_frontier_bytes,
     })
@@ -3259,14 +3328,16 @@ struct CoalescedRequest {
 }
 
 /// Merge strictly adjacent missed ranges into bounded requests without fetching
-/// unused gaps. Ranges retained for later slices (`last_consumer > slice_idx`)
-/// are only merged with ranges that share the same `last_consumer`, so a
-/// short-lived interior page is never pinned by a dictionary or boundary page.
-fn coalesce_misses(
+/// unused gaps or crossing `chunk_boundaries`. Ranges retained for later slices
+/// (`last_consumer > slice_idx`) are only merged with ranges that share the same
+/// `last_consumer`, so a short-lived interior page is never pinned by a
+/// dictionary or boundary page.
+fn coalesce_misses_bounded(
     mut misses: Vec<Range<u64>>,
     last_consumer: &HashMap<(u64, u64), usize>,
     slice_idx: usize,
     max_coalesced_bytes: usize,
+    chunk_boundaries: &[u64],
 ) -> Vec<CoalescedRequest> {
     if misses.is_empty() {
         return Vec::new();
@@ -3291,6 +3362,7 @@ fn coalesce_misses(
                 true
             };
             last_group.range.end == r.start
+                && chunk_boundaries.binary_search(&r.start).is_err()
                 && lifetime_compatible
                 && ((r.end - last_group.range.start) as usize) <= max_coalesced_bytes
         } else {
@@ -3311,10 +3383,23 @@ fn coalesce_misses(
     groups
 }
 
-/// Coalesce strictly adjacent non-shared ranges (for Phase-2 interior fetches).
-fn coalesce_adjacent_ranges(
+#[cfg(test)]
+fn coalesce_misses(
+    misses: Vec<Range<u64>>,
+    last_consumer: &HashMap<(u64, u64), usize>,
+    slice_idx: usize,
+    max_coalesced_bytes: usize,
+) -> Vec<CoalescedRequest> {
+    coalesce_misses_bounded(misses, last_consumer, slice_idx, max_coalesced_bytes, &[])
+}
+
+/// Coalesce strictly adjacent non-shared ranges without crossing
+/// `chunk_boundaries` (so every coalesced request stays inside a single
+/// column chunk and therefore inside a single `WorkUnitPrefetcher` span).
+fn coalesce_adjacent_ranges_bounded(
     mut misses: Vec<Range<u64>>,
     max_coalesced_bytes: usize,
+    chunk_boundaries: &[u64],
 ) -> Vec<CoalescedRequest> {
     if misses.is_empty() {
         return Vec::new();
@@ -3325,6 +3410,7 @@ fn coalesce_adjacent_ranges(
     for r in misses {
         let can_merge = groups.last().is_some_and(|g| {
             g.range.end == r.start
+                && chunk_boundaries.binary_search(&r.start).is_err()
                 && ((r.end - g.range.start) as usize) <= max_coalesced_bytes
         });
         if can_merge {
@@ -3643,6 +3729,7 @@ struct AsyncRangeBroker {
     /// Slice-private ranges prefetched up front in a batched storage read;
     /// popped on first consumption and released automatically on drop/cancel.
     prefetched: Mutex<HashMap<(u64, u64), Bytes>>,
+    chunk_boundaries: Vec<u64>,
     split_context: Arc<SplitContext>,
 }
 
@@ -3676,8 +3763,17 @@ enum RangeAdmission<'a> {
 }
 
 impl AsyncRangeBroker {
+    #[cfg(test)]
     fn new(
         shared_consumer_counts: HashMap<(u64, u64), usize>,
+        split_context: Arc<SplitContext>,
+    ) -> Self {
+        Self::new_with_boundaries(shared_consumer_counts, Vec::new(), split_context)
+    }
+
+    fn new_with_boundaries(
+        shared_consumer_counts: HashMap<(u64, u64), usize>,
+        chunk_boundaries: Vec<u64>,
         split_context: Arc<SplitContext>,
     ) -> Self {
         let map = shared_consumer_counts
@@ -3695,6 +3791,7 @@ impl AsyncRangeBroker {
         Self {
             state: Mutex::new(map),
             prefetched: Mutex::new(HashMap::new()),
+            chunk_boundaries,
             split_context,
         }
     }
@@ -3778,8 +3875,11 @@ impl AsyncRangeBroker {
             pending: shared_claimed,
         };
 
-        let coalesced =
-            coalesce_adjacent_ranges(to_fetch, DEFAULT_PREFETCH_COALESCED_MAX_BYTES);
+        let coalesced = coalesce_adjacent_ranges_bounded(
+            to_fetch,
+            DEFAULT_PREFETCH_COALESCED_MAX_BYTES,
+            &self.chunk_boundaries,
+        );
         let member_lengths: Vec<usize> = coalesced
             .iter()
             .flat_map(|c| c.members.iter().map(|m| (m.end - m.start) as usize))
@@ -4040,9 +4140,10 @@ impl AsyncRangeBroker {
         // Coalesce private misses (bounded by max_coalesced_request_bytes); keep
         // shared ranges as individual requests so their TrackedBytes lifetimes
         // stay independent of short-lived interior pages.
-        let mut coalesced = coalesce_adjacent_ranges(
+        let mut coalesced = coalesce_adjacent_ranges_bounded(
             private_to_fetch,
             self.split_context.config.max_coalesced_request_bytes,
+            &self.chunk_boundaries,
         );
         let private_count = coalesced.len();
         for &(start, end) in &shared_keys_only {
@@ -4485,6 +4586,7 @@ pub(super) struct SplitPlainBufferedReaders {
     baseline: BaselineMetrics,
     byte_progress: ByteProgress,
     reader: Box<dyn AsyncFileReader>,
+    has_prefetcher: bool,
     split_context: Arc<SplitContext>,
     row_group_pruner: Option<RowGroupPruner>,
     row_groups_pruned_dynamic: Count,
@@ -4567,6 +4669,7 @@ pub(super) struct FilteredBufferedReaders {
     /// built-in reader factory; `None` for custom factories (which serve
     /// Phase-2 requests via `handback_rx` on this file's I/O lane).
     direct_fetcher: Option<Arc<DirectRangeFetcher>>,
+    has_prefetcher: bool,
     in_flight: Option<InFlight>,
     handback_rx: Option<mpsc::UnboundedReceiver<HandbackRequest>>,
     split_context: Option<Arc<SplitContext>>,
@@ -4651,6 +4754,7 @@ impl BufferedReaders {
             baseline: config.baseline,
             byte_progress: config.byte_progress,
             reader: config.reader,
+            has_prefetcher: false,
             split_context: config.split_context,
             row_group_pruner: config.row_group_pruner,
             row_groups_pruned_dynamic: config.row_groups_pruned_dynamic,
@@ -4677,6 +4781,11 @@ impl BufferedReaders {
             .split_context
             .as_ref()
             .is_some_and(|ctx| ctx.should_split_scan());
+        let has_phase2_payload =
+            (0..metadata.file_metadata().schema_descr().num_columns()).any(|leaf_idx| {
+                proj_mask.leaf_included(leaf_idx)
+                    && !config.row_filter_context.reads_leaf(leaf_idx)
+            });
         let pending: VecDeque<FilteredRgWork> = config
             .pending
             .into_iter()
@@ -4687,6 +4796,14 @@ impl BufferedReaders {
                 else {
                     return FilteredRgWork::Unsplit { selection, entry };
                 };
+                let install_filter =
+                    !entry.fully_matched || config.row_group_pruner.is_some();
+                if install_filter
+                    && has_phase2_payload
+                    && !split_ctx.config.split_two_phase_filter
+                {
+                    return FilteredRgWork::Unsplit { selection, entry };
+                }
                 let multi_pred = config.row_filter_context.num_predicates() > 1;
                 match plan_row_group_splits_with_pred(
                     metadata,
@@ -4744,6 +4861,7 @@ impl BufferedReaders {
                     .is_some_and(|ctx| ctx.allow_work_unit_prefetch()));
         let mut reader = config.async_file_reader;
         let mut direct_fetcher = direct_fetcher;
+        let mut has_prefetcher = false;
         if allow_prefetch && let Some(store) = config.direct_store {
             let surviving_rgs: Vec<usize> = pending
                 .iter()
@@ -4775,6 +4893,7 @@ impl BufferedReaders {
                 },
                 prefetcher_controller,
             ) {
+                has_prefetcher = true;
                 reader = Box::new(PrefetchingAsyncFileReader {
                     inner: reader,
                     prefetcher: Arc::clone(&prefetcher),
@@ -4816,6 +4935,7 @@ impl BufferedReaders {
             byte_progress: config.byte_progress,
             reader,
             direct_fetcher,
+            has_prefetcher,
             in_flight: None,
             handback_rx: None,
             split_context: config.split_context,
@@ -4980,6 +5100,7 @@ impl SplitPlainBufferedReaders {
                 prefetcher,
                 file_metrics,
             });
+            self.has_prefetcher = true;
         }
         self
     }
@@ -5218,11 +5339,12 @@ impl SplitPlainBufferedReaders {
                                 // while retaining the already-acquired decoded lease.
                                 let rg_index = rg.rg_index;
                                 let misses = rg.broker.partition_misses(&more_ranges);
-                                let coalesced = coalesce_misses(
+                                let coalesced = coalesce_misses_bounded(
                                     misses,
                                     &rg.plan.last_consumer,
                                     slice_idx,
                                     self.split_context.config.max_coalesced_request_bytes,
+                                    &rg.plan.chunk_boundaries,
                                 );
                                 let (lease_lengths, has_ephemeral) =
                                     plan_range_broker_leases(
@@ -5444,30 +5566,31 @@ impl SplitPlainBufferedReaders {
                                 )));
                             }
 
-                            // When `prefetch_rg_ranges` is enabled, batch uncached
+                            // When `prefetch_rg_ranges` is enabled and no
+                            // `WorkUnitPrefetcher` is attached, batch uncached
                             // ranges from future slices of this RG into the same
-                            // `get_byte_ranges` call (bounded by non-blocking
-                            // headroom) so remote stores do not pay one sequential
-                            // round-trip per slice.
+                            // `get_byte_ranges` call (bounded by frontier-safe
+                            // headroom and never crossing column-chunk
+                            // boundaries) so remote stores do not pay one
+                            // sequential round-trip per slice.
                             let prefetch_coalesced = if self
                                 .split_context
                                 .config
                                 .prefetch_rg_ranges
+                                && !self.has_prefetcher
                                 && !rg.plan.slices.is_empty()
                             {
+                                let headroom =
+                                    self.split_context.budget.prefetch_headroom_bytes();
                                 let cur_bytes: usize = misses
                                     .iter()
                                     .map(|r| (r.end - r.start) as usize)
                                     .sum();
-                                let headroom = self
-                                    .split_context
-                                    .budget
-                                    .prefetch_headroom_bytes(cur_bytes, decoded_estimate);
-                                if headroom > 0 {
+                                if headroom > cur_bytes {
                                     let mut batch = misses.clone();
                                     let mut seen: HashSet<(u64, u64)> =
                                         misses.iter().map(|r| (r.start, r.end)).collect();
-                                    let mut extra_bytes = 0usize;
+                                    let mut total_batch_bytes = cur_bytes;
                                     let mut included_future = false;
                                     for future_slice in &rg.plan.slices {
                                         let mut slice_new: Vec<(u64, u64)> = Vec::new();
@@ -5483,14 +5606,15 @@ impl SplitPlainBufferedReaders {
                                                 .saturating_add((e - s) as usize);
                                             slice_new.push(key);
                                         }
-                                        if extra_bytes.saturating_add(slice_new_bytes)
+                                        if total_batch_bytes
+                                            .saturating_add(slice_new_bytes)
                                             > headroom
                                         {
                                             break;
                                         }
                                         if !slice_new.is_empty() {
                                             included_future = true;
-                                            extra_bytes += slice_new_bytes;
+                                            total_batch_bytes += slice_new_bytes;
                                             for (s, e) in slice_new {
                                                 seen.insert((s, e));
                                                 batch.push(s..e);
@@ -5498,9 +5622,10 @@ impl SplitPlainBufferedReaders {
                                         }
                                     }
                                     included_future.then(|| {
-                                        coalesce_adjacent_ranges(
+                                        coalesce_adjacent_ranges_bounded(
                                             batch,
                                             DEFAULT_PREFETCH_COALESCED_MAX_BYTES,
+                                            &rg.plan.chunk_boundaries,
                                         )
                                     })
                                 } else {
@@ -5510,11 +5635,12 @@ impl SplitPlainBufferedReaders {
                                 None
                             };
 
-                            let coalesced = coalesce_misses(
+                            let coalesced = coalesce_misses_bounded(
                                 misses,
                                 &rg.plan.last_consumer,
                                 slice.slice_idx,
                                 self.split_context.config.max_coalesced_request_bytes,
+                                &rg.plan.chunk_boundaries,
                             );
                             let (lease_lengths, has_ephemeral) = plan_range_broker_leases(
                                 &coalesced,
@@ -7043,21 +7169,20 @@ impl FilteredBufferedReaders {
                         let prefetch_batch: Vec<(u64, u64)> = if split_context
                             .config
                             .prefetch_rg_ranges
+                            && !self.has_prefetcher
                             && broker.has_uncached(&ranges)
                             && let Some(active_rg) = self.active_split.as_ref()
                             && !active_rg.plan.slices.is_empty()
                         {
+                            let headroom = split_context.budget.prefetch_headroom_bytes();
                             let cur_bytes: usize =
                                 ranges.iter().map(|r| (r.end - r.start) as usize).sum();
-                            let headroom = split_context
-                                .budget
-                                .prefetch_headroom_bytes(cur_bytes, decoded_estimate);
-                            if headroom > 0 {
+                            if headroom > cur_bytes {
                                 let mut batch: Vec<(u64, u64)> =
                                     ranges.iter().map(|r| (r.start, r.end)).collect();
                                 let mut seen: HashSet<(u64, u64)> =
                                     batch.iter().copied().collect();
-                                let mut extra_bytes = 0usize;
+                                let mut total_batch_bytes = cur_bytes;
                                 let mut included_future = false;
                                 for future_slice in &active_rg.plan.slices {
                                     let future_keys = if install_filter {
@@ -7076,14 +7201,14 @@ impl FilteredBufferedReaders {
                                             .saturating_add((e - s) as usize);
                                         slice_new.push(key);
                                     }
-                                    if extra_bytes.saturating_add(slice_new_bytes)
+                                    if total_batch_bytes.saturating_add(slice_new_bytes)
                                         > headroom
                                     {
                                         break;
                                     }
                                     if !slice_new.is_empty() {
                                         included_future = true;
-                                        extra_bytes += slice_new_bytes;
+                                        total_batch_bytes += slice_new_bytes;
                                         for key in slice_new {
                                             seen.insert(key);
                                             batch.push(key);
@@ -7308,8 +7433,9 @@ impl FilteredBufferedReaders {
                         plan.frontier_bytes,
                         plan.pool_frontier_bytes,
                     );
-                    let broker = Arc::new(AsyncRangeBroker::new(
+                    let broker = Arc::new(AsyncRangeBroker::new_with_boundaries(
                         plan.shared_consumer_counts.clone(),
+                        plan.chunk_boundaries.clone(),
                         Arc::clone(&split_context),
                     ));
                     self.active_split = Some(Box::new(ActiveSplitFilteredRg {
@@ -10208,7 +10334,7 @@ mod tests {
     #[tokio::test]
     async fn split_gate_adaptive_threshold_wave_settlement_and_abort() {
         // Case 1: 12 files on 4 workers (threshold=8), 10 pruned -> 2 survive -> splits.
-        let info = ParquetSplitScanInfo::new(4, 12, 4, true, false);
+        let info = ParquetSplitScanInfo::new(4, 12, 4, true, false, true);
         let cfg = ParquetSplitConfig::adaptive(4);
         let ctx = Arc::new(SplitContext::new_with_scan_info(
             cfg,
@@ -10236,7 +10362,7 @@ mod tests {
         assert!(ctx.should_split_scan());
 
         // Case 2: 8 files on 4 workers (threshold=8), no predicate -> never waits, never splits.
-        let info_many = ParquetSplitScanInfo::new(4, 8, 4, false, false);
+        let info_many = ParquetSplitScanInfo::new(4, 8, 4, false, false, true);
         let ctx_many = SplitContext::new_with_scan_info(
             ParquetSplitConfig::adaptive(4),
             Some(&info_many),
@@ -10247,7 +10373,7 @@ mod tests {
         assert!(!ctx_many.should_split_scan());
 
         // Case 3: 8 files on 4 workers with predicate matching all files -> does not split.
-        let info_match = ParquetSplitScanInfo::new(4, 8, 4, true, false);
+        let info_match = ParquetSplitScanInfo::new(4, 8, 4, true, false, true);
         let ctx_match = SplitContext::new_with_scan_info(
             ParquetSplitConfig::adaptive(4),
             Some(&info_match),
@@ -10261,7 +10387,7 @@ mod tests {
         assert!(!ctx_match.should_split_scan());
 
         // Case 4: Lane abort wakes wave waiter immediately without deadlock.
-        let info_abort = ParquetSplitScanInfo::new(4, 4, 4, true, false);
+        let info_abort = ParquetSplitScanInfo::new(4, 4, 4, true, false, true);
         let ctx_abort = Arc::new(SplitContext::new_with_scan_info(
             ParquetSplitConfig::adaptive(4),
             Some(&info_abort),
@@ -10285,7 +10411,7 @@ mod tests {
         // Case 5: Wrapper-skipped file causes sibling lane to exit cleanly
         // without calling `record_file_pruned` -> waiting lane settles
         // immediately via `notify_lane_exit` and still splits!
-        let info_skip = ParquetSplitScanInfo::new(4, 10, 2, true, false);
+        let info_skip = ParquetSplitScanInfo::new(4, 10, 2, true, false, true);
         let ctx_skip = Arc::new(SplitContext::new_with_scan_info(
             ParquetSplitConfig::adaptive(4),
             Some(&info_skip),

@@ -1848,12 +1848,14 @@ impl ParquetScan {
                 .files
                 .iter()
                 .any(|f| f.extensions.get::<ParquetAccessPlan>().is_some());
+        let is_local = config.object_store_url.as_str().starts_with("file://");
         let split_scan_info = Arc::new(ParquetSplitScanInfo::new(
             workers.get(),
             self.files.len(),
             num_lanes,
             may_prune_row_groups,
             use_seed_gate || use_ld_seed,
+            is_local,
         ));
         let mut scan_session_cfg = context.session_config().clone();
         scan_session_cfg.set_extension(Arc::clone(&split_scan_info));

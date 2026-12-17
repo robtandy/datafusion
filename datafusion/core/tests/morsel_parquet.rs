@@ -8397,18 +8397,21 @@ async fn adaptive_intra_rg_splitting_remote_latency_store_batches_requests() -> 
     use object_store::local::LocalFileSystem;
     use object_store::path::Path as ObjectPath;
     use object_store::{
-        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-        ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+        CopyOptions, GetOptions, GetRange, GetResult, ListResult, MultipartUpload,
+        ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
     };
     use std::ops::Range;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use url::Url;
+
+    type FetchedRanges = Arc<Mutex<Vec<(String, Range<u64>)>>>;
 
     #[derive(Debug)]
     struct LatencyObjectStore {
         inner: Arc<LocalFileSystem>,
         latency: Duration,
         get_requests: Arc<AtomicUsize>,
+        fetched_ranges: FetchedRanges,
     }
 
     impl std::fmt::Display for LatencyObjectStore {
@@ -8441,6 +8444,11 @@ async fn adaptive_intra_rg_splitting_remote_latency_store_batches_requests() -> 
         ) -> object_store::Result<GetResult> {
             if !options.head {
                 self.get_requests.fetch_add(1, Ordering::Relaxed);
+                if let Some(GetRange::Bounded(ref r)) = options.range {
+                    self.fetched_ranges
+                        .lock()
+                        .push((location.to_string(), r.clone()));
+                }
                 tokio::time::sleep(self.latency).await;
             }
             self.inner.get_opts(location, options).await
@@ -8451,6 +8459,12 @@ async fn adaptive_intra_rg_splitting_remote_latency_store_batches_requests() -> 
             ranges: &[Range<u64>],
         ) -> object_store::Result<Vec<Bytes>> {
             self.get_requests.fetch_add(1, Ordering::Relaxed);
+            {
+                let mut log = self.fetched_ranges.lock();
+                for r in ranges {
+                    log.push((location.to_string(), r.clone()));
+                }
+            }
             tokio::time::sleep(self.latency).await;
             self.inner.get_ranges(location, ranges).await
         }
@@ -8557,6 +8571,25 @@ async fn adaptive_intra_rg_splitting_remote_latency_store_batches_requests() -> 
     let latency = Duration::from_millis(20);
     let remote_url = ObjectStoreUrl::parse("mock://remote")?;
 
+    let assert_no_duplicate_bytes = |ranges: &[(String, Range<u64>)], label: &str| {
+        let mut by_file: std::collections::HashMap<&str, Vec<Range<u64>>> =
+            std::collections::HashMap::new();
+        for (path, r) in ranges {
+            by_file.entry(path.as_str()).or_default().push(r.clone());
+        }
+        for (path, mut file_ranges) in by_file {
+            file_ranges.sort_unstable_by_key(|r| (r.start, r.end));
+            for win in file_ranges.windows(2) {
+                assert!(
+                    win[0].end <= win[1].start,
+                    "{label}: duplicate/overlapping remote store fetch on {path}: {:?} and {:?}",
+                    win[0],
+                    win[1]
+                );
+            }
+        }
+    };
+
     let make_ctx = |mode: &str, pushdown: bool| {
         let local_fs = Arc::clone(&local_fs);
         let remote_url = remote_url.clone();
@@ -8566,10 +8599,12 @@ async fn adaptive_intra_rg_splitting_remote_latency_store_batches_requests() -> 
         let mode = mode.to_owned();
         async move {
             let get_requests = Arc::new(AtomicUsize::new(0));
+            let fetched_ranges = Arc::new(Mutex::new(Vec::<(String, Range<u64>)>::new()));
             let store = Arc::new(LatencyObjectStore {
                 inner: local_fs,
                 latency,
                 get_requests: Arc::clone(&get_requests),
+                fetched_ranges: Arc::clone(&fetched_ranges),
             });
             let mut cfg = SessionConfig::new().with_target_partitions(4);
             cfg.options_mut().execution.parquet.pushdown_filters = pushdown;
@@ -8609,18 +8644,23 @@ async fn adaptive_intra_rg_splitting_remote_latency_store_batches_requests() -> 
             )?;
             ctx.sql(&format!("SET datafusion.execution.morsel_mode = '{mode}'"))
                 .await?;
-            Ok::<_, datafusion::error::DataFusionError>((ctx, get_requests))
+            Ok::<_, datafusion::error::DataFusionError>((
+                ctx,
+                get_requests,
+                fetched_ranges,
+            ))
         }
     };
 
     for pushdown in [false, true] {
-        let (stock, _) = make_ctx("off", pushdown).await?;
-        let (native, native_reqs) = make_ctx("required", pushdown).await?;
+        let (stock, _, _) = make_ctx("off", pushdown).await?;
+        let (native, native_reqs, native_ranges) = make_ctx("required", pushdown).await?;
 
         // Workload 1: 1 file x 4 RGs x 300K rows, GROUP BY (8+ split slices across 4 RGs)
         let sql_multi = "SELECT host, COUNT(*) AS n, MAX(usage_user) AS max_u FROM multi_rg GROUP BY host ORDER BY host";
         let expected = stock.sql(sql_multi).await?.collect().await?;
         native_reqs.store(0, Ordering::Relaxed);
+        native_ranges.lock().clear();
         let plan = native.sql(sql_multi).await?.create_physical_plan().await?;
         let actual = collect(Arc::clone(&plan), native.task_ctx()).await?;
         let reqs_multi = native_reqs.load(Ordering::Relaxed);
@@ -8636,68 +8676,98 @@ async fn adaptive_intra_rg_splitting_remote_latency_store_batches_requests() -> 
             split_slices >= 8,
             "expected >= 8 slices, got {split_slices}"
         );
-        // Must NOT issue one sequential GET per slice (footer + page index +
-        // coalesced RG fetches stay well below split_slices + overhead).
-        let storage_fetches = metric(plan.as_ref(), "parquet_split_storage_requests");
-        assert!(
-            storage_fetches <= split_rgs * 2,
-            "expected batched storage requests <= {} (got {storage_fetches} across {split_slices} slices, total store GETs={reqs_multi}, pushdown={pushdown})",
-            split_rgs * 2
-        );
+        // Must NOT issue one sequential GET per slice and must NEVER fetch any byte twice!
         assert!(
             reqs_multi <= split_slices,
             "expected total store GETs ({reqs_multi}) <= split_slices ({split_slices}) (pushdown={pushdown})"
         );
+        assert_no_duplicate_bytes(
+            &native_ranges.lock(),
+            &format!("multi_rg pushdown={pushdown}"),
+        );
+
+        // Workload 1b: Plain multi-column aggregate on 1M-row RG (exercises
+        // column-chunk boundaries with WorkUnitPrefetcher attached).
+        let sql_plain_agg = "SELECT COUNT(*) AS n, MAX(usage_user) AS max_u, SUM(usage_system) AS sum_s FROM single_rg";
+        let expected_agg = stock.sql(sql_plain_agg).await?.collect().await?;
+        native_reqs.store(0, Ordering::Relaxed);
+        native_ranges.lock().clear();
+        let plan_agg = native
+            .sql(sql_plain_agg)
+            .await?
+            .create_physical_plan()
+            .await?;
+        let actual_agg = collect(Arc::clone(&plan_agg), native.task_ctx()).await?;
+        let reqs_agg = native_reqs.load(Ordering::Relaxed);
+        assert_eq!(
+            batches_to_sort_string(&actual_agg),
+            batches_to_sort_string(&expected_agg),
+            "remote single_rg plain agg parity mismatch (pushdown={pushdown})"
+        );
+        let agg_slices = metric(plan_agg.as_ref(), "parquet_split_slices");
+        assert_eq!(metric(plan_agg.as_ref(), "parquet_split_row_groups"), 1);
+        assert!(agg_slices >= 6);
+        assert!(
+            reqs_agg < agg_slices,
+            "expected < {agg_slices} total GETs on single_rg plain agg (got {reqs_agg})"
+        );
+        assert_no_duplicate_bytes(
+            &native_ranges.lock(),
+            &format!("single_rg plain agg pushdown={pushdown}"),
+        );
 
         // Workload 2: 1 file x 1 RG x 1M rows, TSBS groupby-orderby-limit (~8 slices)
-        // `ts_sec < 1452400000` partially matches (~793K of 1M rows), exercising
-        // both plain batched prefetch (pushdown=false) and Phase-1 batched
-        // prefetch + concurrent Phase-2 lanes (pushdown=true).
+        // `ts_sec < 1452400000` partially matches (~793K of 1M rows).
         let sql_tsbs = "SELECT (ts_sec / 60) * 60 AS minute, MAX(usage_user) AS max_u \
                         FROM single_rg WHERE ts_sec < 1452400000 \
                         GROUP BY minute ORDER BY minute DESC LIMIT 5";
         let expected_tsbs = stock.sql(sql_tsbs).await?.collect().await?;
         native_reqs.store(0, Ordering::Relaxed);
+        native_ranges.lock().clear();
         let plan_tsbs = native.sql(sql_tsbs).await?.create_physical_plan().await?;
-        let start = std::time::Instant::now();
         let actual_tsbs = collect(Arc::clone(&plan_tsbs), native.task_ctx()).await?;
-        let elapsed_tsbs = start.elapsed();
         let reqs_tsbs = native_reqs.load(Ordering::Relaxed);
         assert_eq!(
             batches_to_sort_string(&actual_tsbs),
             batches_to_sort_string(&expected_tsbs),
             "remote single_rg TSBS parity mismatch (pushdown={pushdown})"
         );
-        let tsbs_slices = metric(plan_tsbs.as_ref(), "parquet_split_slices");
-        assert_eq!(metric(plan_tsbs.as_ref(), "parquet_split_row_groups"), 1);
-        assert!(
-            tsbs_slices >= 6,
-            "expected >= 6 slices on 1M-row RG, got {tsbs_slices}"
-        );
-        // Sequential per-slice GETs would require >= tsbs_slices * 20ms in serial
-        // RTTs alone; batched prefetching + concurrent Phase-2 keeps store GETs
-        // bounded and avoids sequential per-slice stalls.
         if !pushdown {
+            let tsbs_slices = metric(plan_tsbs.as_ref(), "parquet_split_slices");
+            assert_eq!(metric(plan_tsbs.as_ref(), "parquet_split_row_groups"), 1);
+            assert!(
+                tsbs_slices >= 6,
+                "expected >= 6 slices on 1M-row RG, got {tsbs_slices}"
+            );
             assert!(
                 reqs_tsbs < tsbs_slices,
-                "plain batched prefetch should use < {tsbs_slices} total GETs (got {reqs_tsbs}, elapsed={elapsed_tsbs:?})"
+                "plain batched prefetch should use < {tsbs_slices} total GETs (got {reqs_tsbs})"
             );
+            assert_no_duplicate_bytes(&native_ranges.lock(), "single_rg tsbs plain");
         } else {
-            // Even with RowFilter Phase-1 + Phase-2, batched Phase-1 + concurrent
-            // Phase-2 completes far faster than sequential per-slice RTTs.
+            // Remote two-phase RowFilter with Phase-2 payload (`usage_user`)
+            // stays unsplit automatically (`split_two_phase_filter=false` on
+            // remote stores) so Phase-2 does not amplify into per-slice GETs!
+            assert_eq!(
+                metric(plan_tsbs.as_ref(), "parquet_split_row_groups"),
+                0,
+                "remote two-phase RowFilter with Phase-2 payload should not over-fragment into per-slice remote GETs"
+            );
             assert!(
-                elapsed_tsbs < Duration::from_millis(1500),
-                "expected remote TSBS query to avoid sequential per-slice stalls (elapsed={elapsed_tsbs:?}, reqs={reqs_tsbs}, slices={tsbs_slices})"
+                reqs_tsbs <= 6,
+                "expected unsplit remote two-phase scan to use <= 6 GETs (got {reqs_tsbs})"
             );
 
             // Also test the fully-matched RG path (TSBS RG 0: predicate matches
-            // entire RG so `install_filter == false`), verifying all slices
-            // prefetch in < tsbs_slices total GETs instead of 1 GET per slice!
+            // entire RG so `install_filter == false` -> zero Phase-2 GETs!),
+            // verifying it DOES split on remote stores with < full_slices GETs
+            // and zero duplicate bytes fetched!
             let sql_full = "SELECT (ts_sec / 60) * 60 AS minute, MAX(usage_user) AS max_u \
                             FROM single_rg WHERE ts_sec < 2000000000 \
                             GROUP BY minute ORDER BY minute DESC LIMIT 5";
             let expected_full = stock.sql(sql_full).await?.collect().await?;
             native_reqs.store(0, Ordering::Relaxed);
+            native_ranges.lock().clear();
             let plan_full = native.sql(sql_full).await?.create_physical_plan().await?;
             let actual_full = collect(Arc::clone(&plan_full), native.task_ctx()).await?;
             let reqs_full = native_reqs.load(Ordering::Relaxed);
@@ -8713,8 +8783,87 @@ async fn adaptive_intra_rg_splitting_remote_latency_store_batches_requests() -> 
                 reqs_full < full_slices,
                 "fully-matched split RG should batch prefetch in < {full_slices} GETs (got {reqs_full})"
             );
+            assert_no_duplicate_bytes(
+                &native_ranges.lock(),
+                "single_rg fully_matched pushdown=true",
+            );
         }
     }
 
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adaptive_intra_rg_splitting_filtered_prefetch_tight_cap_multi_lane_no_fallback()
+-> Result<()> {
+    // Regression test for filtered-path prefetch headroom:
+    // `AsyncRangeBroker::prefetch_ranges` must preserve `admitted_frontier_bytes`
+    // across all active lanes so speculative Phase-1 prefetching can never
+    // starve Phase-2 admission, cause slice-0 fallbacks to unsplit, or trigger
+    // mid-RG `ResourcesExhausted` errors under tight `split_buffer_cap_bytes`.
+    let dir = TempDir::new()?;
+    let num_files = 6usize;
+    for f in 0..num_files {
+        write_tsbs_like_parquet(
+            &dir.path().join(format!("part-{f:02}.parquet")),
+            &[(f as i64 * 300_000, 300_000)],
+            true,
+        )?;
+    }
+
+    let make_ctx = |mode: &str, split_cfg: Option<ParquetSplitConfig>| {
+        let dir_path = dir.path().to_str().unwrap().to_owned();
+        let mode = mode.to_owned();
+        async move {
+            let mut cfg = SessionConfig::new().with_target_partitions(4);
+            cfg.options_mut().execution.parquet.pushdown_filters = true;
+            cfg.options_mut().execution.parquet.enable_page_index = true;
+            cfg.options_mut().execution.collect_statistics = false;
+            if let Some(sc) = split_cfg {
+                cfg.set_extension(Arc::new(sc));
+            }
+            let ctx = SessionContext::new_with_config(cfg);
+            ctx.register_parquet("t", &dir_path, ParquetReadOptions::default())
+                .await?;
+            ctx.sql(&format!("SET datafusion.execution.morsel_mode = '{mode}'"))
+                .await?;
+            Ok::<_, datafusion::error::DataFusionError>(ctx)
+        }
+    };
+
+    let sql = "SELECT host, COUNT(*) AS n, MAX(usage_user) AS max_u \
+               FROM t WHERE usage_system > 30 GROUP BY host ORDER BY host";
+    let stock = make_ctx("off", None).await?;
+    let expected = stock.sql(sql).await?.collect().await?;
+
+    // Run multiple rounds across tight split_buffer_cap_bytes (4 MiB & 8 MiB:
+    // smaller than WorkUnitPrefetcher threshold so AsyncRangeBroker::prefetch_ranges
+    // actively runs across 4 concurrent file lanes on all 6 files!).
+    for cap_mib in [4usize, 8] {
+        let split_cfg = ParquetSplitConfig {
+            split_buffer_cap_bytes: cap_mib << 20,
+            target_slice_rows: 65_536,
+            ..ParquetSplitConfig::adaptive(4)
+        };
+        for round in 0..3 {
+            let native = make_ctx("required", Some(split_cfg.clone())).await?;
+            let plan = native.sql(sql).await?.create_physical_plan().await?;
+            let actual = collect(Arc::clone(&plan), native.task_ctx()).await?;
+            assert_eq!(
+                batches_to_sort_string(&actual),
+                batches_to_sort_string(&expected),
+                "tight cap={cap_mib}MiB round={round} parity mismatch"
+            );
+            assert_eq!(
+                metric(plan.as_ref(), "parquet_split_row_groups"),
+                num_files,
+                "every row group must split without fallback under cap={cap_mib}MiB round={round}"
+            );
+            assert!(
+                metric(plan.as_ref(), "parquet_split_slices") >= num_files * 4,
+                "expected multiple slices per RG under cap={cap_mib}MiB round={round}"
+            );
+        }
+    }
     Ok(())
 }

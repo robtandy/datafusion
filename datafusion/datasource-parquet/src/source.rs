@@ -659,7 +659,11 @@ impl ParquetSource {
                         || context.session_config().target_partitions(),
                         |info| info.workers,
                     );
-                    ParquetSplitConfig::adaptive(workers)
+                    let is_local = scan_info.as_ref().map_or_else(
+                        || base_config.object_store_url.as_str().starts_with("file://"),
+                        |info| info.is_local,
+                    );
+                    ParquetSplitConfig::adaptive_for_store(workers, is_local)
                 }
             }
         };
