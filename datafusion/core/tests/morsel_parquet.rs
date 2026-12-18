@@ -8764,17 +8764,29 @@ async fn adaptive_intra_rg_splitting_remote_latency_store_batches_requests() -> 
             );
             assert_no_duplicate_bytes(&native_ranges.lock(), "single_rg tsbs plain");
         } else {
-            // Remote two-phase RowFilter with Phase-2 payload (`usage_user`)
-            // stays unsplit automatically (`split_two_phase_filter=false` on
-            // remote stores) so Phase-2 does not amplify into per-slice GETs!
+            // Issue #287 Case A: partially-matched remote RG with narrow
+            // fixed-width Phase-2 payload (`usage_user`) splits in 1-phase
+            // BulkDecode mode with RG-level coalesced prefetching and zero
+            // Phase-2 GET amplification or duplicate byte downloads!
+            let tsbs_slices = metric(plan_tsbs.as_ref(), "parquet_split_slices");
             assert_eq!(
                 metric(plan_tsbs.as_ref(), "parquet_split_row_groups"),
-                0,
-                "remote two-phase RowFilter with Phase-2 payload should not over-fragment into per-slice remote GETs"
+                1,
+                "remote partially-matched narrow RG must split in 1-phase BulkDecode mode"
+            );
+            assert_eq!(metric(plan_tsbs.as_ref(), "adaptive_bulk_decode_rgs"), 1);
+            assert_eq!(metric(plan_tsbs.as_ref(), "adaptive_row_filter_rgs"), 0);
+            assert!(
+                tsbs_slices >= 6,
+                "expected >= 6 slices on 1M-row RG, got {tsbs_slices}"
             );
             assert!(
-                reqs_tsbs <= 6,
-                "expected unsplit remote two-phase scan to use <= 6 GETs (got {reqs_tsbs})"
+                reqs_tsbs <= 6 && reqs_tsbs < tsbs_slices,
+                "expected coalesced 1-phase BulkDecode split to use <= 6 and < {tsbs_slices} GETs (got {reqs_tsbs})"
+            );
+            assert_no_duplicate_bytes(
+                &native_ranges.lock(),
+                "single_rg tsbs pushdown=true",
             );
 
             // Also test the fully-matched RG path (TSBS RG 0: predicate matches
@@ -9958,6 +9970,670 @@ async fn adaptive_intra_rg_splitting_large_selection_spans_over_16mib_no_duplica
             );
         }
     }
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn adaptive_remote_splits_partially_matched_rgs_narrow_wide_and_concurrent()
+-> Result<()> {
+    // Regression test for issue #287:
+    // Large partially-matched (`RowFilter`) row groups on non-`file://` (remote)
+    // object stores must split adaptively instead of falling back to 1 core:
+    // - Case A (narrow fixed-width Phase-2 payload): splits in 1-phase BulkDecode
+    //   with coalesced batched GETs and zero Phase-2 amplification.
+    // - Case B (wide string Phase-2 payload on giant >= 1M-row RG): splits in
+    //   two-phase RowFilter with coarse >= 512 Ki slices and zero duplicate bytes,
+    //   while smaller (< 1M-row) wide remote two-phase RGs stay unsplit.
+    // - Concurrency: split slices from a single large partially-matched remote RG
+    //   execute concurrently across multiple workers without head-of-line blocking.
+    use bytes::Bytes;
+    use datafusion::arrow::array::{Float64Array, StringArray};
+    use datafusion::datasource::listing::PartitionedFile;
+    use datafusion::datasource::physical_plan::{
+        FileGroup, FileScanConfigBuilder, ParquetSource,
+    };
+    use datafusion::datasource::source::DataSourceExec;
+    use datafusion::execution::object_store::ObjectStoreUrl;
+    use datafusion::parquet::basic::Compression;
+    use futures::stream::BoxStream;
+    use object_store::memory::InMemory;
+    use object_store::path::Path as ObjectPath;
+    use object_store::{
+        CopyOptions, GetOptions, GetRange, GetResult, ListResult, MultipartUpload,
+        ObjectMeta, ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions,
+        PutPayload, PutResult,
+    };
+    use std::ops::Range;
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread::ThreadId;
+    use url::Url;
+
+    type RangeLog = Arc<Mutex<Vec<(String, Range<u64>)>>>;
+
+    #[derive(Debug)]
+    struct CountingMemStore {
+        inner: Arc<InMemory>,
+        get_requests: Arc<AtomicUsize>,
+        fetched_ranges: RangeLog,
+    }
+
+    impl std::fmt::Display for CountingMemStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "CountingMemStore")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for CountingMemStore {
+        async fn put_opts(
+            &self,
+            location: &ObjectPath,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            location: &ObjectPath,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+        async fn get_opts(
+            &self,
+            location: &ObjectPath,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            if !options.head {
+                self.get_requests.fetch_add(1, Ordering::Relaxed);
+                if let Some(GetRange::Bounded(ref r)) = options.range {
+                    self.fetched_ranges
+                        .lock()
+                        .push((location.to_string(), r.clone()));
+                }
+            }
+            self.inner.get_opts(location, options).await
+        }
+        async fn get_ranges(
+            &self,
+            location: &ObjectPath,
+            ranges: &[Range<u64>],
+        ) -> object_store::Result<Vec<Bytes>> {
+            self.get_requests.fetch_add(1, Ordering::Relaxed);
+            {
+                let mut log = self.fetched_ranges.lock();
+                for r in ranges {
+                    log.push((location.to_string(), r.clone()));
+                }
+            }
+            self.inner.get_ranges(location, ranges).await
+        }
+        fn list(
+            &self,
+            prefix: Option<&ObjectPath>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+        fn list_with_offset(
+            &self,
+            prefix: Option<&ObjectPath>,
+            offset: &ObjectPath,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list_with_offset(prefix, offset)
+        }
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&ObjectPath>,
+        ) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, object_store::Result<ObjectPath>>,
+        ) -> BoxStream<'static, object_store::Result<ObjectPath>> {
+            self.inner.delete_stream(locations)
+        }
+        async fn copy_opts(
+            &self,
+            from: &ObjectPath,
+            to: &ObjectPath,
+            options: CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    #[derive(Debug)]
+    struct MemParquetProvider {
+        url: ObjectStoreUrl,
+        schema: Arc<Schema>,
+        files: Vec<PartitionedFile>,
+    }
+    #[async_trait::async_trait]
+    impl datafusion::catalog::TableProvider for MemParquetProvider {
+        fn schema(&self) -> Arc<Schema> {
+            Arc::clone(&self.schema)
+        }
+        fn table_type(&self) -> datafusion::logical_expr::TableType {
+            datafusion::logical_expr::TableType::Base
+        }
+        fn supports_filters_pushdown(
+            &self,
+            filters: &[&datafusion::prelude::Expr],
+        ) -> Result<Vec<datafusion::logical_expr::TableProviderFilterPushDown>> {
+            Ok(vec![
+                datafusion::logical_expr::TableProviderFilterPushDown::Inexact;
+                filters.len()
+            ])
+        }
+        async fn scan(
+            &self,
+            _state: &dyn datafusion::catalog::Session,
+            projection: Option<&Vec<usize>>,
+            _filters: &[datafusion::prelude::Expr],
+            limit: Option<usize>,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            let source = Arc::new(ParquetSource::new(Arc::clone(&self.schema)));
+            let config = FileScanConfigBuilder::new(self.url.clone(), source)
+                .with_file_group(FileGroup::new(self.files.clone()))
+                .with_projection_indices(projection.cloned())?
+                .with_limit(limit)
+                .build();
+            Ok(DataSourceExec::from_data_source(config))
+        }
+    }
+
+    let assert_no_duplicate_ranges = |ranges: &[(String, Range<u64>)], label: &str| {
+        let mut by_file: std::collections::HashMap<&str, Vec<Range<u64>>> =
+            std::collections::HashMap::new();
+        for (path, r) in ranges {
+            by_file.entry(path.as_str()).or_default().push(r.clone());
+        }
+        for (path, mut file_ranges) in by_file {
+            file_ranges.sort_unstable_by_key(|r| (r.start, r.end));
+            for win in file_ranges.windows(2) {
+                assert!(
+                    win[0].end <= win[1].start,
+                    "{label}: duplicate/overlapping remote GET on {path}: {:?} and {:?}",
+                    win[0],
+                    win[1]
+                );
+            }
+        }
+    };
+
+    let build_narrow_parquet = |schema: &Arc<Schema>,
+                                rg_specs: &[(i64, usize)]|
+     -> Result<Bytes> {
+        let mut buf = Vec::new();
+        let max_rg = rg_specs.iter().map(|&(_, n)| n).max().unwrap_or(1);
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(max_rg))
+            .set_write_batch_size(8_192)
+            .set_data_page_row_count_limit(16_384)
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .set_compression(Compression::SNAPPY)
+            .build();
+        let mut writer = ArrowWriter::try_new(&mut buf, Arc::clone(schema), Some(props))?;
+        for &(base_ts, num_rows) in rg_specs {
+            let mut written = 0usize;
+            while written < num_rows {
+                let chunk = (num_rows - written).min(65_536);
+                let start = base_ts + written as i64;
+                let ts: Vec<i64> = (start..start + chunk as i64).collect();
+                let usage: Vec<f64> = ts
+                    .iter()
+                    .map(|&t| ((t * 17 + 13) % 10_000) as f64 / 100.0)
+                    .collect();
+                writer.write(&RecordBatch::try_new(
+                    Arc::clone(schema),
+                    vec![
+                        Arc::new(Int64Array::from(ts)),
+                        Arc::new(Float64Array::from(usage)),
+                    ],
+                )?)?;
+                written += chunk;
+            }
+            writer.flush()?;
+        }
+        writer.close()?;
+        Ok(Bytes::from(buf))
+    };
+
+    let build_wide_parquet = |schema: &Arc<Schema>, num_rows: usize| -> Result<Bytes> {
+        let mut buf = Vec::new();
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(num_rows))
+            .set_write_batch_size(8_192)
+            .set_data_page_row_count_limit(32_768)
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .set_dictionary_enabled(false)
+            .set_compression(Compression::SNAPPY)
+            .build();
+        let mut writer = ArrowWriter::try_new(&mut buf, Arc::clone(schema), Some(props))?;
+        let mut written = 0usize;
+        while written < num_rows {
+            let chunk = (num_rows - written).min(65_536);
+            let ts: Vec<i64> = (written as i64..(written + chunk) as i64).collect();
+            let titles: Vec<String> = ts
+                .iter()
+                .map(|&i| format!("article-title-{:08}-{}", i, i % 97))
+                .collect();
+            let urls: Vec<String> = ts
+                .iter()
+                .map(|&i| {
+                    format!("https://example.org/p/{}/section/{:06}/item", i % 53, i)
+                })
+                .collect();
+            let bodies: Vec<String> = ts
+                .iter()
+                .map(|&i| {
+                    format!(
+                        "payload-body-content-row-{i:08}-padding-data-for-wide-column"
+                    )
+                })
+                .collect();
+            writer.write(&RecordBatch::try_new(
+                Arc::clone(schema),
+                vec![
+                    Arc::new(Int64Array::from(ts)),
+                    Arc::new(StringArray::from(titles)),
+                    Arc::new(StringArray::from(urls)),
+                    Arc::new(StringArray::from(bodies)),
+                ],
+            )?)?;
+            written += chunk;
+        }
+        writer.close()?;
+        Ok(Bytes::from(buf))
+    };
+
+    let mem = Arc::new(InMemory::new());
+    let narrow_schema = Arc::new(Schema::new(vec![
+        Field::new("ts_sec", DataType::Int64, false),
+        Field::new("usage_user", DataType::Float64, false),
+    ]));
+    let wide_schema = Arc::new(Schema::new(vec![
+        Field::new("ts_sec", DataType::Int64, false),
+        Field::new("title", DataType::Utf8, false),
+        Field::new("url", DataType::Utf8, false),
+        Field::new("body", DataType::Utf8, false),
+    ]));
+
+    let mut tsbs_files = Vec::new();
+    for (idx, base_ts) in [0i64, 500_000, 1_000_000, 1_500_000]
+        .into_iter()
+        .enumerate()
+    {
+        let data = build_narrow_parquet(&narrow_schema, &[(base_ts, 500_000)])?;
+        let size = data.len() as u64;
+        let path = ObjectPath::from(format!("tsbs_{idx}.parquet"));
+        mem.put(&path, PutPayload::from_bytes(data)).await?;
+        tsbs_files.push(PartitionedFile::from(ObjectMeta {
+            location: path,
+            last_modified: Default::default(),
+            size,
+            e_tag: None,
+            version: None,
+        }));
+    }
+
+    // Single file containing 2 fully-matched RGs + 1 partially-matched RG
+    let mixed_data = build_narrow_parquet(
+        &narrow_schema,
+        &[(0, 500_000), (500_000, 500_000), (1_000_000, 500_000)],
+    )?;
+    let mixed_size = mixed_data.len() as u64;
+    let mixed_path = ObjectPath::from("mixed_3rg.parquet");
+    mem.put(&mixed_path, PutPayload::from_bytes(mixed_data))
+        .await?;
+
+    // Single giant partially-matched RG (1.2M rows) for concurrency test
+    let single_narrow_data = build_narrow_parquet(&narrow_schema, &[(0, 1_200_000)])?;
+    let single_narrow_size = single_narrow_data.len() as u64;
+    let single_narrow_path = ObjectPath::from("single_narrow_1200k.parquet");
+    mem.put(
+        &single_narrow_path,
+        PutPayload::from_bytes(single_narrow_data),
+    )
+    .await?;
+
+    // Giant wide string RG (1.2M rows -> Case B two-phase split)
+    let wide_giant_data = build_wide_parquet(&wide_schema, 1_200_000)?;
+    let wide_giant_size = wide_giant_data.len() as u64;
+    let wide_giant_path = ObjectPath::from("wide_giant_1200k.parquet");
+    mem.put(&wide_giant_path, PutPayload::from_bytes(wide_giant_data))
+        .await?;
+
+    // Medium wide string RG (300K rows < 1M -> stays unsplit on remote two-phase)
+    let wide_med_data = build_wide_parquet(&wide_schema, 300_000)?;
+    let wide_med_size = wide_med_data.len() as u64;
+    let wide_med_path = ObjectPath::from("wide_med_300k.parquet");
+    mem.put(&wide_med_path, PutPayload::from_bytes(wide_med_data))
+        .await?;
+
+    let mem_url = ObjectStoreUrl::parse("mem://remote-split-test")?;
+
+    let make_ctx = |mode: &str, workers: usize, metrics: Option<Arc<MorselMetrics>>| {
+        let mem = Arc::clone(&mem);
+        let mem_url = mem_url.clone();
+        let narrow_schema = Arc::clone(&narrow_schema);
+        let wide_schema = Arc::clone(&wide_schema);
+        let tsbs_files = tsbs_files.clone();
+        let mixed_path = mixed_path.clone();
+        let single_narrow_path = single_narrow_path.clone();
+        let wide_giant_path = wide_giant_path.clone();
+        let wide_med_path = wide_med_path.clone();
+        let mode = mode.to_owned();
+        async move {
+            let get_requests = Arc::new(AtomicUsize::new(0));
+            let fetched_ranges: RangeLog = Arc::new(Mutex::new(Vec::new()));
+            let store = Arc::new(CountingMemStore {
+                inner: mem,
+                get_requests: Arc::clone(&get_requests),
+                fetched_ranges: Arc::clone(&fetched_ranges),
+            });
+            let mut cfg = SessionConfig::new().with_target_partitions(workers);
+            cfg.options_mut().execution.parquet.pushdown_filters = true;
+            cfg.options_mut().execution.parquet.enable_page_index = true;
+            cfg.options_mut().execution.collect_statistics = false;
+            if let Some(m) = metrics {
+                cfg.set_extension(m);
+            }
+            let ctx = SessionContext::new_with_config(cfg);
+            ctx.register_object_store(
+                &Url::parse("mem://remote-split-test").unwrap(),
+                store,
+            );
+            ctx.sql("SET datafusion.runtime.metadata_cache_limit = '0'")
+                .await?;
+            ctx.register_table(
+                "tsbs_4f",
+                Arc::new(MemParquetProvider {
+                    url: mem_url.clone(),
+                    schema: Arc::clone(&narrow_schema),
+                    files: tsbs_files,
+                }),
+            )?;
+            ctx.register_table(
+                "mixed_3rg",
+                Arc::new(MemParquetProvider {
+                    url: mem_url.clone(),
+                    schema: Arc::clone(&narrow_schema),
+                    files: vec![PartitionedFile::from(ObjectMeta {
+                        location: mixed_path,
+                        last_modified: Default::default(),
+                        size: mixed_size,
+                        e_tag: None,
+                        version: None,
+                    })],
+                }),
+            )?;
+            ctx.register_table(
+                "single_narrow",
+                Arc::new(MemParquetProvider {
+                    url: mem_url.clone(),
+                    schema: narrow_schema,
+                    files: vec![PartitionedFile::from(ObjectMeta {
+                        location: single_narrow_path,
+                        last_modified: Default::default(),
+                        size: single_narrow_size,
+                        e_tag: None,
+                        version: None,
+                    })],
+                }),
+            )?;
+            ctx.register_table(
+                "wide_giant",
+                Arc::new(MemParquetProvider {
+                    url: mem_url.clone(),
+                    schema: Arc::clone(&wide_schema),
+                    files: vec![PartitionedFile::from(ObjectMeta {
+                        location: wide_giant_path,
+                        last_modified: Default::default(),
+                        size: wide_giant_size,
+                        e_tag: None,
+                        version: None,
+                    })],
+                }),
+            )?;
+            ctx.register_table(
+                "wide_med",
+                Arc::new(MemParquetProvider {
+                    url: mem_url,
+                    schema: wide_schema,
+                    files: vec![PartitionedFile::from(ObjectMeta {
+                        location: wide_med_path,
+                        last_modified: Default::default(),
+                        size: wide_med_size,
+                        e_tag: None,
+                        version: None,
+                    })],
+                }),
+            )?;
+            ctx.sql(&format!("SET datafusion.execution.morsel_mode = '{mode}'"))
+                .await?;
+            Ok::<_, datafusion::error::DataFusionError>((
+                ctx,
+                get_requests,
+                fetched_ranges,
+            ))
+        }
+    };
+
+    // --- Part 1: TSBS groupby-orderby-limit (2 fully-matched + 1 partially-matched) ---
+    // Case A: narrow fixed-width payload splits in 1-phase BulkDecode on remote store!
+    let (stock16, stock16_reqs, _) = make_ctx("off", 16, None).await?;
+    for (table, max_expected_gets, label) in [
+        (
+            "tsbs_4f",
+            16usize, // 4 files * (footer + page index + 1 coalesced data GET)
+            "4-file TSBS shape (2 full + 1 partial + 1 pruned)",
+        ),
+        (
+            "mixed_3rg",
+            8usize, // 1 file: footer + page index + <= 3 coalesced RG data GETs (< 11 slices!)
+            "1-file mixed 3-RG shape (2 full + 1 partial)",
+        ),
+    ] {
+        let sql = format!(
+            "SELECT (ts_sec / 60) * 60 AS minute, MAX(usage_user) AS max_u \
+             FROM {table} WHERE ts_sec < 1300000 \
+             GROUP BY minute ORDER BY minute DESC LIMIT 10"
+        );
+        stock16_reqs.store(0, Ordering::Relaxed);
+        let expected = stock16.sql(&sql).await?.collect().await?;
+        let stock_gets = stock16_reqs.load(Ordering::Relaxed);
+        let metrics = Arc::new(MorselMetrics::default());
+        let (native, reqs, ranges) =
+            make_ctx("required", 16, Some(Arc::clone(&metrics))).await?;
+        let plan = native.sql(&sql).await?.create_physical_plan().await?;
+        let actual = collect(Arc::clone(&plan), native.task_ctx()).await?;
+        assert_eq!(
+            batches_to_sort_string(&actual),
+            batches_to_sort_string(&expected),
+            "{label}: parity mismatch"
+        );
+        assert_eq!(
+            metric(plan.as_ref(), "parquet_split_row_groups"),
+            3,
+            "{label}: all 3 large surviving RGs (2 full + 1 partial) must split"
+        );
+        assert_eq!(
+            metric(plan.as_ref(), "adaptive_bulk_decode_rgs"),
+            1,
+            "{label}: partially-matched narrow RG must run 1-phase BulkDecode"
+        );
+        assert_eq!(
+            metric(plan.as_ref(), "adaptive_row_filter_rgs"),
+            0,
+            "{label}: partially-matched narrow RG must not fall back to two-phase RowFilter"
+        );
+        let slices = metric(plan.as_ref(), "parquet_split_slices");
+        let claimed = metric(plan.as_ref(), "parquet_morsels_claimed");
+        assert!(
+            slices >= 9 && claimed >= 9,
+            "{label}: expected >= 9 split slices/claims, got slices={slices}, claimed={claimed}"
+        );
+        let total_gets = reqs.load(Ordering::Relaxed);
+        assert!(
+            total_gets <= max_expected_gets && total_gets <= stock_gets + 4,
+            "{label}: expected coalesced remote GETs ({total_gets}) <= {max_expected_gets} and <= stock_gets+4 ({stock_gets}+4) for {slices} slices"
+        );
+        assert_no_duplicate_ranges(&ranges.lock(), label);
+        let runs = metrics.take_runs();
+        let active_workers = runs
+            .iter()
+            .flat_map(|r| r.iter())
+            .filter(|m| m.value().name() == "morsels_claimed" && m.value().as_usize() > 0)
+            .count();
+        assert!(
+            active_workers > 1,
+            "{label}: expected multi-worker execution, got active_workers={active_workers}"
+        );
+    }
+
+    // --- Part 2: Wide string payload on giant remote RG (Case B: two-phase RowFilter) ---
+    let sql_wide_giant = "SELECT COUNT(*) AS n, MIN(title) AS min_t, MAX(url) AS max_u \
+                          FROM wide_giant WHERE ts_sec < 900000";
+    let expected_wide = stock16.sql(sql_wide_giant).await?.collect().await?;
+    let (native_wide, wide_reqs, wide_ranges) = make_ctx("required", 16, None).await?;
+    let plan_wide = native_wide
+        .sql(sql_wide_giant)
+        .await?
+        .create_physical_plan()
+        .await?;
+    let actual_wide = collect(Arc::clone(&plan_wide), native_wide.task_ctx()).await?;
+    assert_eq!(
+        batches_to_sort_string(&actual_wide),
+        batches_to_sort_string(&expected_wide),
+        "wide_giant parity mismatch"
+    );
+    assert_eq!(
+        metric(plan_wide.as_ref(), "parquet_split_row_groups"),
+        1,
+        "giant (>= 1M-row) wide partially-matched remote RG must split in two-phase mode"
+    );
+    assert_eq!(
+        metric(plan_wide.as_ref(), "adaptive_row_filter_rgs"),
+        1,
+        "wide string payload must stay on two-phase RowFilter (not BulkDecode)"
+    );
+    assert_eq!(
+        metric(plan_wide.as_ref(), "adaptive_bulk_decode_rgs"),
+        0,
+        "wide string payload must not switch to BulkDecode"
+    );
+    let wide_slices = metric(plan_wide.as_ref(), "parquet_split_slices");
+    assert!(
+        (2..=4).contains(&wide_slices),
+        "expected coarse (>= 512 Ki) remote two-phase slices on 1.2M-row RG (2..=4), got {wide_slices}"
+    );
+    let wide_gets = wide_reqs.load(Ordering::Relaxed);
+    assert!(
+        wide_gets <= 16,
+        "expected bounded remote GETs on wide_giant two-phase split (got {wide_gets})"
+    );
+    assert_no_duplicate_ranges(&wide_ranges.lock(), "wide_giant");
+
+    // Medium (< 1M-row) wide string RG on remote store stays unsplit in two-phase mode
+    let sql_wide_med = "SELECT COUNT(*) AS n, MIN(title) AS min_t, MAX(url) AS max_u \
+                        FROM wide_med WHERE ts_sec < 200000";
+    let expected_med = stock16.sql(sql_wide_med).await?.collect().await?;
+    let (native_med, _, med_ranges) = make_ctx("required", 16, None).await?;
+    let plan_med = native_med
+        .sql(sql_wide_med)
+        .await?
+        .create_physical_plan()
+        .await?;
+    let actual_med = collect(Arc::clone(&plan_med), native_med.task_ctx()).await?;
+    assert_eq!(
+        batches_to_sort_string(&actual_med),
+        batches_to_sort_string(&expected_med),
+        "wide_med parity mismatch"
+    );
+    assert_eq!(
+        metric(plan_med.as_ref(), "parquet_split_row_groups"),
+        0,
+        "medium (< 1M-row) wide remote two-phase RG should stay unsplit"
+    );
+    assert_no_duplicate_ranges(&med_ranges.lock(), "wide_med");
+
+    // --- Part 3: Zero head-of-line serialization — barrier proves concurrent workers ---
+    let (native_conc, conc_reqs, conc_ranges) = make_ctx("required", 8, None).await?;
+    let seen_threads = Arc::new(Mutex::new(HashSet::<ThreadId>::new()));
+    let barrier = Arc::new(Barrier::new(4));
+    let seen_udf = Arc::clone(&seen_threads);
+    let barrier_udf = Arc::clone(&barrier);
+    let gate_udf = create_udf(
+        "sync_remote_workers",
+        vec![DataType::Int64],
+        DataType::Boolean,
+        Volatility::Volatile,
+        Arc::new(move |args: &[ColumnarValue]| {
+            let len = match &args[0] {
+                ColumnarValue::Array(arr) => arr.len(),
+                ColumnarValue::Scalar(_) => 1,
+            };
+            let should_wait = {
+                let mut seen = seen_udf.lock();
+                seen.insert(std::thread::current().id()) && seen.len() <= 4
+            };
+            if should_wait {
+                // Only the first 4 unique worker threads synchronize on the barrier
+                // to prove concurrent execution of split slices from ONE RG.
+                barrier_udf.wait();
+            }
+            Ok(ColumnarValue::Array(Arc::new(BooleanArray::from(vec![
+                true;
+                len
+            ]))))
+        }),
+    );
+    native_conc.register_udf(gate_udf);
+    let sql_conc = "SELECT COUNT(*) AS n, MAX(usage_user) AS max_u \
+                    FROM single_narrow \
+                    WHERE ts_sec < 900000 AND sync_remote_workers(ts_sec)";
+    let plan_conc = native_conc
+        .sql(sql_conc)
+        .await?
+        .create_physical_plan()
+        .await?;
+    let actual_conc = timeout(
+        Duration::from_secs(15),
+        collect(Arc::clone(&plan_conc), native_conc.task_ctx()),
+    )
+    .await
+    .expect(
+        "concurrent worker barrier timed out — slices from single RG were serialized!",
+    )?;
+    let (stock8, _, _) = make_ctx("off", 8, None).await?;
+    let expected_conc = stock8
+        .sql("SELECT COUNT(*) AS n, MAX(usage_user) AS max_u FROM single_narrow WHERE ts_sec < 900000")
+        .await?
+        .collect()
+        .await?;
+    assert_eq!(
+        batches_to_sort_string(&actual_conc),
+        batches_to_sort_string(&expected_conc),
+        "single_narrow concurrency parity mismatch"
+    );
+    assert_eq!(metric(plan_conc.as_ref(), "parquet_split_row_groups"), 1);
+    assert!(
+        seen_threads.lock().len() >= 4,
+        "expected >= 4 concurrent worker threads, saw {}",
+        seen_threads.lock().len()
+    );
+    let conc_slices = metric(plan_conc.as_ref(), "parquet_split_slices");
+    let conc_gets = conc_reqs.load(Ordering::Relaxed);
+    assert!(
+        conc_gets < conc_slices,
+        "expected coalesced remote GETs ({conc_gets}) < slices ({conc_slices})"
+    );
+    assert_no_duplicate_ranges(&conc_ranges.lock(), "single_narrow_concurrent");
 
     Ok(())
 }
