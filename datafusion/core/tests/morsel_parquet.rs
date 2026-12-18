@@ -1733,25 +1733,34 @@ async fn intra_rg_splitting_fallbacks_and_mixed_split_unsplit_rgs() -> Result<()
         assert_eq!(metric(plan.as_ref(), "parquet_split_row_groups"), 1);
         assert_eq!(metric(plan.as_ref(), "parquet_split_slices"), 8);
 
-        // Unsupported string or struct columns -> clean unsplit fallback (2 morsels)
-        for sql_unsupported in [
-            "SELECT id, label FROM t WHERE score > 20",
-            "SELECT id, nested FROM t WHERE score > 20",
-        ] {
-            let expected = stock.sql(sql_unsupported).await?.collect().await?;
-            let plan = native
-                .sql(sql_unsupported)
-                .await?
-                .create_physical_plan()
-                .await?;
-            let actual = collect(Arc::clone(&plan), native.task_ctx()).await?;
-            assert_eq!(
-                batches_to_sort_string(&actual),
-                batches_to_sort_string(&expected)
-            );
-            assert_eq!(metric(plan.as_ref(), "parquet_morsels_claimed"), 2);
-            assert_eq!(metric(plan.as_ref(), "parquet_split_row_groups"), 0);
-        }
+        // Flat Utf8 column now splits cleanly with exact stock parity (9 morsels)
+        let sql_string = "SELECT id, label FROM t WHERE score > 20";
+        let expected = stock.sql(sql_string).await?.collect().await?;
+        let plan = native.sql(sql_string).await?.create_physical_plan().await?;
+        let actual = collect(Arc::clone(&plan), native.task_ctx()).await?;
+        assert_eq!(
+            batches_to_sort_string(&actual),
+            batches_to_sort_string(&expected)
+        );
+        assert_eq!(metric(plan.as_ref(), "parquet_morsels_claimed"), 9);
+        assert_eq!(metric(plan.as_ref(), "parquet_split_row_groups"), 1);
+        assert_eq!(metric(plan.as_ref(), "parquet_split_slices"), 8);
+
+        // Unsupported nested struct column -> clean unsplit fallback (2 morsels)
+        let sql_unsupported = "SELECT id, nested FROM t WHERE score > 20";
+        let expected = stock.sql(sql_unsupported).await?.collect().await?;
+        let plan = native
+            .sql(sql_unsupported)
+            .await?
+            .create_physical_plan()
+            .await?;
+        let actual = collect(Arc::clone(&plan), native.task_ctx()).await?;
+        assert_eq!(
+            batches_to_sort_string(&actual),
+            batches_to_sort_string(&expected)
+        );
+        assert_eq!(metric(plan.as_ref(), "parquet_morsels_claimed"), 2);
+        assert_eq!(metric(plan.as_ref(), "parquet_split_row_groups"), 0);
     }
     Ok(())
 }
@@ -7469,6 +7478,2484 @@ async fn adaptive_row_filter_high_pruning_stays_row_filter_and_high_selectivity_
                     "{name}: expected convergence to BulkDecode (rf={det_rf}, bulk={det_bulk})"
                 );
             }
+        }
+    }
+
+    Ok(())
+}
+
+fn write_tsbs_like_parquet(
+    path: &std::path::Path,
+    rgs: &[(i64, usize)],
+    write_page_index: bool,
+) -> Result<()> {
+    use datafusion::arrow::array::Float64Array;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("ts_sec", DataType::Int64, false),
+        Field::new("host", DataType::Utf8, false),
+        Field::new("usage_user", DataType::Float64, false),
+        Field::new("usage_system", DataType::Int32, true),
+    ]));
+    let max_rg = rgs.iter().map(|(_, n)| *n).max().unwrap_or(1);
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(max_rg))
+        .set_write_batch_size(4096)
+        .set_data_page_row_count_limit(32_768)
+        .set_statistics_enabled(if write_page_index {
+            EnabledStatistics::Page
+        } else {
+            EnabledStatistics::Chunk
+        })
+        .set_offset_index_disabled(!write_page_index)
+        .build();
+    let mut writer =
+        ArrowWriter::try_new(File::create(path)?, Arc::clone(&schema), Some(props))?;
+    for &(start_id, rows) in rgs {
+        let mut offset = 0usize;
+        while offset < rows {
+            let chunk = (rows - offset).min(65_536);
+            let ids: Vec<i64> =
+                (start_id + offset as i64..start_id + (offset + chunk) as i64).collect();
+            let ts_sec: Vec<i64> = ids.iter().map(|&i| 1_451_606_400 + i).collect();
+            let hosts: Vec<String> =
+                ids.iter().map(|&i| format!("host_{}", i % 16)).collect();
+            let usage_user: Vec<f64> = ids
+                .iter()
+                .map(|&i| ((i * 37) % 10_000) as f64 / 100.0)
+                .collect();
+            let usage_system: Vec<Option<i32>> = ids
+                .iter()
+                .map(|&i| (i % 19 != 0).then_some(((i * 13) % 100) as i32))
+                .collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(ids)),
+                    Arc::new(Int64Array::from(ts_sec)),
+                    Arc::new(StringArray::from(hosts)),
+                    Arc::new(Float64Array::from(usage_user)),
+                    Arc::new(Int32Array::from(usage_system)),
+                ],
+            )?;
+            writer.write(&batch)?;
+            offset += chunk;
+        }
+        writer.flush()?;
+    }
+    writer.close()?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adaptive_intra_rg_splitting_single_file_1m_rows_default_config() -> Result<()> {
+    // Issue #285: Single-file, 1-RG Parquet table (1,000,000 rows) with workers=4
+    // and NO explicit ParquetSplitConfig extension (default out-of-the-box config!).
+    // Verifies both OffsetIndex-present and OffsetIndex-absent files split into
+    // multiple morsels, run in parallel across workers, and match stock parity.
+    for write_page_index in [true, false] {
+        let dir = TempDir::new()?;
+        write_tsbs_like_parquet(
+            &dir.path().join("cpu_0.parquet"),
+            &[(0, 1_000_000)],
+            write_page_index,
+        )?;
+
+        for pushdown in [false, true] {
+            let make_ctx = |mode: &str, metrics: Option<Arc<MorselMetrics>>| {
+                let dir_path = dir.path().to_str().unwrap().to_owned();
+                let mode = mode.to_owned();
+                async move {
+                    let mut cfg = SessionConfig::new().with_target_partitions(4);
+                    cfg.options_mut().execution.parquet.pushdown_filters = pushdown;
+                    cfg.options_mut().execution.parquet.enable_page_index = true;
+                    cfg.options_mut().execution.collect_statistics = false;
+                    if let Some(m) = metrics {
+                        cfg.set_extension(m);
+                    }
+                    let ctx = SessionContext::new_with_config(cfg);
+                    ctx.register_parquet("cpu", &dir_path, ParquetReadOptions::default())
+                        .await?;
+                    ctx.sql(&format!("SET datafusion.execution.morsel_mode = '{mode}'"))
+                        .await?;
+                    Ok::<_, datafusion::error::DataFusionError>(ctx)
+                }
+            };
+
+            let stock = make_ctx("off", None).await?;
+            let morsel_metrics = Arc::new(MorselMetrics::default());
+            let native = make_ctx("required", Some(Arc::clone(&morsel_metrics))).await?;
+
+            // 1. TSBS groupby-orderby-limit (fixed-width projection + filter + GROUP BY + ORDER BY DESC LIMIT 5)
+            // 2. String-column GROUP BY (TSBS cpu-max-all pattern on `host: Utf8`)
+            // 3. Page-index-pruned range scan
+            // 4. Full filtered scan with NULLs
+            for sql in [
+                "SELECT (ts_sec / 60) * 60 AS minute, MAX(usage_user) AS max_u \
+                 FROM cpu WHERE ts_sec < 1452400000 \
+                 GROUP BY minute ORDER BY minute DESC LIMIT 5",
+                "SELECT host, MAX(usage_user) AS max_u, SUM(usage_system) AS sum_s \
+                 FROM cpu WHERE host IN ('host_0', 'host_3', 'host_7') \
+                 GROUP BY host ORDER BY host",
+                "SELECT COUNT(*) AS n, SUM(usage_system) AS s \
+                 FROM cpu WHERE id >= 200000 AND id < 650000",
+                "SELECT COUNT(*) AS n, MIN(id) AS lo, MAX(id) AS hi \
+                 FROM cpu WHERE usage_system > 50",
+            ] {
+                let expected = stock.sql(sql).await?.collect().await?;
+                let plan = native.sql(sql).await?.create_physical_plan().await?;
+                assert!(
+                    displayable(plan.as_ref())
+                        .indent(false)
+                        .to_string()
+                        .contains("MorselExec"),
+                    "expected MorselExec for {sql}"
+                );
+                let actual = collect(Arc::clone(&plan), native.task_ctx()).await?;
+                assert_eq!(
+                    batches_to_sort_string(&actual),
+                    batches_to_sort_string(&expected),
+                    "write_page_index={write_page_index}, pushdown={pushdown}: {sql}"
+                );
+                let claimed = metric(plan.as_ref(), "parquet_morsels_claimed");
+                let split_rgs = metric(plan.as_ref(), "parquet_split_row_groups");
+                assert!(
+                    claimed > 1,
+                    "expected parquet_morsels_claimed > 1 (got {claimed}) for write_page_index={write_page_index}, pushdown={pushdown}: {sql}"
+                );
+                assert_eq!(
+                    split_rgs, 1,
+                    "expected 1 split RG (got {split_rgs}) for write_page_index={write_page_index}, pushdown={pushdown}: {sql}"
+                );
+                let _ = morsel_metrics.take_runs();
+            }
+
+            // 5. Prove parallel execution across all 4 workers on the 1-file, 1-RG table
+            //    using a barrier UDF (only when pushdown=false so the UDF runs in the worker pipeline).
+            if !pushdown {
+                let seen_threads = Arc::new(Mutex::new(HashSet::<ThreadId>::new()));
+                let barrier = Arc::new(Barrier::new(4));
+                let seen_threads_udf = Arc::clone(&seen_threads);
+                let barrier_udf = Arc::clone(&barrier);
+                native.register_udf(create_udf(
+                    "sync_four_workers",
+                    vec![DataType::Int64],
+                    DataType::Boolean,
+                    Volatility::Volatile,
+                    Arc::new(move |args| {
+                        if seen_threads_udf.lock().insert(std::thread::current().id()) {
+                            barrier_udf.wait();
+                        }
+                        let arr = args[0].clone().into_array(1)?;
+                        let ids = arr.as_any().downcast_ref::<Int64Array>().unwrap();
+                        let mask: BooleanArray =
+                            ids.iter().map(|v| v.map(|x| x >= 0)).collect();
+                        Ok(ColumnarValue::Array(Arc::new(mask)))
+                    }),
+                ));
+                let plan = native
+                    .sql("SELECT COUNT(*) AS n FROM cpu WHERE sync_four_workers(id)")
+                    .await?
+                    .create_physical_plan()
+                    .await?;
+                let actual = timeout(
+                    Duration::from_secs(15),
+                    collect(Arc::clone(&plan), native.task_ctx()),
+                )
+                .await
+                .expect(
+                    "timed out waiting for all 4 workers to run in parallel on 1-RG file",
+                )?;
+                assert_eq!(
+                    actual[0]
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap()
+                        .value(0),
+                    1_000_000
+                );
+                assert!(metric(plan.as_ref(), "parquet_morsels_claimed") >= 4);
+                let runs = morsel_metrics.take_runs();
+                let active_workers = runs[0]
+                    .iter()
+                    .filter(|m| {
+                        m.value().name() == "morsels_claimed" && m.value().as_usize() > 0
+                    })
+                    .count();
+                assert_eq!(
+                    active_workers, 4,
+                    "all 4 workers must claim split slices (write_page_index={write_page_index})"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adaptive_intra_rg_splitting_pruned_multi_file_and_many_rg_guardrail()
+-> Result<()> {
+    let make_default_ctx = |dir: &std::path::Path, mode: &str, pushdown: bool| {
+        let dir_path = dir.to_str().unwrap().to_owned();
+        let mode = mode.to_owned();
+        async move {
+            let mut cfg = SessionConfig::new().with_target_partitions(4);
+            cfg.options_mut().execution.parquet.pushdown_filters = pushdown;
+            cfg.options_mut().execution.parquet.enable_page_index = true;
+            cfg.options_mut().execution.collect_statistics = false;
+            let ctx = SessionContext::new_with_config(cfg);
+            ctx.register_parquet("t", &dir_path, ParquetReadOptions::default())
+                .await?;
+            ctx.sql(&format!("SET datafusion.execution.morsel_mode = '{mode}'"))
+                .await?;
+            Ok::<_, datafusion::error::DataFusionError>(ctx)
+        }
+    };
+
+    // 1. Guardrail: 1 file with 8 large RGs (300K rows each) on workers=4 (8 >= 2*4)
+    //    must NOT over-split.
+    let single_many_rgs = TempDir::new()?;
+    let eight_rgs: Vec<(i64, usize)> =
+        (0..8).map(|i| (i as i64 * 300_000, 300_000)).collect();
+    write_tsbs_like_parquet(
+        &single_many_rgs.path().join("many_rgs.parquet"),
+        &eight_rgs,
+        true,
+    )?;
+    for pushdown in [false, true] {
+        let stock = make_default_ctx(single_many_rgs.path(), "off", pushdown).await?;
+        let native =
+            make_default_ctx(single_many_rgs.path(), "required", pushdown).await?;
+        let sql =
+            "SELECT COUNT(*) AS n, MAX(usage_user) AS m FROM t WHERE usage_system > 10";
+        let expected = stock.sql(sql).await?.collect().await?;
+        let plan = native.sql(sql).await?.create_physical_plan().await?;
+        let actual = collect(Arc::clone(&plan), native.task_ctx()).await?;
+        assert_eq!(
+            batches_to_sort_string(&actual),
+            batches_to_sort_string(&expected)
+        );
+        assert_eq!(
+            metric(plan.as_ref(), "parquet_split_row_groups"),
+            0,
+            "8 RGs >= 2*4 workers must not split (pushdown={pushdown})"
+        );
+        assert_eq!(metric(plan.as_ref(), "parquet_morsels_claimed"), 8);
+    }
+
+    // 2. Guardrail: 8 files x 1 large RG (300K rows) on workers=4 (8 >= 2*4)
+    //    must NOT over-split, both without filter and with matching filter.
+    let eight_files = TempDir::new()?;
+    for f in 0..8usize {
+        write_tsbs_like_parquet(
+            &eight_files.path().join(format!("part-{f:02}.parquet")),
+            &[(f as i64 * 300_000, 300_000)],
+            true,
+        )?;
+    }
+    for pushdown in [false, true] {
+        let stock = make_default_ctx(eight_files.path(), "off", pushdown).await?;
+        let native = make_default_ctx(eight_files.path(), "required", pushdown).await?;
+        for sql in [
+            "SELECT COUNT(*) AS n, MAX(usage_user) AS m FROM t",
+            "SELECT COUNT(*) AS n, MAX(usage_user) AS m FROM t WHERE usage_system > 10",
+        ] {
+            let expected = stock.sql(sql).await?.collect().await?;
+            let plan = native.sql(sql).await?.create_physical_plan().await?;
+            let actual = collect(Arc::clone(&plan), native.task_ctx()).await?;
+            assert_eq!(
+                batches_to_sort_string(&actual),
+                batches_to_sort_string(&expected)
+            );
+            assert_eq!(
+                metric(plan.as_ref(), "parquet_split_row_groups"),
+                0,
+                "8 matching files >= 2*4 workers must not split (pushdown={pushdown}): {sql}"
+            );
+            assert_eq!(metric(plan.as_ref(), "parquet_morsels_claimed"), 8);
+        }
+    }
+
+    // 3. Guardrail: small RG (200K <= 256K rows) on workers=4 must NOT split.
+    let small_rg = TempDir::new()?;
+    write_tsbs_like_parquet(
+        &small_rg.path().join("small.parquet"),
+        &[(0, 200_000)],
+        true,
+    )?;
+    let native_small = make_default_ctx(small_rg.path(), "required", true).await?;
+    let plan = native_small
+        .sql("SELECT COUNT(*) AS n FROM t WHERE usage_system > 10")
+        .await?
+        .create_physical_plan()
+        .await?;
+    let _ = collect(Arc::clone(&plan), native_small.task_ctx()).await?;
+    assert_eq!(metric(plan.as_ref(), "parquet_split_row_groups"), 0);
+    assert_eq!(metric(plan.as_ref(), "parquet_morsels_claimed"), 1);
+
+    // 4. TSBS pruned multi-file scan: 12 files x 1 large RG (300K rows),
+    //    filter prunes 10 files so only 2 RGs survive on workers=12 (2 < 12,
+    //    mirroring TSBS cpu's 12 files on 30 workers) -> MUST adaptively split
+    //    the 2 surviving RGs!
+    let tsbs_dir = TempDir::new()?;
+    for f in 0..12usize {
+        write_tsbs_like_parquet(
+            &tsbs_dir.path().join(format!("cpu-{f:02}.parquet")),
+            &[(f as i64 * 300_000, 300_000)],
+            true,
+        )?;
+    }
+    let make_tsbs_ctx = |mode: &str, pushdown: bool| {
+        let dir_path = tsbs_dir.path().to_str().unwrap().to_owned();
+        let mode = mode.to_owned();
+        async move {
+            let mut cfg = SessionConfig::new().with_target_partitions(12);
+            cfg.options_mut().execution.parquet.pushdown_filters = pushdown;
+            cfg.options_mut().execution.parquet.enable_page_index = true;
+            cfg.options_mut().execution.collect_statistics = false;
+            let ctx = SessionContext::new_with_config(cfg);
+            ctx.register_parquet("t", &dir_path, ParquetReadOptions::default())
+                .await?;
+            ctx.sql(&format!("SET datafusion.execution.morsel_mode = '{mode}'"))
+                .await?;
+            Ok::<_, datafusion::error::DataFusionError>(ctx)
+        }
+    };
+    for pushdown in [false, true] {
+        let stock = make_tsbs_ctx("off", pushdown).await?;
+        let native = make_tsbs_ctx("required", pushdown).await?;
+        // Files 0 and 1 cover id in [0, 600_000), ts_sec in [1451606400, 1452206400).
+        // Filtering ts_sec < 1452150000 matches only files 0 and 1 (pruning files 2..11).
+        let sql = "SELECT (ts_sec / 60) * 60 AS minute, MAX(usage_user) AS max_u \
+                   FROM t WHERE ts_sec < 1452150000 \
+                   GROUP BY minute ORDER BY minute DESC LIMIT 5";
+        let expected = stock.sql(sql).await?.collect().await?;
+        let plan = native.sql(sql).await?.create_physical_plan().await?;
+        let actual = collect(Arc::clone(&plan), native.task_ctx()).await?;
+        assert_eq!(
+            batches_to_sort_string(&actual),
+            batches_to_sort_string(&expected),
+            "pruned multi-file parity mismatch (pushdown={pushdown})"
+        );
+        assert_eq!(
+            metric(plan.as_ref(), "parquet_split_row_groups"),
+            2,
+            "expected both surviving RGs to split (pushdown={pushdown})"
+        );
+        assert!(
+            metric(plan.as_ref(), "parquet_morsels_claimed") > 2,
+            "expected > 2 morsels claimed for 2 split RGs (pushdown={pushdown})"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adaptive_intra_rg_splitting_with_access_plan_evolution_source_and_hash_join()
+-> Result<()> {
+    use datafusion::datasource::listing::PartitionedFile;
+    use datafusion::datasource::physical_plan::{
+        FileGroup, FileScanConfigBuilder, ParquetSource,
+    };
+    use datafusion::datasource::source::DataSourceExec;
+    use datafusion::execution::object_store::ObjectStoreUrl;
+    use datafusion::parquet::arrow::arrow_reader::{RowSelection, RowSelector};
+    use datafusion_datasource_parquet::{ParquetAccessPlan, RowGroupAccess};
+    use object_store::ObjectMeta;
+    use object_store::path::Path as ObjectPath;
+
+    // 1. ParquetAccessPlan: 1 file with 2 large RGs (300K rows each);
+    //    ParquetAccessPlan skips RG 0 and selects a RowSelection over RG 1 ->
+    //    1 surviving RG (< 2*4 workers) splits cleanly and matches stock parity!
+    {
+        let dir = TempDir::new()?;
+        let file_path = dir.path().join("access_plan.parquet");
+        write_tsbs_like_parquet(&file_path, &[(0, 300_000), (300_000, 300_000)], true)?;
+        let file_size = std::fs::metadata(&file_path)?.len();
+        let selection = RowSelection::from(vec![
+            RowSelector::skip(20_000),
+            RowSelector::select(180_000),
+            RowSelector::skip(100_000),
+        ]);
+        let access_plan = ParquetAccessPlan::new(vec![
+            RowGroupAccess::Skip,
+            RowGroupAccess::Selection(selection),
+        ]);
+        let pf = PartitionedFile::from(ObjectMeta {
+            location: ObjectPath::from_filesystem_path(&file_path).unwrap(),
+            last_modified: Default::default(),
+            size: file_size,
+            e_tag: None,
+            version: None,
+        })
+        .with_extension(access_plan);
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("ts_sec", DataType::Int64, false),
+            Field::new("host", DataType::Utf8, false),
+            Field::new("usage_user", DataType::Float64, false),
+            Field::new("usage_system", DataType::Int32, true),
+        ]));
+
+        #[derive(Debug)]
+        struct AccessPlanProvider {
+            schema: Arc<Schema>,
+            file: PartitionedFile,
+        }
+        #[async_trait::async_trait]
+        impl datafusion::catalog::TableProvider for AccessPlanProvider {
+            fn schema(&self) -> Arc<Schema> {
+                Arc::clone(&self.schema)
+            }
+            fn table_type(&self) -> datafusion::logical_expr::TableType {
+                datafusion::logical_expr::TableType::Base
+            }
+            async fn scan(
+                &self,
+                _state: &dyn datafusion::catalog::Session,
+                projection: Option<&Vec<usize>>,
+                _filters: &[datafusion::prelude::Expr],
+                limit: Option<usize>,
+            ) -> Result<Arc<dyn ExecutionPlan>> {
+                let source = Arc::new(ParquetSource::new(Arc::clone(&self.schema)));
+                let config = FileScanConfigBuilder::new(
+                    ObjectStoreUrl::local_filesystem(),
+                    source,
+                )
+                .with_file_group(FileGroup::new(vec![self.file.clone()]))
+                .with_projection_indices(projection.cloned())?
+                .with_limit(limit)
+                .build();
+                Ok(DataSourceExec::from_data_source(config))
+            }
+        }
+
+        let provider = Arc::new(AccessPlanProvider { schema, file: pf });
+        for pushdown in [false, true] {
+            let make_ctx = |mode: &str| {
+                let provider = Arc::clone(&provider);
+                let mode = mode.to_owned();
+                async move {
+                    let mut cfg = SessionConfig::new().with_target_partitions(4);
+                    cfg.options_mut().execution.parquet.pushdown_filters = pushdown;
+                    cfg.options_mut().execution.parquet.enable_page_index = true;
+                    let ctx = SessionContext::new_with_config(cfg);
+                    ctx.register_table("ap", provider)?;
+                    ctx.sql(&format!("SET datafusion.execution.morsel_mode = '{mode}'"))
+                        .await?;
+                    Ok::<_, datafusion::error::DataFusionError>(ctx)
+                }
+            };
+            let stock = make_ctx("off").await?;
+            let native = make_ctx("required").await?;
+            let sql = "SELECT COUNT(*) AS n, MIN(id) AS lo, MAX(id) AS hi, SUM(usage_system) AS s \
+                       FROM ap WHERE usage_system > 25";
+            let expected = stock.sql(sql).await?.collect().await?;
+            let plan = native.sql(sql).await?.create_physical_plan().await?;
+            let actual = collect(Arc::clone(&plan), native.task_ctx()).await?;
+            assert_eq!(
+                batches_to_sort_string(&actual),
+                batches_to_sort_string(&expected),
+                "ParquetAccessPlan parity mismatch (pushdown={pushdown})"
+            );
+            assert_eq!(metric(plan.as_ref(), "parquet_split_row_groups"), 1);
+            assert!(metric(plan.as_ref(), "parquet_morsels_claimed") > 1);
+        }
+    }
+
+    // 2. EvolutionSource / custom wrapping FileSource:
+    //    1 file x 1 large RG (300K rows) with MockEvolutionSource on workers=4
+    //    and NO explicit ParquetSplitConfig -> verifies create_buffered_morselizer
+    //    hook is preserved AND adaptive splitting activates with exact parity!
+    {
+        let dir = TempDir::new()?;
+        let legacy_path = dir.path().join("legacy_large.parquet");
+        let legacy_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("val", DataType::Int32, false),
+        ]));
+        let logical_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("val", DataType::Int32, false),
+            Field::new("default_score", DataType::Int32, false),
+            Field::new("default_tag", DataType::Utf8, true),
+        ]));
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(300_000))
+            .set_data_page_row_count_limit(32_768)
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .build();
+        let mut writer = ArrowWriter::try_new(
+            File::create(&legacy_path)?,
+            Arc::clone(&legacy_schema),
+            Some(props),
+        )?;
+        let ids: Vec<i64> = (0..300_000).collect();
+        let vals: Vec<i32> = ids.iter().map(|&i| (i % 100) as i32).collect();
+        writer.write(&RecordBatch::try_new(
+            Arc::clone(&legacy_schema),
+            vec![
+                Arc::new(Int64Array::from(ids)),
+                Arc::new(Int32Array::from(vals)),
+            ],
+        )?)?;
+        writer.close()?;
+
+        let file_size = std::fs::metadata(&legacy_path)?.len();
+        let loc = ObjectPath::from_filesystem_path(&legacy_path).unwrap();
+        let legacy_paths = Arc::new(HashSet::from([loc.to_string()]));
+        let pf = PartitionedFile::from(ObjectMeta {
+            location: loc,
+            last_modified: Default::default(),
+            size: file_size,
+            e_tag: None,
+            version: None,
+        });
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider = Arc::new(MockEvolutionTableProvider {
+            schema: logical_schema,
+            files: vec![pf],
+            legacy_paths,
+            default_score: 42,
+            default_tag: Arc::from("legacy"),
+            always_return_pushed_no: false,
+            buffered_morselizer_calls: Arc::clone(&calls),
+        });
+
+        let mut stock_cfg = SessionConfig::new().with_target_partitions(4);
+        stock_cfg.options_mut().execution.parquet.pushdown_filters = true;
+        let stock = SessionContext::new_with_config(stock_cfg);
+        stock.register_table("evo", Arc::clone(&provider) as _)?;
+        stock
+            .sql("SET datafusion.execution.morsel_mode = 'off'")
+            .await?;
+
+        let mut native_cfg = SessionConfig::new().with_target_partitions(4);
+        native_cfg.options_mut().execution.parquet.pushdown_filters = true;
+        let native = SessionContext::new_with_config(native_cfg);
+        native.register_table("evo", provider)?;
+        native
+            .sql("SET datafusion.execution.morsel_mode = 'required'")
+            .await?;
+
+        let sql = "SELECT default_tag, COUNT(*) AS n, SUM(default_score) AS s \
+                   FROM evo WHERE val > 50 AND default_score = 42 GROUP BY default_tag";
+        let expected = stock.sql(sql).await?.collect().await?;
+        let plan = native.sql(sql).await?.create_physical_plan().await?;
+        let actual = collect(Arc::clone(&plan), native.task_ctx()).await?;
+        assert_eq!(
+            batches_to_sort_string(&actual),
+            batches_to_sort_string(&expected),
+            "EvolutionSource adaptive split parity mismatch"
+        );
+        assert!(
+            calls.load(std::sync::atomic::Ordering::Relaxed) > 0,
+            "expected create_buffered_morselizer hook to be invoked"
+        );
+        assert_eq!(metric(plan.as_ref(), "parquet_split_row_groups"), 1);
+        assert!(metric(plan.as_ref(), "parquet_morsels_claimed") > 1);
+    }
+
+    // 3. HashJoin with dynamic join filters pushed into a large 1-RG probe scan:
+    //    400K-row 1-RG probe table joined against a selective 50-row build table
+    //    on workers=4 with NO explicit ParquetSplitConfig -> splits cleanly with
+    //    exact stock parity!
+    {
+        let probe_dir = TempDir::new()?;
+        write_tsbs_like_parquet(
+            &probe_dir.path().join("probe.parquet"),
+            &[(0, 400_000)],
+            true,
+        )?;
+        let build_dir = TempDir::new()?;
+        let build_schema = Arc::new(Schema::new(vec![
+            Field::new("bid", DataType::Int64, false),
+            Field::new("weight", DataType::Int32, false),
+        ]));
+        let mut bw = ArrowWriter::try_new(
+            File::create(build_dir.path().join("build.parquet"))?,
+            Arc::clone(&build_schema),
+            None,
+        )?;
+        let bids: Vec<i64> = (0..50).map(|i| 50_000 + i * 5_000).collect();
+        let weights: Vec<i32> = (0..50).map(|i| (i + 1) * 10).collect();
+        bw.write(&RecordBatch::try_new(
+            Arc::clone(&build_schema),
+            vec![
+                Arc::new(Int64Array::from(bids)),
+                Arc::new(Int32Array::from(weights)),
+            ],
+        )?)?;
+        bw.close()?;
+
+        for pushdown in [false, true] {
+            let make_ctx = |mode: &str| {
+                let probe_path = probe_dir.path().to_str().unwrap().to_owned();
+                let build_path = build_dir.path().to_str().unwrap().to_owned();
+                let mode = mode.to_owned();
+                async move {
+                    let mut cfg = SessionConfig::new().with_target_partitions(4);
+                    cfg.options_mut().execution.parquet.pushdown_filters = pushdown;
+                    cfg.options_mut().execution.parquet.enable_page_index = true;
+                    cfg.options_mut().execution.collect_statistics = false;
+                    let ctx = SessionContext::new_with_config(cfg);
+                    ctx.register_parquet(
+                        "probe",
+                        &probe_path,
+                        ParquetReadOptions::default(),
+                    )
+                    .await?;
+                    ctx.register_parquet(
+                        "build",
+                        &build_path,
+                        ParquetReadOptions::default(),
+                    )
+                    .await?;
+                    ctx.sql(&format!("SET datafusion.execution.morsel_mode = '{mode}'"))
+                        .await?;
+                    Ok::<_, datafusion::error::DataFusionError>(ctx)
+                }
+            };
+
+            let stock = make_ctx("off").await?;
+            let native = make_ctx("required").await?;
+            let sql = "SELECT p.host, COUNT(*) AS n, SUM(b.weight) AS w \
+                       FROM probe p INNER JOIN build b ON p.id = b.bid \
+                       GROUP BY p.host ORDER BY p.host";
+            let expected = stock.sql(sql).await?.collect().await?;
+            let plan = native.sql(sql).await?.create_physical_plan().await?;
+            let actual = collect(Arc::clone(&plan), native.task_ctx()).await?;
+            assert_eq!(
+                batches_to_sort_string(&actual),
+                batches_to_sort_string(&expected),
+                "HashJoin + dynamic filter adaptive split parity mismatch (pushdown={pushdown})"
+            );
+            assert!(
+                metric(plan.as_ref(), "parquet_split_row_groups") >= 1,
+                "expected probe RG to split under HashJoin (pushdown={pushdown})"
+            );
+            assert!(
+                metric(plan.as_ref(), "parquet_morsels_claimed") > 2,
+                "expected > 2 morsels claimed across probe+build (pushdown={pushdown})"
+            );
+        }
+    }
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adaptive_intra_rg_splitting_wrapper_skipped_file_does_not_hang() -> Result<()> {
+    // Regression test for WaitSplitWave hang: a wrapping FileSource may return
+    // `Ok(None)` from `MorselPlanner::plan` for a file without ever calling
+    // into `ParquetOpenState::record_file_pruned`. The remaining lane holding
+    // a >256Ki-row RG must settle as soon as the sibling lane exits instead of
+    // waiting forever.
+    use datafusion::datasource::listing::PartitionedFile;
+    use datafusion::datasource::physical_plan::{
+        FileGroup, FileScanConfigBuilder, ParquetSource,
+    };
+    use datafusion::datasource::source::DataSourceExec;
+    use datafusion::execution::object_store::ObjectStoreUrl;
+    use datafusion_datasource::morsel::{MorselPlan, MorselPlanner, Morselizer};
+    use object_store::ObjectMeta;
+    use object_store::path::Path as ObjectPath;
+
+    #[derive(Debug)]
+    struct EmptySkipPlanner;
+    impl MorselPlanner for EmptySkipPlanner {
+        fn plan(self: Box<Self>) -> Result<Option<MorselPlan>> {
+            Ok(None)
+        }
+    }
+
+    #[derive(Debug)]
+    struct SkippingWrapperMorselizer {
+        inner: Box<dyn Morselizer>,
+        skipped_path: String,
+    }
+    impl Morselizer for SkippingWrapperMorselizer {
+        fn plan_file(&self, file: PartitionedFile) -> Result<Box<dyn MorselPlanner>> {
+            if file.object_meta.location.as_ref() == self.skipped_path {
+                return Ok(Box::new(EmptySkipPlanner));
+            }
+            self.inner.plan_file(file)
+        }
+    }
+
+    #[derive(Debug)]
+    struct SkippingWrapperSource {
+        inner: ParquetSource,
+        skipped_path: String,
+    }
+    impl datafusion::datasource::physical_plan::FileSource for SkippingWrapperSource {
+        fn create_file_opener(
+            &self,
+            args: &datafusion::datasource::physical_plan::FileSourceArgs,
+            partition: usize,
+        ) -> Result<Arc<dyn datafusion_datasource::file_stream::FileOpener>> {
+            self.inner.create_file_opener(args, partition)
+        }
+        fn inner_parquet_source(&self) -> Option<&dyn std::any::Any> {
+            Some(&self.inner)
+        }
+        fn create_buffered_morselizer(
+            &self,
+            base_config: &datafusion::datasource::physical_plan::FileScanConfig,
+            context: &Arc<datafusion::execution::TaskContext>,
+            adaptive_context: Option<Arc<dyn std::any::Any + Send + Sync>>,
+        ) -> Result<Option<Box<dyn Morselizer>>> {
+            let Some(inner) =
+                datafusion::datasource::physical_plan::FileSource::create_buffered_morselizer(
+                    &self.inner,
+                    base_config,
+                    context,
+                    adaptive_context,
+                )?
+            else {
+                return Ok(None);
+            };
+            Ok(Some(Box::new(SkippingWrapperMorselizer {
+                inner,
+                skipped_path: self.skipped_path.clone(),
+            })))
+        }
+        fn table_schema(&self) -> &datafusion_datasource::TableSchema {
+            self.inner.table_schema()
+        }
+        fn filter(&self) -> Option<Arc<dyn datafusion::physical_plan::PhysicalExpr>> {
+            self.inner.filter()
+        }
+        fn projection(
+            &self,
+        ) -> Option<&datafusion_physical_expr::projection::ProjectionExprs> {
+            self.inner.projection()
+        }
+        fn metrics(
+            &self,
+        ) -> &datafusion::physical_plan::metrics::ExecutionPlanMetricsSet {
+            self.inner.metrics()
+        }
+        fn file_type(&self) -> &str {
+            "skipping_wrapper_parquet"
+        }
+        fn try_pushdown_projection(
+            &self,
+            projection: &datafusion_physical_expr::projection::ProjectionExprs,
+        ) -> Result<Option<Arc<dyn datafusion::datasource::physical_plan::FileSource>>>
+        {
+            let Some(updated) = self.inner.try_pushdown_projection(projection)? else {
+                return Ok(None);
+            };
+            Ok(Some(Arc::new(Self {
+                inner: updated.downcast_ref::<ParquetSource>().unwrap().clone(),
+                skipped_path: self.skipped_path.clone(),
+            })))
+        }
+        fn apply_expressions(
+            &self,
+            f: &mut dyn FnMut(
+                &Arc<dyn datafusion::physical_plan::PhysicalExpr>,
+            )
+                -> Result<datafusion::common::tree_node::TreeNodeRecursion>,
+        ) -> Result<datafusion::common::tree_node::TreeNodeRecursion> {
+            self.inner.apply_expressions(f)
+        }
+    }
+
+    #[derive(Debug)]
+    struct SkippingWrapperProvider {
+        schema: Arc<Schema>,
+        files: Vec<PartitionedFile>,
+        skipped_path: String,
+    }
+    #[async_trait::async_trait]
+    impl datafusion::catalog::TableProvider for SkippingWrapperProvider {
+        fn schema(&self) -> Arc<Schema> {
+            Arc::clone(&self.schema)
+        }
+        fn table_type(&self) -> datafusion::logical_expr::TableType {
+            datafusion::logical_expr::TableType::Base
+        }
+        async fn scan(
+            &self,
+            _state: &dyn datafusion::catalog::Session,
+            projection: Option<&Vec<usize>>,
+            _filters: &[datafusion::prelude::Expr],
+            limit: Option<usize>,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            let source = Arc::new(SkippingWrapperSource {
+                inner: ParquetSource::new(Arc::clone(&self.schema)),
+                skipped_path: self.skipped_path.clone(),
+            });
+            let config =
+                FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source)
+                    .with_file_group(FileGroup::new(self.files.clone()))
+                    .with_projection_indices(projection.cloned())?
+                    .with_limit(limit)
+                    .build();
+            Ok(DataSourceExec::from_data_source(config))
+        }
+    }
+
+    let dir = TempDir::new()?;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("val", DataType::Int32, false),
+    ]));
+    let real_path = dir.path().join("real_300k.parquet");
+    let skipped_path = dir.path().join("skipped_by_wrapper.parquet");
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(300_000))
+        .set_data_page_row_count_limit(32_768)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .build();
+    let mut writer = ArrowWriter::try_new(
+        File::create(&real_path)?,
+        Arc::clone(&schema),
+        Some(props),
+    )?;
+    let ids: Vec<i64> = (0..300_000).collect();
+    let vals: Vec<i32> = ids.iter().map(|&i| (i % 97) as i32).collect();
+    let expected_sum: i64 = vals.iter().map(|&v| i64::from(v)).sum();
+    writer.write(&RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(Int32Array::from(vals)),
+        ],
+    )?)?;
+    writer.close()?;
+    // Create an empty placeholder file for the skipped entry (never opened by Parquet).
+    File::create(&skipped_path)?;
+
+    let real_loc = ObjectPath::from_filesystem_path(&real_path).unwrap();
+    let skipped_loc = ObjectPath::from_filesystem_path(&skipped_path).unwrap();
+    let files = vec![
+        PartitionedFile::from(ObjectMeta {
+            location: real_loc,
+            last_modified: Default::default(),
+            size: std::fs::metadata(&real_path)?.len(),
+            e_tag: None,
+            version: None,
+        }),
+        PartitionedFile::from(ObjectMeta {
+            location: skipped_loc.clone(),
+            last_modified: Default::default(),
+            size: 0,
+            e_tag: None,
+            version: None,
+        }),
+    ];
+    let provider = Arc::new(SkippingWrapperProvider {
+        schema,
+        files,
+        skipped_path: skipped_loc.to_string(),
+    });
+
+    let cfg = SessionConfig::new().with_target_partitions(4);
+    let ctx = SessionContext::new_with_config(cfg);
+    ctx.register_table("evo", provider)?;
+    ctx.sql("SET datafusion.execution.morsel_mode = 'required'")
+        .await?;
+
+    let plan = ctx
+        .sql("SELECT COUNT(*) AS n, SUM(val) AS s FROM evo")
+        .await?
+        .create_physical_plan()
+        .await?;
+    let actual = timeout(
+        Duration::from_secs(10),
+        collect(Arc::clone(&plan), ctx.task_ctx()),
+    )
+    .await
+    .expect("WaitSplitWave hung when wrapping FileSource skipped a file")?;
+    assert_eq!(
+        actual[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        300_000
+    );
+    assert_eq!(
+        actual[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        expected_sum
+    );
+    assert_eq!(metric(plan.as_ref(), "parquet_split_row_groups"), 1);
+    assert!(metric(plan.as_ref(), "parquet_morsels_claimed") > 1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adaptive_intra_rg_splitting_remote_latency_store_batches_requests() -> Result<()>
+{
+    // Regression test for remote-store per-request latency: on a simulated
+    // remote ObjectStore injecting 20ms latency per GET, a split row group must
+    // batch/prefetch its slice ranges rather than issuing one sequential
+    // get_byte_ranges request per slice.
+    use bytes::Bytes;
+    use datafusion::datasource::listing::PartitionedFile;
+    use datafusion::datasource::physical_plan::{
+        FileGroup, FileScanConfigBuilder, ParquetSource,
+    };
+    use datafusion::datasource::source::DataSourceExec;
+    use datafusion::execution::object_store::ObjectStoreUrl;
+    use futures::stream::BoxStream;
+    use object_store::local::LocalFileSystem;
+    use object_store::path::Path as ObjectPath;
+    use object_store::{
+        CopyOptions, GetOptions, GetRange, GetResult, ListResult, MultipartUpload,
+        ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    };
+    use std::ops::Range;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use url::Url;
+
+    type FetchedRanges = Arc<Mutex<Vec<(String, Range<u64>)>>>;
+
+    #[derive(Debug)]
+    struct LatencyObjectStore {
+        inner: Arc<LocalFileSystem>,
+        latency: Duration,
+        get_requests: Arc<AtomicUsize>,
+        fetched_ranges: FetchedRanges,
+    }
+
+    impl std::fmt::Display for LatencyObjectStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "LatencyObjectStore({:?})", self.latency)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for LatencyObjectStore {
+        async fn put_opts(
+            &self,
+            _location: &ObjectPath,
+            _payload: PutPayload,
+            _opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            unimplemented!()
+        }
+        async fn put_multipart_opts(
+            &self,
+            _location: &ObjectPath,
+            _opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            unimplemented!()
+        }
+        async fn get_opts(
+            &self,
+            location: &ObjectPath,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            if !options.head {
+                self.get_requests.fetch_add(1, Ordering::Relaxed);
+                if let Some(GetRange::Bounded(ref r)) = options.range {
+                    self.fetched_ranges
+                        .lock()
+                        .push((location.to_string(), r.clone()));
+                }
+                tokio::time::sleep(self.latency).await;
+            }
+            self.inner.get_opts(location, options).await
+        }
+        async fn get_ranges(
+            &self,
+            location: &ObjectPath,
+            ranges: &[Range<u64>],
+        ) -> object_store::Result<Vec<Bytes>> {
+            self.get_requests.fetch_add(1, Ordering::Relaxed);
+            {
+                let mut log = self.fetched_ranges.lock();
+                for r in ranges {
+                    log.push((location.to_string(), r.clone()));
+                }
+            }
+            tokio::time::sleep(self.latency).await;
+            self.inner.get_ranges(location, ranges).await
+        }
+        fn list(
+            &self,
+            prefix: Option<&ObjectPath>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+        fn list_with_offset(
+            &self,
+            prefix: Option<&ObjectPath>,
+            offset: &ObjectPath,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list_with_offset(prefix, offset)
+        }
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&ObjectPath>,
+        ) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        fn delete_stream(
+            &self,
+            _locations: BoxStream<'static, object_store::Result<ObjectPath>>,
+        ) -> BoxStream<'static, object_store::Result<ObjectPath>> {
+            unimplemented!()
+        }
+        async fn copy_opts(
+            &self,
+            _from: &ObjectPath,
+            _to: &ObjectPath,
+            _options: CopyOptions,
+        ) -> object_store::Result<()> {
+            unimplemented!()
+        }
+    }
+
+    #[derive(Debug)]
+    struct RemoteTableProvider {
+        url: ObjectStoreUrl,
+        schema: Arc<Schema>,
+        files: Vec<PartitionedFile>,
+    }
+    #[async_trait::async_trait]
+    impl datafusion::catalog::TableProvider for RemoteTableProvider {
+        fn schema(&self) -> Arc<Schema> {
+            Arc::clone(&self.schema)
+        }
+        fn table_type(&self) -> datafusion::logical_expr::TableType {
+            datafusion::logical_expr::TableType::Base
+        }
+        fn supports_filters_pushdown(
+            &self,
+            filters: &[&datafusion::prelude::Expr],
+        ) -> Result<Vec<datafusion::logical_expr::TableProviderFilterPushDown>> {
+            Ok(vec![
+                datafusion::logical_expr::TableProviderFilterPushDown::Inexact;
+                filters.len()
+            ])
+        }
+        async fn scan(
+            &self,
+            _state: &dyn datafusion::catalog::Session,
+            projection: Option<&Vec<usize>>,
+            _filters: &[datafusion::prelude::Expr],
+            limit: Option<usize>,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            let source = Arc::new(ParquetSource::new(Arc::clone(&self.schema)));
+            let config = FileScanConfigBuilder::new(self.url.clone(), source)
+                .with_file_group(FileGroup::new(self.files.clone()))
+                .with_projection_indices(projection.cloned())?
+                .with_limit(limit)
+                .build();
+            Ok(DataSourceExec::from_data_source(config))
+        }
+    }
+
+    let dir = TempDir::new()?;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("ts_sec", DataType::Int64, false),
+        Field::new("host", DataType::Utf8, false),
+        Field::new("usage_user", DataType::Float64, false),
+        Field::new("usage_system", DataType::Int32, true),
+    ]));
+    // 1 file x 4 large RGs x 300K rows = 1.2M rows (on workers=4, 4 RGs < 2*4 -> splits!)
+    let multi_rg_path = dir.path().join("multi_rg.parquet");
+    write_tsbs_like_parquet(
+        &multi_rg_path,
+        &[
+            (0, 300_000),
+            (300_000, 300_000),
+            (600_000, 300_000),
+            (900_000, 300_000),
+        ],
+        true,
+    )?;
+    // 1 file x 1 giant RG x 1M rows (TSBS single-RG pattern -> ~8 slices!)
+    let single_rg_path = dir.path().join("single_1m.parquet");
+    write_tsbs_like_parquet(&single_rg_path, &[(0, 1_000_000)], true)?;
+
+    let local_fs = Arc::new(LocalFileSystem::new_with_prefix(dir.path())?);
+    let latency = Duration::from_millis(20);
+    let remote_url = ObjectStoreUrl::parse("mock://remote")?;
+
+    let assert_no_duplicate_bytes = |ranges: &[(String, Range<u64>)], label: &str| {
+        let mut by_file: std::collections::HashMap<&str, Vec<Range<u64>>> =
+            std::collections::HashMap::new();
+        for (path, r) in ranges {
+            by_file.entry(path.as_str()).or_default().push(r.clone());
+        }
+        for (path, mut file_ranges) in by_file {
+            file_ranges.sort_unstable_by_key(|r| (r.start, r.end));
+            for win in file_ranges.windows(2) {
+                assert!(
+                    win[0].end <= win[1].start,
+                    "{label}: duplicate/overlapping remote store fetch on {path}: {:?} and {:?}",
+                    win[0],
+                    win[1]
+                );
+            }
+        }
+    };
+
+    let make_ctx = |mode: &str, pushdown: bool| {
+        let local_fs = Arc::clone(&local_fs);
+        let remote_url = remote_url.clone();
+        let schema = Arc::clone(&schema);
+        let multi_size = std::fs::metadata(&multi_rg_path).unwrap().len();
+        let single_size = std::fs::metadata(&single_rg_path).unwrap().len();
+        let mode = mode.to_owned();
+        async move {
+            let get_requests = Arc::new(AtomicUsize::new(0));
+            let fetched_ranges = Arc::new(Mutex::new(Vec::<(String, Range<u64>)>::new()));
+            let store = Arc::new(LatencyObjectStore {
+                inner: local_fs,
+                latency,
+                get_requests: Arc::clone(&get_requests),
+                fetched_ranges: Arc::clone(&fetched_ranges),
+            });
+            // Use 8 workers so 4 RGs in `multi_rg` (< 8 workers) still split
+            // adaptively while 8+ RGs would stay unsplit.
+            let mut cfg = SessionConfig::new().with_target_partitions(8);
+            cfg.options_mut().execution.parquet.pushdown_filters = pushdown;
+            cfg.options_mut().execution.parquet.enable_page_index = true;
+            cfg.options_mut().execution.collect_statistics = false;
+            let ctx = SessionContext::new_with_config(cfg);
+            ctx.register_object_store(&Url::parse("mock://remote").unwrap(), store);
+            ctx.sql("SET datafusion.runtime.metadata_cache_limit = '0'")
+                .await?;
+            ctx.register_table(
+                "multi_rg",
+                Arc::new(RemoteTableProvider {
+                    url: remote_url.clone(),
+                    schema: Arc::clone(&schema),
+                    files: vec![PartitionedFile::from(ObjectMeta {
+                        location: ObjectPath::from("multi_rg.parquet"),
+                        last_modified: Default::default(),
+                        size: multi_size,
+                        e_tag: None,
+                        version: None,
+                    })],
+                }),
+            )?;
+            ctx.register_table(
+                "single_rg",
+                Arc::new(RemoteTableProvider {
+                    url: remote_url,
+                    schema,
+                    files: vec![PartitionedFile::from(ObjectMeta {
+                        location: ObjectPath::from("single_1m.parquet"),
+                        last_modified: Default::default(),
+                        size: single_size,
+                        e_tag: None,
+                        version: None,
+                    })],
+                }),
+            )?;
+            ctx.sql(&format!("SET datafusion.execution.morsel_mode = '{mode}'"))
+                .await?;
+            Ok::<_, datafusion::error::DataFusionError>((
+                ctx,
+                get_requests,
+                fetched_ranges,
+            ))
+        }
+    };
+
+    for pushdown in [false, true] {
+        let (stock, _, _) = make_ctx("off", pushdown).await?;
+        let (native, native_reqs, native_ranges) = make_ctx("required", pushdown).await?;
+
+        // Workload 1: 1 file x 4 RGs x 300K rows, GROUP BY (8+ split slices across 4 RGs)
+        let sql_multi = "SELECT host, COUNT(*) AS n, MAX(usage_user) AS max_u FROM multi_rg GROUP BY host ORDER BY host";
+        let expected = stock.sql(sql_multi).await?.collect().await?;
+        native_reqs.store(0, Ordering::Relaxed);
+        native_ranges.lock().clear();
+        let plan = native.sql(sql_multi).await?.create_physical_plan().await?;
+        let actual = collect(Arc::clone(&plan), native.task_ctx()).await?;
+        let reqs_multi = native_reqs.load(Ordering::Relaxed);
+        assert_eq!(
+            batches_to_sort_string(&actual),
+            batches_to_sort_string(&expected),
+            "remote multi_rg parity mismatch (pushdown={pushdown})"
+        );
+        let split_rgs = metric(plan.as_ref(), "parquet_split_row_groups");
+        let split_slices = metric(plan.as_ref(), "parquet_split_slices");
+        assert_eq!(split_rgs, 4);
+        assert!(
+            split_slices >= 8,
+            "expected >= 8 slices, got {split_slices}"
+        );
+        // Must NOT issue one sequential GET per slice and must NEVER fetch any byte twice!
+        assert!(
+            reqs_multi <= split_slices,
+            "expected total store GETs ({reqs_multi}) <= split_slices ({split_slices}) (pushdown={pushdown})"
+        );
+        assert_no_duplicate_bytes(
+            &native_ranges.lock(),
+            &format!("multi_rg pushdown={pushdown}"),
+        );
+
+        // Workload 1b: Plain multi-column aggregate on 1M-row RG (exercises
+        // column-chunk boundaries with WorkUnitPrefetcher attached).
+        let sql_plain_agg = "SELECT COUNT(*) AS n, MAX(usage_user) AS max_u, SUM(usage_system) AS sum_s FROM single_rg";
+        let expected_agg = stock.sql(sql_plain_agg).await?.collect().await?;
+        native_reqs.store(0, Ordering::Relaxed);
+        native_ranges.lock().clear();
+        let plan_agg = native
+            .sql(sql_plain_agg)
+            .await?
+            .create_physical_plan()
+            .await?;
+        let actual_agg = collect(Arc::clone(&plan_agg), native.task_ctx()).await?;
+        let reqs_agg = native_reqs.load(Ordering::Relaxed);
+        assert_eq!(
+            batches_to_sort_string(&actual_agg),
+            batches_to_sort_string(&expected_agg),
+            "remote single_rg plain agg parity mismatch (pushdown={pushdown})"
+        );
+        let agg_slices = metric(plan_agg.as_ref(), "parquet_split_slices");
+        assert_eq!(metric(plan_agg.as_ref(), "parquet_split_row_groups"), 1);
+        assert!(agg_slices >= 6);
+        assert!(
+            reqs_agg < agg_slices,
+            "expected < {agg_slices} total GETs on single_rg plain agg (got {reqs_agg})"
+        );
+        assert_no_duplicate_bytes(
+            &native_ranges.lock(),
+            &format!("single_rg plain agg pushdown={pushdown}"),
+        );
+
+        // Workload 2: 1 file x 1 RG x 1M rows, TSBS groupby-orderby-limit (~8 slices)
+        // `ts_sec < 1452400000` partially matches (~793K of 1M rows).
+        let sql_tsbs = "SELECT (ts_sec / 60) * 60 AS minute, MAX(usage_user) AS max_u \
+                        FROM single_rg WHERE ts_sec < 1452400000 \
+                        GROUP BY minute ORDER BY minute DESC LIMIT 5";
+        let expected_tsbs = stock.sql(sql_tsbs).await?.collect().await?;
+        native_reqs.store(0, Ordering::Relaxed);
+        native_ranges.lock().clear();
+        let plan_tsbs = native.sql(sql_tsbs).await?.create_physical_plan().await?;
+        let actual_tsbs = collect(Arc::clone(&plan_tsbs), native.task_ctx()).await?;
+        let reqs_tsbs = native_reqs.load(Ordering::Relaxed);
+        assert_eq!(
+            batches_to_sort_string(&actual_tsbs),
+            batches_to_sort_string(&expected_tsbs),
+            "remote single_rg TSBS parity mismatch (pushdown={pushdown})"
+        );
+        if !pushdown {
+            let tsbs_slices = metric(plan_tsbs.as_ref(), "parquet_split_slices");
+            assert_eq!(metric(plan_tsbs.as_ref(), "parquet_split_row_groups"), 1);
+            assert!(
+                tsbs_slices >= 6,
+                "expected >= 6 slices on 1M-row RG, got {tsbs_slices}"
+            );
+            assert!(
+                reqs_tsbs < tsbs_slices,
+                "plain batched prefetch should use < {tsbs_slices} total GETs (got {reqs_tsbs})"
+            );
+            assert_no_duplicate_bytes(&native_ranges.lock(), "single_rg tsbs plain");
+        } else {
+            // Remote two-phase RowFilter with Phase-2 payload (`usage_user`)
+            // stays unsplit automatically (`split_two_phase_filter=false` on
+            // remote stores) so Phase-2 does not amplify into per-slice GETs!
+            assert_eq!(
+                metric(plan_tsbs.as_ref(), "parquet_split_row_groups"),
+                0,
+                "remote two-phase RowFilter with Phase-2 payload should not over-fragment into per-slice remote GETs"
+            );
+            assert!(
+                reqs_tsbs <= 6,
+                "expected unsplit remote two-phase scan to use <= 6 GETs (got {reqs_tsbs})"
+            );
+
+            // Also test the fully-matched RG path (TSBS RG 0: predicate matches
+            // entire RG so `install_filter == false` -> zero Phase-2 GETs!),
+            // verifying it DOES split on remote stores with < full_slices GETs
+            // and zero duplicate bytes fetched!
+            let sql_full = "SELECT (ts_sec / 60) * 60 AS minute, MAX(usage_user) AS max_u \
+                            FROM single_rg WHERE ts_sec < 2000000000 \
+                            GROUP BY minute ORDER BY minute DESC LIMIT 5";
+            let expected_full = stock.sql(sql_full).await?.collect().await?;
+            native_reqs.store(0, Ordering::Relaxed);
+            native_ranges.lock().clear();
+            let plan_full = native.sql(sql_full).await?.create_physical_plan().await?;
+            let actual_full = collect(Arc::clone(&plan_full), native.task_ctx()).await?;
+            let reqs_full = native_reqs.load(Ordering::Relaxed);
+            assert_eq!(
+                batches_to_sort_string(&actual_full),
+                batches_to_sort_string(&expected_full),
+                "remote fully-matched RG parity mismatch"
+            );
+            let full_slices = metric(plan_full.as_ref(), "parquet_split_slices");
+            assert_eq!(metric(plan_full.as_ref(), "parquet_split_row_groups"), 1);
+            assert!(full_slices >= 6);
+            assert!(
+                reqs_full < full_slices,
+                "fully-matched split RG should batch prefetch in < {full_slices} GETs (got {reqs_full})"
+            );
+            assert_no_duplicate_bytes(
+                &native_ranges.lock(),
+                "single_rg fully_matched pushdown=true",
+            );
+        }
+    }
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adaptive_intra_rg_splitting_filtered_prefetch_tight_cap_multi_lane_no_fallback()
+-> Result<()> {
+    // Regression test for filtered-path prefetch headroom:
+    // `AsyncRangeBroker::prefetch_ranges` must preserve `admitted_frontier_bytes`
+    // across all active lanes so speculative Phase-1 prefetching can never
+    // starve Phase-2 admission, cause slice-0 fallbacks to unsplit, or trigger
+    // mid-RG `ResourcesExhausted` errors under tight `split_buffer_cap_bytes`.
+    let dir = TempDir::new()?;
+    let num_files = 6usize;
+    for f in 0..num_files {
+        write_tsbs_like_parquet(
+            &dir.path().join(format!("part-{f:02}.parquet")),
+            &[(f as i64 * 300_000, 300_000)],
+            true,
+        )?;
+    }
+
+    let make_ctx = |mode: &str, split_cfg: Option<ParquetSplitConfig>| {
+        let dir_path = dir.path().to_str().unwrap().to_owned();
+        let mode = mode.to_owned();
+        async move {
+            let mut cfg = SessionConfig::new().with_target_partitions(12);
+            cfg.options_mut().execution.parquet.pushdown_filters = true;
+            cfg.options_mut().execution.parquet.enable_page_index = true;
+            cfg.options_mut().execution.collect_statistics = false;
+            if let Some(sc) = split_cfg {
+                cfg.set_extension(Arc::new(sc));
+            }
+            let ctx = SessionContext::new_with_config(cfg);
+            ctx.register_parquet("t", &dir_path, ParquetReadOptions::default())
+                .await?;
+            ctx.sql(&format!("SET datafusion.execution.morsel_mode = '{mode}'"))
+                .await?;
+            Ok::<_, datafusion::error::DataFusionError>(ctx)
+        }
+    };
+
+    let sql = "SELECT host, COUNT(*) AS n, MAX(usage_user) AS max_u \
+               FROM t WHERE usage_system > 30 GROUP BY host ORDER BY host";
+    let stock = make_ctx("off", None).await?;
+    let expected = stock.sql(sql).await?.collect().await?;
+
+    // Run multiple rounds across tight split_buffer_cap_bytes (4 MiB & 8 MiB:
+    // smaller than WorkUnitPrefetcher threshold so AsyncRangeBroker::prefetch_ranges
+    // actively runs across concurrent file lanes on all 6 files < 9 threshold!).
+    for cap_mib in [4usize, 8] {
+        let split_cfg = ParquetSplitConfig {
+            split_buffer_cap_bytes: cap_mib << 20,
+            target_slice_rows: 65_536,
+            ..ParquetSplitConfig::adaptive(12)
+        };
+        for round in 0..3 {
+            let native = make_ctx("required", Some(split_cfg.clone())).await?;
+            let plan = native.sql(sql).await?.create_physical_plan().await?;
+            let actual = collect(Arc::clone(&plan), native.task_ctx()).await?;
+            assert_eq!(
+                batches_to_sort_string(&actual),
+                batches_to_sort_string(&expected),
+                "tight cap={cap_mib}MiB round={round} parity mismatch"
+            );
+            assert_eq!(
+                metric(plan.as_ref(), "parquet_split_row_groups"),
+                num_files,
+                "every row group must split without fallback under cap={cap_mib}MiB round={round}"
+            );
+            assert!(
+                metric(plan.as_ref(), "parquet_split_slices") >= num_files * 4,
+                "expected multiple slices per RG under cap={cap_mib}MiB round={round}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adaptive_intra_rg_splitting_preserves_bulk_decode_fast_path_metrics()
+-> Result<()> {
+    // Regression test: split row groups in `FilteredBufferedReaders` must route
+    // through `AdaptiveRowFilterContext::assign_rg` so zero-payload fast-path
+    // BulkDecode and narrow-payload ForceBulk survive auto-splitting instead of
+    // forcing every slice through RowFilter.
+    let dir = TempDir::new()?;
+    write_tsbs_like_parquet(
+        &dir.path().join("bulk_split.parquet"),
+        &[(0, 300_000), (300_000, 300_000)],
+        true,
+    )?;
+
+    let make_ctx = |mode: &str, adaptive_cfg: Option<AdaptiveRowFilterConfig>| {
+        let dir_path = dir.path().to_str().unwrap().to_owned();
+        let mode = mode.to_owned();
+        async move {
+            let mut cfg = SessionConfig::new().with_target_partitions(4);
+            cfg.options_mut().execution.parquet.pushdown_filters = true;
+            cfg.options_mut().execution.parquet.enable_page_index = true;
+            cfg.options_mut().execution.collect_statistics = false;
+            if let Some(ac) = adaptive_cfg {
+                cfg.set_extension(Arc::new(ac));
+            }
+            let ctx = SessionContext::new_with_config(cfg);
+            ctx.register_parquet("t", &dir_path, ParquetReadOptions::default())
+                .await?;
+            ctx.sql(&format!("SET datafusion.execution.morsel_mode = '{mode}'"))
+                .await?;
+            Ok::<_, datafusion::error::DataFusionError>(ctx)
+        }
+    };
+
+    let stock = make_ctx("off", None).await?;
+    let native = make_ctx("required", None).await?;
+
+    // 1. Zero-payload fast-path BulkDecode: predicate column IS the only
+    //    projected column -> must split both RGs AND preserve fast-path BulkDecode!
+    let sql_fast_bulk = "SELECT SUM(usage_system) AS s FROM t WHERE usage_system > 10";
+    let expected_fast = stock.sql(sql_fast_bulk).await?.collect().await?;
+    let plan_fast = native
+        .sql(sql_fast_bulk)
+        .await?
+        .create_physical_plan()
+        .await?;
+    let actual_fast = collect(Arc::clone(&plan_fast), native.task_ctx()).await?;
+    assert_eq!(
+        batches_to_sort_string(&actual_fast),
+        batches_to_sort_string(&expected_fast)
+    );
+    assert_eq!(metric(plan_fast.as_ref(), "parquet_split_row_groups"), 2);
+    assert!(metric(plan_fast.as_ref(), "parquet_split_slices") >= 4);
+    assert_eq!(
+        metric(plan_fast.as_ref(), "adaptive_fast_path_bulk_rgs"),
+        2,
+        "zero-payload filtered split RGs must use fast-path BulkDecode"
+    );
+    assert_eq!(metric(plan_fast.as_ref(), "adaptive_bulk_decode_rgs"), 2);
+    assert_eq!(metric(plan_fast.as_ref(), "adaptive_row_filter_rgs"), 0);
+
+    // 2. Narrow static payload (`usage_user` 8B + `ts_sec` 8B in predicate vs
+    //    `usage_system` 4B payload: 4*3 < 16) selects ForceBulk automatically
+    //    and matches partially in both RGs -> must split both RGs AND run BulkDecode!
+    let sql_narrow = "SELECT MAX(usage_user) AS mu, MAX(ts_sec) AS mt, SUM(usage_system) AS s \
+                      FROM t WHERE usage_user > 25.0 AND (ts_sec % 100) > 10";
+    let expected_narrow = stock.sql(sql_narrow).await?.collect().await?;
+    let plan_narrow = native.sql(sql_narrow).await?.create_physical_plan().await?;
+    let actual_narrow = collect(Arc::clone(&plan_narrow), native.task_ctx()).await?;
+    assert_eq!(
+        batches_to_sort_string(&actual_narrow),
+        batches_to_sort_string(&expected_narrow)
+    );
+    assert_eq!(metric(plan_narrow.as_ref(), "parquet_split_row_groups"), 2);
+    assert!(metric(plan_narrow.as_ref(), "parquet_split_slices") >= 4);
+    assert_eq!(
+        metric(plan_narrow.as_ref(), "adaptive_bulk_decode_rgs"),
+        2,
+        "narrow-payload filtered split RGs must preserve BulkDecode"
+    );
+    assert_eq!(metric(plan_narrow.as_ref(), "adaptive_row_filter_rgs"), 0);
+
+    // 3. Alternating mode across 2 split RGs exercises both RowFilter (1 RG,
+    //    including scaled Auto Mask policy on dense predicates) and BulkDecode
+    //    (1 RG) with exact parity against stock DataFusion.
+    let sql_dense = "SELECT MAX(usage_user) AS m, SUM(usage_system) AS s \
+                     FROM t WHERE usage_system > 50";
+    let expected_dense = stock.sql(sql_dense).await?.collect().await?;
+    let alt = make_ctx(
+        "required",
+        Some(AdaptiveRowFilterConfig {
+            mode: AdaptiveRowFilterMode::AlternateForTest,
+            ..Default::default()
+        }),
+    )
+    .await?;
+    let plan_alt = alt.sql(sql_dense).await?.create_physical_plan().await?;
+    let actual_alt = collect(Arc::clone(&plan_alt), alt.task_ctx()).await?;
+    assert_eq!(
+        batches_to_sort_string(&actual_alt),
+        batches_to_sort_string(&expected_dense)
+    );
+    assert_eq!(metric(plan_alt.as_ref(), "parquet_split_row_groups"), 2);
+    assert_eq!(metric(plan_alt.as_ref(), "adaptive_row_filter_rgs"), 1);
+    assert_eq!(metric(plan_alt.as_ref(), "adaptive_bulk_decode_rgs"), 1);
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adaptive_intra_rg_splitting_uncompressed_utf8_view_collect_releases_budget()
+-> Result<()> {
+    // Regression test: uncompressed plain-encoded Utf8 (and DataPage V2
+    // incompressible pages written with `is_compressed=false`) decoded as
+    // `Utf8View` must detach view data buffers so `collect()` retaining all
+    // output batches never pins `TrackedBytes`/`SplitBufferLease` and triggers
+    // `Parquet split buffer cap exhausted` or `MemoryPool` exhaustion.
+    use arrow::array::AsArray;
+    use datafusion::parquet::basic::Compression;
+    use datafusion::parquet::file::properties::WriterVersion;
+
+    let dir_uncompressed = TempDir::new()?;
+    let dir_v2_snappy = TempDir::new()?;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("s", DataType::Utf8, false),
+    ]));
+    let total_rows = 600_000usize;
+
+    let write_high_card_file = |path: &std::path::Path,
+                                version: WriterVersion,
+                                compression: Compression|
+     -> Result<()> {
+        let props = WriterProperties::builder()
+            .set_writer_version(version)
+            .set_max_row_group_row_count(Some(total_rows))
+            .set_write_batch_size(4096)
+            .set_data_page_row_count_limit(32_768)
+            .set_compression(compression)
+            .set_dictionary_enabled(false)
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .build();
+        let mut writer =
+            ArrowWriter::try_new(File::create(path)?, Arc::clone(&schema), Some(props))?;
+        let mut offset = 0usize;
+        while offset < total_rows {
+            let chunk = (total_rows - offset).min(65_536);
+            let ids: Vec<i64> = (offset as i64..(offset + chunk) as i64).collect();
+            // High-entropy ~64-byte strings (non-inline > 12 bytes, incompressible
+            // so DataPage V2 writes `is_compressed=false` even with SNAPPY).
+            let strs: Vec<String> = ids
+                .iter()
+                .map(|&i| {
+                    let h1 = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                    let h2 = h1.rotate_left(27).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                    let h3 = h2.rotate_left(31).wrapping_mul(0x94d0_49bb_1331_11eb);
+                    format!("r{i:07}_{h1:016x}_{h2:016x}_{h3:016x}")
+                })
+                .collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(ids)),
+                    Arc::new(StringArray::from(strs)),
+                ],
+            )?;
+            writer.write(&batch)?;
+            offset += chunk;
+        }
+        writer.close()?;
+        Ok(())
+    };
+
+    write_high_card_file(
+        &dir_uncompressed.path().join("uncompressed_600k.parquet"),
+        WriterVersion::PARQUET_1_0,
+        Compression::UNCOMPRESSED,
+    )?;
+    write_high_card_file(
+        &dir_v2_snappy
+            .path()
+            .join("v2_snappy_incompressible.parquet"),
+        WriterVersion::PARQUET_2_0,
+        Compression::SNAPPY,
+    )?;
+
+    let make_ctx = |dir: &std::path::Path,
+                    mode: &str,
+                    pushdown: bool,
+                    split_cfg: Option<ParquetSplitConfig>,
+                    pool: Option<Arc<dyn MemoryPool>>| {
+        let dir_path = dir.to_str().unwrap().to_owned();
+        let mode = mode.to_owned();
+        async move {
+            let mut cfg = SessionConfig::new().with_target_partitions(4);
+            cfg.options_mut().execution.parquet.pushdown_filters = pushdown;
+            cfg.options_mut().execution.parquet.enable_page_index = true;
+            cfg.options_mut().execution.parquet.schema_force_view_types = true;
+            cfg.options_mut().execution.collect_statistics = false;
+            if let Some(sc) = split_cfg {
+                cfg.set_extension(Arc::new(sc));
+            }
+            let ctx = if let Some(pool) = pool {
+                let rt = RuntimeEnvBuilder::new()
+                    .with_memory_pool(pool)
+                    .build_arc()?;
+                SessionContext::new_with_config_rt(cfg, rt)
+            } else {
+                SessionContext::new_with_config(cfg)
+            };
+            ctx.register_parquet("t", &dir_path, ParquetReadOptions::default())
+                .await?;
+            ctx.sql(&format!("SET datafusion.execution.morsel_mode = '{mode}'"))
+                .await?;
+            Ok::<_, datafusion::error::DataFusionError>(ctx)
+        }
+    };
+
+    let summarize = |batches: &[RecordBatch]| -> (usize, i64, u64) {
+        let mut rows = 0usize;
+        let mut id_sum = 0i64;
+        let mut len_sum = 0u64;
+        for b in batches {
+            assert_eq!(b.column(1).data_type(), &DataType::Utf8View);
+            let ids = b.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+            let s = b.column(1).as_string_view();
+            rows += b.num_rows();
+            for row in 0..b.num_rows() {
+                id_sum += ids.value(row);
+                len_sum += s.value(row).len() as u64;
+            }
+        }
+        (rows, id_sum, len_sum)
+    };
+
+    for (label, dir) in [
+        ("uncompressed_v1", dir_uncompressed.path()),
+        ("incompressible_v2_snappy", dir_v2_snappy.path()),
+    ] {
+        for pushdown in [false, true] {
+            let sql = if pushdown {
+                "SELECT id, s FROM t WHERE id >= 1000"
+            } else {
+                "SELECT id, s FROM t"
+            };
+            let stock = make_ctx(dir, "off", pushdown, None, None).await?;
+            let expected = stock.sql(sql).await?.collect().await?;
+            let expected_summary = summarize(&expected);
+
+            // 1. Default adaptive config under a 32 MiB memory pool (smaller
+            //    than the ~42 MiB uncompressed RG!): must split, collect all
+            //    batches without error, match stock, and release pool to 0
+            //    EVEN WHILE `actual` retains all batches!
+            let pool_32m: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 << 20));
+            let native_default =
+                make_ctx(dir, "required", pushdown, None, Some(Arc::clone(&pool_32m)))
+                    .await?;
+            let plan = native_default
+                .sql(sql)
+                .await?
+                .create_physical_plan()
+                .await?;
+            let actual = collect(Arc::clone(&plan), native_default.task_ctx()).await?;
+            assert_eq!(
+                pool_32m.reserved(),
+                0,
+                "{label} (pushdown={pushdown}, 32MiB pool): retained Utf8View batches pinned pool bytes"
+            );
+            assert_eq!(
+                summarize(&actual),
+                expected_summary,
+                "{label} (pushdown={pushdown}, 32MiB pool) parity mismatch"
+            );
+            assert_eq!(metric(plan.as_ref(), "parquet_split_row_groups"), 1);
+            assert!(metric(plan.as_ref(), "parquet_morsels_claimed") > 1);
+
+            // 2. Explicit small `split_buffer_cap_bytes` (16 MiB, well below the
+            //    ~42 MiB RG!) retaining all collected batches: must split and
+            //    succeed without `Parquet split buffer cap exhausted`.
+            let pool_cap: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+            let small_cap_cfg = ParquetSplitConfig {
+                split_buffer_cap_bytes: 16 << 20,
+                ..ParquetSplitConfig::adaptive(4)
+            };
+            let native_small_cap = make_ctx(
+                dir,
+                "required",
+                pushdown,
+                Some(small_cap_cfg),
+                Some(Arc::clone(&pool_cap)),
+            )
+            .await?;
+            let plan_cap = native_small_cap
+                .sql(sql)
+                .await?
+                .create_physical_plan()
+                .await?;
+            let actual_cap =
+                collect(Arc::clone(&plan_cap), native_small_cap.task_ctx()).await?;
+            assert_eq!(
+                pool_cap.reserved(),
+                0,
+                "{label} (pushdown={pushdown}, 16MiB cap): retained Utf8View batches pinned pool bytes"
+            );
+            assert_eq!(
+                summarize(&actual_cap),
+                expected_summary,
+                "{label} (pushdown={pushdown}, 16MiB cap) parity mismatch"
+            );
+            assert_eq!(metric(plan_cap.as_ref(), "parquet_split_row_groups"), 1);
+            assert!(metric(plan_cap.as_ref(), "parquet_morsels_claimed") > 1);
+        }
+    }
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn adaptive_intra_rg_splitting_equal_rgs_and_workers_guardrail() -> Result<()> {
+    // Regression guardrail: when surviving row groups >= workers (e.g. 1 file
+    // x 8 RGs x 1M rows on target_partitions=8), default auto-splitting must
+    // NOT split (0% overhead). When workers > surviving RGs (target_partitions=16,
+    // 8 < 16), it splits using the scan-wide slice budget (<= 4 * workers total
+    // morsels rather than 4 * workers per RG).
+    let dir = TempDir::new()?;
+    let eight_rgs: Vec<(i64, usize)> =
+        (0..8).map(|i| (i as i64 * 1_000_000, 1_000_000)).collect();
+    write_tsbs_like_parquet(&dir.path().join("eight_1m_rgs.parquet"), &eight_rgs, true)?;
+
+    let make_ctx = |mode: &str, workers: usize, pushdown: bool| {
+        let dir_path = dir.path().to_str().unwrap().to_owned();
+        let mode = mode.to_owned();
+        async move {
+            let mut cfg = SessionConfig::new().with_target_partitions(workers);
+            cfg.options_mut().execution.parquet.pushdown_filters = pushdown;
+            cfg.options_mut().execution.parquet.enable_page_index = true;
+            cfg.options_mut().execution.collect_statistics = false;
+            let ctx = SessionContext::new_with_config(cfg);
+            ctx.register_parquet("t", &dir_path, ParquetReadOptions::default())
+                .await?;
+            ctx.sql(&format!("SET datafusion.execution.morsel_mode = '{mode}'"))
+                .await?;
+            Ok::<_, datafusion::error::DataFusionError>(ctx)
+        }
+    };
+
+    let sql = "SELECT SUM(CAST(usage_user * 100.0 AS BIGINT)) AS s, COUNT(*) AS n \
+               FROM t WHERE usage_system > 10";
+
+    for pushdown in [false, true] {
+        let stock = make_ctx("off", 8, pushdown).await?;
+        let expected = stock.sql(sql).await?.collect().await?;
+
+        // 1. 8 surviving RGs on 8 workers -> must NOT split (parquet_split_row_groups == 0).
+        let native_8 = make_ctx("required", 8, pushdown).await?;
+        let plan_8 = native_8.sql(sql).await?.create_physical_plan().await?;
+        let actual_8 = collect(Arc::clone(&plan_8), native_8.task_ctx()).await?;
+        assert_eq!(
+            batches_to_sort_string(&actual_8),
+            batches_to_sort_string(&expected),
+            "8 RGs on 8 workers parity mismatch (pushdown={pushdown})"
+        );
+        assert_eq!(
+            metric(plan_8.as_ref(), "parquet_split_row_groups"),
+            0,
+            "8 RGs >= 8 workers must not auto-split (pushdown={pushdown})"
+        );
+        assert_eq!(metric(plan_8.as_ref(), "parquet_morsels_claimed"), 8);
+
+        // 2. 8 surviving RGs on 16 workers (8 < 16) -> splits with scan-wide
+        //    morsel cap <= 4 * 16 (64), NOT 4 * 16 per RG!
+        let native_16 = make_ctx("required", 16, pushdown).await?;
+        let plan_16 = native_16.sql(sql).await?.create_physical_plan().await?;
+        let actual_16 = collect(Arc::clone(&plan_16), native_16.task_ctx()).await?;
+        assert_eq!(
+            batches_to_sort_string(&actual_16),
+            batches_to_sort_string(&expected),
+            "8 RGs on 16 workers parity mismatch (pushdown={pushdown})"
+        );
+        assert_eq!(metric(plan_16.as_ref(), "parquet_split_row_groups"), 8);
+        let claimed_16 = metric(plan_16.as_ref(), "parquet_morsels_claimed");
+        assert!(
+            claimed_16 > 8 && claimed_16 <= 4 * 16,
+            "expected 8 < parquet_morsels_claimed <= 64 for 8 RGs on 16 workers (got {claimed_16}, pushdown={pushdown})"
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn adaptive_intra_rg_splitting_near_worker_count_guardrail() -> Result<()> {
+    // Regression guardrail: when surviving row groups = workers - 1 (15 RGs on
+    // 16 workers, >= 3/4 * workers), default auto-splitting must NOT split so
+    // near-saturated scans pay zero splitting overhead.
+    let dir = TempDir::new()?;
+    let fifteen_rgs: Vec<(i64, usize)> =
+        (0..15).map(|i| (i as i64 * 300_000, 300_000)).collect();
+    write_tsbs_like_parquet(
+        &dir.path().join("fifteen_300k_rgs.parquet"),
+        &fifteen_rgs,
+        true,
+    )?;
+
+    let make_ctx = |mode: &str, pushdown: bool| {
+        let dir_path = dir.path().to_str().unwrap().to_owned();
+        let mode = mode.to_owned();
+        async move {
+            let mut cfg = SessionConfig::new().with_target_partitions(16);
+            cfg.options_mut().execution.parquet.pushdown_filters = pushdown;
+            cfg.options_mut().execution.parquet.enable_page_index = true;
+            cfg.options_mut().execution.collect_statistics = false;
+            let ctx = SessionContext::new_with_config(cfg);
+            ctx.register_parquet("t", &dir_path, ParquetReadOptions::default())
+                .await?;
+            ctx.sql(&format!("SET datafusion.execution.morsel_mode = '{mode}'"))
+                .await?;
+            Ok::<_, datafusion::error::DataFusionError>(ctx)
+        }
+    };
+
+    let sql = "SELECT COUNT(*) AS n, MAX(usage_user) AS m FROM t WHERE usage_system > 10";
+    for pushdown in [false, true] {
+        let stock = make_ctx("off", pushdown).await?;
+        let expected = stock.sql(sql).await?.collect().await?;
+        let native = make_ctx("required", pushdown).await?;
+        let plan = native.sql(sql).await?.create_physical_plan().await?;
+        let actual = collect(Arc::clone(&plan), native.task_ctx()).await?;
+        assert_eq!(
+            batches_to_sort_string(&actual),
+            batches_to_sort_string(&expected),
+            "15 RGs on 16 workers parity mismatch (pushdown={pushdown})"
+        );
+        assert_eq!(
+            metric(plan.as_ref(), "parquet_split_row_groups"),
+            0,
+            "15 RGs on 16 workers (>= 3/4 * workers) must not auto-split (pushdown={pushdown})"
+        );
+        assert_eq!(metric(plan.as_ref(), "parquet_morsels_claimed"), 15);
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adaptive_intra_rg_splitting_page_index_predicate_overlaps_prefetches()
+-> Result<()> {
+    // Regression test: a multi-RG split file with a page-index predicate that
+    // attaches a `RowSelection` (even when `skipped_row_count() == 0`) must
+    // still run `WorkUnitPrefetcher` so storage GETs overlap across row groups
+    // in both pushdown modes. Selective page-index predicates must also skip
+    // pruned pages without downloading whole column chunks.
+    use bytes::Bytes;
+    use datafusion::datasource::listing::PartitionedFile;
+    use datafusion::datasource::physical_plan::{
+        FileGroup, FileScanConfigBuilder, ParquetSource,
+    };
+    use datafusion::datasource::source::DataSourceExec;
+    use datafusion::execution::object_store::ObjectStoreUrl;
+    use futures::stream::BoxStream;
+    use object_store::local::LocalFileSystem;
+    use object_store::path::Path as ObjectPath;
+    use object_store::{
+        CopyOptions, GetOptions, GetRange, GetResult, ListResult, MultipartUpload,
+        ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    };
+    use std::ops::Range;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use url::Url;
+
+    type RecordedRanges = Arc<Mutex<Vec<Range<u64>>>>;
+
+    struct InFlightDec<'a>(&'a AtomicUsize);
+    impl Drop for InFlightDec<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    #[derive(Debug)]
+    struct ConcurrentTrackingStore {
+        inner: Arc<LocalFileSystem>,
+        latency: Duration,
+        in_flight: Arc<AtomicUsize>,
+        max_concurrent: Arc<AtomicUsize>,
+        ranges: RecordedRanges,
+    }
+
+    impl std::fmt::Display for ConcurrentTrackingStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "ConcurrentTrackingStore")
+        }
+    }
+
+    impl ConcurrentTrackingStore {
+        fn enter_get(&self) -> InFlightDec<'_> {
+            let cur = self.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
+            self.max_concurrent.fetch_max(cur, Ordering::AcqRel);
+            InFlightDec(&self.in_flight)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for ConcurrentTrackingStore {
+        async fn put_opts(
+            &self,
+            _location: &ObjectPath,
+            _payload: PutPayload,
+            _opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            unimplemented!()
+        }
+        async fn put_multipart_opts(
+            &self,
+            _location: &ObjectPath,
+            _opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            unimplemented!()
+        }
+        async fn get_opts(
+            &self,
+            location: &ObjectPath,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            let _guard = if !options.head {
+                if let Some(GetRange::Bounded(ref r)) = options.range {
+                    self.ranges.lock().push(r.clone());
+                }
+                let g = self.enter_get();
+                tokio::time::sleep(self.latency).await;
+                Some(g)
+            } else {
+                None
+            };
+            self.inner.get_opts(location, options).await
+        }
+        async fn get_ranges(
+            &self,
+            location: &ObjectPath,
+            ranges: &[Range<u64>],
+        ) -> object_store::Result<Vec<Bytes>> {
+            {
+                let mut log = self.ranges.lock();
+                for r in ranges {
+                    log.push(r.clone());
+                }
+            }
+            let _guard = self.enter_get();
+            tokio::time::sleep(self.latency).await;
+            self.inner.get_ranges(location, ranges).await
+        }
+        fn list(
+            &self,
+            prefix: Option<&ObjectPath>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+        fn list_with_offset(
+            &self,
+            prefix: Option<&ObjectPath>,
+            offset: &ObjectPath,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list_with_offset(prefix, offset)
+        }
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&ObjectPath>,
+        ) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        fn delete_stream(
+            &self,
+            _locations: BoxStream<'static, object_store::Result<ObjectPath>>,
+        ) -> BoxStream<'static, object_store::Result<ObjectPath>> {
+            unimplemented!()
+        }
+        async fn copy_opts(
+            &self,
+            _from: &ObjectPath,
+            _to: &ObjectPath,
+            _options: CopyOptions,
+        ) -> object_store::Result<()> {
+            unimplemented!()
+        }
+    }
+
+    #[derive(Debug)]
+    struct OverlapTableProvider {
+        url: ObjectStoreUrl,
+        schema: Arc<Schema>,
+        files: Vec<PartitionedFile>,
+    }
+    #[async_trait::async_trait]
+    impl datafusion::catalog::TableProvider for OverlapTableProvider {
+        fn schema(&self) -> Arc<Schema> {
+            Arc::clone(&self.schema)
+        }
+        fn table_type(&self) -> datafusion::logical_expr::TableType {
+            datafusion::logical_expr::TableType::Base
+        }
+        fn supports_filters_pushdown(
+            &self,
+            filters: &[&datafusion::prelude::Expr],
+        ) -> Result<Vec<datafusion::logical_expr::TableProviderFilterPushDown>> {
+            Ok(vec![
+                datafusion::logical_expr::TableProviderFilterPushDown::Inexact;
+                filters.len()
+            ])
+        }
+        async fn scan(
+            &self,
+            _state: &dyn datafusion::catalog::Session,
+            projection: Option<&Vec<usize>>,
+            _filters: &[datafusion::prelude::Expr],
+            limit: Option<usize>,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            let source = Arc::new(ParquetSource::new(Arc::clone(&self.schema)));
+            let config = FileScanConfigBuilder::new(self.url.clone(), source)
+                .with_file_group(FileGroup::new(self.files.clone()))
+                .with_projection_indices(projection.cloned())?
+                .with_limit(limit)
+                .build();
+            Ok(DataSourceExec::from_data_source(config))
+        }
+    }
+
+    let dir = TempDir::new()?;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("ts_sec", DataType::Int64, false),
+        Field::new("host", DataType::Utf8, false),
+        Field::new("usage_user", DataType::Float64, false),
+        Field::new("usage_system", DataType::Int32, true),
+    ]));
+    // 1 file x 4 RGs x 300K rows = 1.2M rows (on 8 workers, 4 < 6 -> splits all 4 RGs).
+    let file_path = dir.path().join("overlap_4rg.parquet");
+    write_tsbs_like_parquet(
+        &file_path,
+        &[
+            (0, 300_000),
+            (300_000, 300_000),
+            (600_000, 300_000),
+            (900_000, 300_000),
+        ],
+        true,
+    )?;
+    let file_size = std::fs::metadata(&file_path)?.len();
+    let local_fs = Arc::new(LocalFileSystem::new_with_prefix(dir.path())?);
+    let url = ObjectStoreUrl::parse("mock://overlap")?;
+
+    let make_ctx = |mode: &str, pushdown: bool, split_cfg: Option<ParquetSplitConfig>| {
+        let local_fs = Arc::clone(&local_fs);
+        let url = url.clone();
+        let schema = Arc::clone(&schema);
+        let mode = mode.to_owned();
+        async move {
+            let in_flight = Arc::new(AtomicUsize::new(0));
+            let max_concurrent = Arc::new(AtomicUsize::new(0));
+            let ranges: RecordedRanges = Arc::new(Mutex::new(Vec::new()));
+            let store = Arc::new(ConcurrentTrackingStore {
+                inner: local_fs,
+                latency: Duration::from_millis(25),
+                in_flight,
+                max_concurrent: Arc::clone(&max_concurrent),
+                ranges: Arc::clone(&ranges),
+            });
+            let mut cfg = SessionConfig::new().with_target_partitions(8);
+            cfg.options_mut().execution.parquet.pushdown_filters = pushdown;
+            cfg.options_mut().execution.parquet.enable_page_index = true;
+            cfg.options_mut().execution.collect_statistics = false;
+            if let Some(sc) = split_cfg {
+                cfg.set_extension(Arc::new(sc));
+            }
+            let ctx = SessionContext::new_with_config(cfg);
+            ctx.register_object_store(&Url::parse("mock://overlap").unwrap(), store);
+            ctx.sql("SET datafusion.runtime.metadata_cache_limit = '0'")
+                .await?;
+            ctx.register_table(
+                "t",
+                Arc::new(OverlapTableProvider {
+                    url,
+                    schema,
+                    files: vec![PartitionedFile::from(ObjectMeta {
+                        location: ObjectPath::from("overlap_4rg.parquet"),
+                        last_modified: Default::default(),
+                        size: file_size,
+                        e_tag: None,
+                        version: None,
+                    })],
+                }),
+            )?;
+            ctx.sql(&format!("SET datafusion.execution.morsel_mode = '{mode}'"))
+                .await?;
+            Ok::<_, datafusion::error::DataFusionError>((ctx, max_concurrent, ranges))
+        }
+    };
+
+    // 1. Page-index predicate matching EVERY page (`skipped_row_count() == 0`)
+    //    across all 4 RGs: both pushdown modes MUST keep WorkUnitPrefetcher
+    //    active so storage GETs overlap (`max_concurrent >= 2`) with zero
+    //    duplicate bytes fetched!
+    for (label, pushdown, split_cfg, sql) in [
+        (
+            "plain_page_index_match_all",
+            false,
+            None,
+            "SELECT COUNT(*) AS n, MAX(usage_user) AS m \
+             FROM t WHERE ts_sec >= 1451606400 AND usage_user > 50.0",
+        ),
+        (
+            "pushdown_bulk_page_index_match_all",
+            true,
+            None,
+            "SELECT COUNT(*) AS n, SUM(usage_system) AS s \
+             FROM t WHERE ts_sec >= 1451606400 AND usage_system > 10",
+        ),
+        (
+            "pushdown_rf_page_index_match_all",
+            true,
+            Some(ParquetSplitConfig::adaptive(8)),
+            "SELECT COUNT(*) AS n, MAX(usage_user) AS m \
+             FROM t WHERE id >= 0 AND usage_system > 10",
+        ),
+    ] {
+        let (stock, _, _) = make_ctx("off", pushdown, None).await?;
+        let expected = stock.sql(sql).await?.collect().await?;
+        let (native, max_conc, ranges) =
+            make_ctx("required", pushdown, split_cfg).await?;
+        let plan = native.sql(sql).await?.create_physical_plan().await?;
+        let actual = collect(Arc::clone(&plan), native.task_ctx()).await?;
+        assert_eq!(
+            batches_to_sort_string(&actual),
+            batches_to_sort_string(&expected),
+            "{label}: parity mismatch"
+        );
+        assert_eq!(
+            metric(plan.as_ref(), "parquet_split_row_groups"),
+            4,
+            "{label}: expected all 4 RGs to split"
+        );
+        let peak_conc = max_conc.load(Ordering::Acquire);
+        assert!(
+            peak_conc >= 2,
+            "{label}: expected overlapping prefetched GETs (max_concurrent >= 2, got {peak_conc})"
+        );
+        let mut recorded = ranges.lock().clone();
+        recorded.sort_unstable_by_key(|r| (r.start, r.end));
+        for win in recorded.windows(2) {
+            assert!(
+                win[0].end <= win[1].start,
+                "{label}: duplicate/overlapping fetch: {:?} and {:?}",
+                win[0],
+                win[1]
+            );
+        }
+    }
+
+    // 2. Selective page-index predicate (`id >= 0 AND id < 150000`, pruning
+    //    RGs 1..3 and the second half of RG 0): selection-aware prefetcher
+    //    must NOT download pruned pages (bytes fetched < unpruned RG 0 bytes).
+    let sql_full_rg0 =
+        "SELECT COUNT(*) AS n, MAX(usage_user) AS m FROM t WHERE id >= 0 AND id < 300000";
+    let sql_half_rg0 =
+        "SELECT COUNT(*) AS n, MAX(usage_user) AS m FROM t WHERE id >= 0 AND id < 150000";
+    let (stock, _, _) = make_ctx("off", false, None).await?;
+    let expected_half = stock.sql(sql_half_rg0).await?.collect().await?;
+    let (native_full, _, ranges_full) = make_ctx("required", false, None).await?;
+    let _ = native_full.sql(sql_full_rg0).await?.collect().await?;
+    let full_rg0_bytes: u64 = ranges_full.lock().iter().map(|r| r.end - r.start).sum();
+
+    let (native_half, _, ranges_half) = make_ctx("required", false, None).await?;
+    let plan_half = native_half
+        .sql(sql_half_rg0)
+        .await?
+        .create_physical_plan()
+        .await?;
+    let actual_half = collect(Arc::clone(&plan_half), native_half.task_ctx()).await?;
+    assert_eq!(
+        batches_to_sort_string(&actual_half),
+        batches_to_sort_string(&expected_half)
+    );
+    let half_rg0_bytes: u64 = ranges_half.lock().iter().map(|r| r.end - r.start).sum();
+    assert!(
+        half_rg0_bytes < full_rg0_bytes * 3 / 4,
+        "selection-aware prefetcher must skip pruned pages (half={half_rg0_bytes} B vs full={full_rg0_bytes} B)"
+    );
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adaptive_intra_rg_splitting_large_selection_spans_over_16mib_no_duplicate_reads()
+-> Result<()> {
+    // Regression test: when a partial page-index selection leaves > 16 MiB of
+    // surviving pages in a single column (exceeding WorkUnitPrefetcher's 16 MiB
+    // `chunk_bytes` span cap) with non-power-of-two page sizes, slice requests
+    // coalesced across the 16 MiB span boundary must be served by joining
+    // adjacent prefetched spans with ZERO duplicate/overlapping store reads.
+    use bytes::Bytes;
+    use datafusion::datasource::listing::PartitionedFile;
+    use datafusion::datasource::physical_plan::{
+        FileGroup, FileScanConfigBuilder, ParquetSource,
+    };
+    use datafusion::datasource::source::DataSourceExec;
+    use datafusion::execution::object_store::ObjectStoreUrl;
+    use datafusion::parquet::basic::Compression;
+    use futures::stream::BoxStream;
+    use object_store::local::LocalFileSystem;
+    use object_store::path::Path as ObjectPath;
+    use object_store::{
+        CopyOptions, GetOptions, GetRange, GetResult, ListResult, MultipartUpload,
+        ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    };
+    use std::ops::Range;
+    use url::Url;
+
+    type RecordedRanges = Arc<Mutex<Vec<Range<u64>>>>;
+
+    #[derive(Debug)]
+    struct RangeRecordingStore {
+        inner: Arc<LocalFileSystem>,
+        ranges: RecordedRanges,
+    }
+
+    impl std::fmt::Display for RangeRecordingStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "RangeRecordingStore")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for RangeRecordingStore {
+        async fn put_opts(
+            &self,
+            _location: &ObjectPath,
+            _payload: PutPayload,
+            _opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            unimplemented!()
+        }
+        async fn put_multipart_opts(
+            &self,
+            _location: &ObjectPath,
+            _opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            unimplemented!()
+        }
+        async fn get_opts(
+            &self,
+            location: &ObjectPath,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            if !options.head
+                && let Some(GetRange::Bounded(ref r)) = options.range
+            {
+                self.ranges.lock().push(r.clone());
+            }
+            self.inner.get_opts(location, options).await
+        }
+        async fn get_ranges(
+            &self,
+            location: &ObjectPath,
+            ranges: &[Range<u64>],
+        ) -> object_store::Result<Vec<Bytes>> {
+            {
+                let mut log = self.ranges.lock();
+                for r in ranges {
+                    log.push(r.clone());
+                }
+            }
+            self.inner.get_ranges(location, ranges).await
+        }
+        fn list(
+            &self,
+            prefix: Option<&ObjectPath>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+        fn list_with_offset(
+            &self,
+            prefix: Option<&ObjectPath>,
+            offset: &ObjectPath,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list_with_offset(prefix, offset)
+        }
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&ObjectPath>,
+        ) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        fn delete_stream(
+            &self,
+            _locations: BoxStream<'static, object_store::Result<ObjectPath>>,
+        ) -> BoxStream<'static, object_store::Result<ObjectPath>> {
+            unimplemented!()
+        }
+        async fn copy_opts(
+            &self,
+            _from: &ObjectPath,
+            _to: &ObjectPath,
+            _options: CopyOptions,
+        ) -> object_store::Result<()> {
+            unimplemented!()
+        }
+    }
+
+    #[derive(Debug)]
+    struct LargeSpanProvider {
+        url: ObjectStoreUrl,
+        schema: Arc<Schema>,
+        files: Vec<PartitionedFile>,
+    }
+    #[async_trait::async_trait]
+    impl datafusion::catalog::TableProvider for LargeSpanProvider {
+        fn schema(&self) -> Arc<Schema> {
+            Arc::clone(&self.schema)
+        }
+        fn table_type(&self) -> datafusion::logical_expr::TableType {
+            datafusion::logical_expr::TableType::Base
+        }
+        fn supports_filters_pushdown(
+            &self,
+            filters: &[&datafusion::prelude::Expr],
+        ) -> Result<Vec<datafusion::logical_expr::TableProviderFilterPushDown>> {
+            Ok(vec![
+                datafusion::logical_expr::TableProviderFilterPushDown::Inexact;
+                filters.len()
+            ])
+        }
+        async fn scan(
+            &self,
+            _state: &dyn datafusion::catalog::Session,
+            projection: Option<&Vec<usize>>,
+            _filters: &[datafusion::prelude::Expr],
+            limit: Option<usize>,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            let source = Arc::new(ParquetSource::new(Arc::clone(&self.schema)));
+            let config = FileScanConfigBuilder::new(self.url.clone(), source)
+                .with_file_group(FileGroup::new(self.files.clone()))
+                .with_projection_indices(projection.cloned())?
+                .with_limit(limit)
+                .build();
+            Ok(DataSourceExec::from_data_source(config))
+        }
+    }
+
+    let dir = TempDir::new()?;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    // 3M rows x 8B = 24 MB per column; non-power-of-two ~50 KB pages (6250 rows)
+    // so pages deliberately misalign with both 1 MiB and 16 MiB span limits.
+    let total_rows = 3_000_000usize;
+    let file_path = dir.path().join("large_non_pow2_pages.parquet");
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(total_rows))
+        .set_write_batch_size(1250)
+        .set_data_page_row_count_limit(6250)
+        .set_data_page_size_limit(50_000)
+        .set_compression(Compression::UNCOMPRESSED)
+        .set_dictionary_enabled(false)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .build();
+    let mut writer = ArrowWriter::try_new(
+        File::create(&file_path)?,
+        Arc::clone(&schema),
+        Some(props),
+    )?;
+    let mut offset = 0usize;
+    while offset < total_rows {
+        let chunk = (total_rows - offset).min(100_000);
+        let ids: Vec<i64> = (offset as i64..(offset + chunk) as i64).collect();
+        let vals: Vec<i64> = ids.iter().map(|&i| (i * 7 + 3) % 10_000).collect();
+        writer.write(&RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(ids)),
+                Arc::new(Int64Array::from(vals)),
+            ],
+        )?)?;
+        offset += chunk;
+    }
+    writer.close()?;
+
+    let file_size = std::fs::metadata(&file_path)?.len();
+    let local_fs = Arc::new(LocalFileSystem::new_with_prefix(dir.path())?);
+    let url = ObjectStoreUrl::parse("mock://largespan")?;
+
+    let make_ctx = |mode: &str, pushdown: bool, split_cfg: Option<ParquetSplitConfig>| {
+        let local_fs = Arc::clone(&local_fs);
+        let url = url.clone();
+        let schema = Arc::clone(&schema);
+        let mode = mode.to_owned();
+        async move {
+            let ranges: RecordedRanges = Arc::new(Mutex::new(Vec::new()));
+            let store = Arc::new(RangeRecordingStore {
+                inner: local_fs,
+                ranges: Arc::clone(&ranges),
+            });
+            let mut cfg = SessionConfig::new().with_target_partitions(8);
+            cfg.options_mut().execution.parquet.pushdown_filters = pushdown;
+            cfg.options_mut().execution.parquet.enable_page_index = true;
+            cfg.options_mut().execution.collect_statistics = false;
+            if let Some(sc) = split_cfg {
+                cfg.set_extension(Arc::new(sc));
+            }
+            let ctx = SessionContext::new_with_config(cfg);
+            ctx.register_object_store(&Url::parse("mock://largespan").unwrap(), store);
+            ctx.sql("SET datafusion.runtime.metadata_cache_limit = '0'")
+                .await?;
+            ctx.register_table(
+                "t",
+                Arc::new(LargeSpanProvider {
+                    url,
+                    schema,
+                    files: vec![PartitionedFile::from(ObjectMeta {
+                        location: ObjectPath::from("large_non_pow2_pages.parquet"),
+                        last_modified: Default::default(),
+                        size: file_size,
+                        e_tag: None,
+                        version: None,
+                    })],
+                }),
+            )?;
+            ctx.sql(&format!("SET datafusion.execution.morsel_mode = '{mode}'"))
+                .await?;
+            Ok::<_, datafusion::error::DataFusionError>((ctx, ranges))
+        }
+    };
+
+    // Partial page-index selection leaving 2.6M rows (~20.8 MB > 16 MiB) of
+    // surviving pages in EACH of `id` and `v`!
+    let sql =
+        "SELECT SUM(v) AS s, COUNT(*) AS n FROM t WHERE id >= 200000 AND id < 2800000";
+    for (label, pushdown, split_cfg) in [
+        ("plain_over_16mib", false, None),
+        (
+            "pushdown_over_16mib",
+            true,
+            Some(ParquetSplitConfig::adaptive(8)),
+        ),
+    ] {
+        let (stock, _) = make_ctx("off", pushdown, None).await?;
+        let expected = stock.sql(sql).await?.collect().await?;
+        let (native, ranges) = make_ctx("required", pushdown, split_cfg).await?;
+        let plan = native.sql(sql).await?.create_physical_plan().await?;
+        let actual = collect(Arc::clone(&plan), native.task_ctx()).await?;
+        assert_eq!(
+            batches_to_sort_string(&actual),
+            batches_to_sort_string(&expected),
+            "{label}: parity mismatch"
+        );
+        assert_eq!(metric(plan.as_ref(), "parquet_split_row_groups"), 1);
+        assert!(metric(plan.as_ref(), "parquet_morsels_claimed") > 1);
+        let mut recorded = ranges.lock().clone();
+        let total_bytes: u64 = recorded.iter().map(|r| r.end - r.start).sum();
+        assert!(
+            total_bytes > 32 * 1024 * 1024,
+            "{label}: expected > 32 MiB fetched across both >16 MiB columns (got {total_bytes} B)"
+        );
+        recorded.sort_unstable_by_key(|r| (r.start, r.end));
+        for win in recorded.windows(2) {
+            assert!(
+                win[0].end <= win[1].start,
+                "{label}: duplicate/overlapping store read across >16 MiB span boundary: {:?} and {:?}",
+                win[0],
+                win[1]
+            );
         }
     }
 

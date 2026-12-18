@@ -28,7 +28,7 @@ use datafusion_datasource::morsel::Morselizer;
 use datafusion_datasource::source::{DataSource, DataSourceExec};
 use datafusion_datasource_parquet::{
     AdaptiveRowFilterConfig, AdaptiveRowFilterContext, AdaptiveRowFilterMode,
-    ParquetAccessPlan, ParquetSplitConfig, RowFilterSkipPredicate,
+    ParquetAccessPlan, ParquetSplitConfig, ParquetSplitScanInfo, RowFilterSkipPredicate,
     file_format::ParquetFormat, metadata::DFParquetMetadata, source::ParquetSource,
 };
 use datafusion_execution::TaskContext;
@@ -1815,10 +1815,10 @@ impl ParquetScan {
         // in Phase 2, when `pushdown_filters` is disabled, when
         // `num_lanes <= seed_lanes`, or when `self.files.len() <= num_lanes`
         // (few-file scans where holding lanes back starves workers).
-        let split_enabled = context
+        let explicit_split_enabled = context
             .session_config()
             .get_extension::<ParquetSplitConfig>()
-            .map_or_else(|| ParquetSplitConfig::default().enabled, |c| c.enabled);
+            .is_some_and(|c| c.enabled);
         let num_lanes = read_ahead.min(self.files.len());
         let seed_lanes = dynamic_topn_threshold
             .as_ref()
@@ -1826,7 +1826,7 @@ impl ParquetScan {
         let use_seed_gate = has_dynamic_topn_filter
             && self.pushdown_filters
             && topn_has_non_pred_payload
-            && !split_enabled
+            && !explicit_split_enabled
             && num_lanes > seed_lanes
             && self.files.len() > num_lanes;
         if !use_seed_gate && let Some(t) = &dynamic_topn_threshold {
@@ -1834,7 +1834,7 @@ impl ParquetScan {
         }
         let topn_seed_threshold =
             use_seed_gate.then_some(dynamic_topn_threshold).flatten();
-        let use_ld_seed = !split_enabled
+        let use_ld_seed = !explicit_split_enabled
             && limited_distinct_seed
                 .as_ref()
                 .is_some_and(|ld| !ld.is_seed_released());
@@ -1843,18 +1843,35 @@ impl ParquetScan {
         }
         let limited_distinct_seed =
             use_ld_seed.then_some(limited_distinct_seed).flatten();
+        let may_prune_row_groups = has_pushed_filter
+            || self
+                .files
+                .iter()
+                .any(|f| f.extensions.get::<ParquetAccessPlan>().is_some());
+        let is_local = config.object_store_url.as_str().starts_with("file://");
+        let split_scan_info = Arc::new(ParquetSplitScanInfo::new(
+            workers.get(),
+            self.files.len(),
+            num_lanes,
+            may_prune_row_groups,
+            use_seed_gate || use_ld_seed,
+            is_local,
+        ));
+        let mut scan_session_cfg = context.session_config().clone();
+        scan_session_cfg.set_extension(Arc::clone(&split_scan_info));
+        let scan_context = Arc::new(context.fork_with_session_config(scan_session_cfg));
         let adaptive_any = adaptive_ctx
             .as_ref()
             .map(|c| Arc::clone(c) as Arc<dyn Any + Send + Sync>);
         let morselizer = match config.file_source().create_buffered_morselizer(
             config,
-            context,
+            &scan_context,
             adaptive_any,
         )? {
             Some(morselizer) => morselizer,
             None => parquet.create_adaptive_buffered_morselizer(
                 config,
-                context,
+                &scan_context,
                 adaptive_ctx,
             )?,
         };
@@ -1868,6 +1885,7 @@ impl ParquetScan {
             limited_distinct_seed,
             seed_lanes,
             has_custom_reader_factory,
+            split_scan_info,
         });
         // Each lane owns one planner and can drive at most one pending I/O
         // phase or hold one reader waiting to publish.
@@ -3392,6 +3410,33 @@ impl Drop for LimitedDistinctSeedGuard {
     }
 }
 
+struct SplitWaveLaneGuard {
+    info: Arc<ParquetSplitScanInfo>,
+    completed_cleanly: bool,
+}
+
+impl SplitWaveLaneGuard {
+    fn new(info: Arc<ParquetSplitScanInfo>) -> Self {
+        Self {
+            info,
+            completed_cleanly: false,
+        }
+    }
+
+    fn mark_clean(&mut self) {
+        self.completed_cleanly = true;
+    }
+}
+
+impl Drop for SplitWaveLaneGuard {
+    fn drop(&mut self) {
+        if !self.completed_cleanly {
+            self.info.notify_lane_abort();
+        }
+        self.info.notify_lane_exit();
+    }
+}
+
 struct FileWork {
     morselizer: Box<dyn Morselizer>,
     files: Arc<[PartitionedFile]>,
@@ -3402,16 +3447,21 @@ struct FileWork {
     limited_distinct_seed: Option<Arc<SharedLimitedDistinct>>,
     seed_lanes: usize,
     has_custom_reader_factory: bool,
+    split_scan_info: Arc<ParquetSplitScanInfo>,
 }
 
 impl FileWork {
     async fn produce(&self, lane_id: usize) -> Result<()> {
+        let mut wave_guard = SplitWaveLaneGuard::new(Arc::clone(&self.split_scan_info));
         let is_seed_lane = lane_id < self.seed_lanes;
         if !is_seed_lane && let Some(t) = &self.topn_threshold {
             let mut cancel_rx = self.publish.cancel_rx();
             tokio::select! {
                 biased;
-                _ = cancel_rx.wait_for(|&c| c) => return Ok(()),
+                _ = cancel_rx.wait_for(|&c| c) => {
+                    wave_guard.mark_clean();
+                    return Ok(());
+                }
                 () = t.wait_seed_gate() => {}
             }
         }
@@ -3422,7 +3472,10 @@ impl FileWork {
             let mut cancel_rx = self.publish.cancel_rx();
             tokio::select! {
                 biased;
-                _ = cancel_rx.wait_for(|&c| c) => return Ok(()),
+                _ = cancel_rx.wait_for(|&c| c) => {
+                    wave_guard.mark_clean();
+                    return Ok(());
+                }
                 () = ld.wait_seed() => {}
             }
         }
@@ -3457,6 +3510,7 @@ impl FileWork {
             // Files pruned without publishing a reader may not suspend in I/O.
             tokio::task::coop::consume_budget().await;
         }
+        wave_guard.mark_clean();
         Ok(())
     }
 

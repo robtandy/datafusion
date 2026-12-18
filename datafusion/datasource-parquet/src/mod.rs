@@ -55,8 +55,8 @@ pub use metrics::ParquetMetricSet;
 #[doc(hidden)]
 pub use opener::{
     AdaptiveRowFilterConfig, AdaptiveRowFilterContext, AdaptiveRowFilterMode,
-    ConjunctAnalyzer, ParquetSplitConfig, RgFilterMode, RgProbeHandle,
-    RowFilterSkipPredicate, capture_rg_handle,
+    ConjunctAnalyzer, ParquetSplitConfig, ParquetSplitScanInfo, RgFilterMode,
+    RgProbeHandle, RowFilterSkipPredicate, capture_rg_handle,
 };
 pub use page_filter::PagePruningAccessPlanFilter;
 pub use reader::*; // Expose so downstream crates can use it
