@@ -1361,11 +1361,12 @@ impl ParquetSplitConfig {
     /// keeping two-phase `RowFilter` row groups with Phase-2 payload columns
     /// unsplit so remote stores avoid per-slice Phase-2 request amplification.
     pub fn adaptive_for_store(workers: usize, is_local: bool) -> Self {
+        let max_rgs = (workers.saturating_mul(3) / 4).max(2);
         Self {
             enabled: workers > 1,
             min_row_group_rows: DEFAULT_AUTO_MIN_ROW_GROUP_ROWS,
             target_slice_rows: DEFAULT_TARGET_SLICE_ROWS,
-            max_surviving_row_groups: Some(workers),
+            max_surviving_row_groups: Some(max_rgs),
             target_slices_per_rg: Some(workers.saturating_mul(4)),
             allow_unindexed: true,
             prefetch_rg_ranges: true,
@@ -4910,13 +4911,6 @@ impl BufferedReaders {
         let any_split = pending
             .iter()
             .any(|work| matches!(work, FilteredRgWork::Split { .. }));
-        let no_rg_selection = pending.iter().all(|work| match work {
-            FilteredRgWork::Unsplit { selection, .. }
-            | FilteredRgWork::Split {
-                original_selection: selection,
-                ..
-            } => selection.selection().is_none(),
-        });
         let all_combined = force_bulk
             || (config.row_group_pruner.is_none()
                 && pending.iter().all(|work| match work {
@@ -4924,20 +4918,25 @@ impl BufferedReaders {
                     | FilteredRgWork::Split { entry, .. } => entry.fully_matched,
                 }));
         let allow_prefetch = !any_split
-            || (no_rg_selection
-                && config
-                    .split_context
-                    .as_ref()
-                    .is_some_and(|ctx| ctx.allow_work_unit_prefetch()));
+            || config
+                .split_context
+                .as_ref()
+                .is_some_and(|ctx| ctx.allow_work_unit_prefetch());
         let mut reader = config.async_file_reader;
         let mut direct_fetcher = direct_fetcher;
         let mut has_prefetcher = false;
         if allow_prefetch && let Some(store) = config.direct_store {
-            let surviving_rgs: Vec<usize> = pending
+            let surviving_rgs: Vec<(usize, Option<&RowSelection>)> = pending
                 .iter()
                 .map(|work| match work {
-                    FilteredRgWork::Unsplit { entry, .. } => entry.rg_index,
-                    FilteredRgWork::Split { rg_index, .. } => *rg_index,
+                    FilteredRgWork::Unsplit {
+                        selection, entry, ..
+                    } => (entry.rg_index, selection.selection()),
+                    FilteredRgWork::Split {
+                        rg_index,
+                        original_selection,
+                        ..
+                    } => (*rg_index, original_selection.selection()),
                 })
                 .collect();
             let prefetcher_controller = if all_combined {
@@ -4945,7 +4944,8 @@ impl BufferedReaders {
             } else {
                 config.prefetch_controller.clone()
             };
-            if let Some(prefetcher) = WorkUnitPrefetcher::try_new(
+            let multi_pred = config.row_filter_context.num_predicates() > 1;
+            if let Some(prefetcher) = WorkUnitPrefetcher::try_new_with_selections(
                 store,
                 config.file_location,
                 metadata,
@@ -4963,6 +4963,12 @@ impl BufferedReaders {
                         || bulk_proj_mask.is_some_and(|m| m.leaf_included(leaf_idx))
                         || config.row_filter_context.reads_leaf(leaf_idx)
                 },
+                |leaf_idx| {
+                    !force_bulk
+                        && config.row_filter_context.reads_leaf(leaf_idx)
+                        && (multi_pred || proj_mask.leaf_included(leaf_idx))
+                },
+                config.batch_size,
                 prefetcher_controller,
             ) {
                 has_prefetcher = true;
@@ -5138,32 +5144,30 @@ impl SplitPlainBufferedReaders {
         if !self.split_context.allow_work_unit_prefetch() {
             return self;
         }
-        let no_rg_selection = self.pending.iter().all(|work| match work {
-            PlainRgWork::Unsplit { selection, .. }
-            | PlainRgWork::Split {
-                original_selection: selection,
-                ..
-            } => selection.selection().is_none(),
-        });
-        if !no_rg_selection {
-            return self;
-        }
-        let surviving_rgs: Vec<usize> = self
+        let surviving_rgs: Vec<(usize, Option<&RowSelection>)> = self
             .pending
             .iter()
             .map(|work| match work {
-                PlainRgWork::Unsplit { entry, .. } => entry.rg_index,
-                PlainRgWork::Split { rg_index, .. } => *rg_index,
+                PlainRgWork::Unsplit { selection, entry } => {
+                    (entry.rg_index, selection.selection())
+                }
+                PlainRgWork::Split {
+                    rg_index,
+                    original_selection,
+                    ..
+                } => (*rg_index, original_selection.selection()),
             })
             .collect();
         let proj_mask = self.projection.projection_mask();
-        if let Some(prefetcher) = WorkUnitPrefetcher::try_new(
+        if let Some(prefetcher) = WorkUnitPrefetcher::try_new_with_selections(
             store,
             location,
             self.reader_metadata.metadata(),
             &surviving_rgs,
             |leaf_idx| proj_mask.leaf_included(leaf_idx),
             |leaf_idx| proj_mask.leaf_included(leaf_idx),
+            |_| false,
+            self.batch_size,
             None,
         ) {
             let inner = self.reader;
@@ -6200,6 +6204,37 @@ pub(super) struct WorkUnitPrefetcher {
     state: Mutex<PrefetchDynamicState>,
 }
 
+fn expand_selection_to_batch_boundaries(
+    selection: &RowSelection,
+    batch_size: usize,
+    total_rows: usize,
+) -> RowSelection {
+    if batch_size == 0 || total_rows == 0 {
+        return selection.clone();
+    }
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    let mut row = 0usize;
+    for sel in selection.iter() {
+        let next = row.saturating_add(sel.row_count).min(total_rows);
+        if !sel.skip && next > row {
+            let exp_lo = (row / batch_size) * batch_size;
+            let exp_hi = next
+                .div_ceil(batch_size)
+                .saturating_mul(batch_size)
+                .min(total_rows);
+            if let Some(last) = ranges.last_mut()
+                && exp_lo <= last.end
+            {
+                last.end = last.end.max(exp_hi);
+            } else {
+                ranges.push(exp_lo..exp_hi);
+            }
+        }
+        row = next;
+    }
+    RowSelection::from_consecutive_ranges(ranges.into_iter(), total_rows)
+}
+
 impl WorkUnitPrefetcher {
     pub(super) fn try_new(
         store: Arc<dyn ObjectStore>,
@@ -6210,6 +6245,38 @@ impl WorkUnitPrefetcher {
         all_leaves: impl Fn(usize) -> bool,
         controller: Option<Arc<PrefetchModeController>>,
     ) -> Option<Arc<Self>> {
+        let rgs: Vec<(usize, Option<&RowSelection>)> =
+            surviving_rgs.iter().map(|&idx| (idx, None)).collect();
+        Self::try_new_with_selections(
+            store,
+            location,
+            metadata,
+            &rgs,
+            phase1_leaves,
+            all_leaves,
+            |_| false,
+            0,
+            controller,
+        )
+    }
+
+    /// Selection-aware constructor: treats `None` and selections with
+    /// `skipped_row_count() == 0` as full column chunks, while for partial
+    /// page-index selections with an `OffsetIndex` prefetches only the
+    /// surviving data pages (+ dictionary page) so pruned pages are never
+    /// downloaded on remote stores.
+    #[expect(clippy::too_many_arguments)]
+    pub(super) fn try_new_with_selections(
+        store: Arc<dyn ObjectStore>,
+        location: Path,
+        metadata: &ParquetMetaData,
+        surviving_rgs: &[(usize, Option<&RowSelection>)],
+        phase1_leaves: impl Fn(usize) -> bool,
+        all_leaves: impl Fn(usize) -> bool,
+        cached_leaves: impl Fn(usize) -> bool,
+        batch_size: usize,
+        controller: Option<Arc<PrefetchModeController>>,
+    ) -> Option<Arc<Self>> {
         let cfg = prefetch_settings();
         if cfg.depth == 0 || surviving_rgs.is_empty() {
             return None;
@@ -6218,26 +6285,64 @@ impl WorkUnitPrefetcher {
             return None;
         }
 
+        let offset_indexes = metadata.offset_index().filter(|idx| !idx.is_empty());
         let mut rg_phase1 = Vec::with_capacity(surviving_rgs.len());
         let mut rg_all = Vec::with_capacity(surviving_rgs.len());
         let mut any_ranges = false;
-        for &rg_idx in surviving_rgs {
+        for &(rg_idx, selection) in surviving_rgs {
             let rg = metadata.row_group(rg_idx);
+            let rg_rows = usize::try_from(rg.num_rows()).unwrap_or(0);
+            let effective_sel = selection.filter(|s| s.skipped_row_count() > 0);
+            let expanded_sel = effective_sel.and_then(|s| {
+                (batch_size > 0 && rg_rows > 0)
+                    .then(|| expand_selection_to_batch_boundaries(s, batch_size, rg_rows))
+            });
+            let rg_oi = offset_indexes.and_then(|idx| idx.get(rg_idx));
             let mut p1 = Vec::new();
             let mut all = Vec::new();
             for (leaf_idx, col) in rg.columns().iter().enumerate() {
+                let in_p1 = phase1_leaves(leaf_idx);
+                let in_all = all_leaves(leaf_idx);
+                if !in_p1 && !in_all {
+                    continue;
+                }
                 let (start, len) = col.byte_range();
                 if len == 0 {
                     continue;
                 }
-                let r = start..(start + len);
-                if phase1_leaves(leaf_idx) {
-                    p1.push(r.clone());
-                    any_ranges = true;
+                let leaf_ranges: Vec<Range<u64>> = if let Some(sel) = effective_sel
+                    && let Some(oi) = rg_oi.and_then(|cols| cols.get(leaf_idx))
+                    && validate_offset_index(oi.page_locations(), rg_rows, start, len)
+                {
+                    let locs = oi.page_locations().as_slice();
+                    let use_sel = if cached_leaves(leaf_idx) {
+                        expanded_sel.as_ref().unwrap_or(sel)
+                    } else {
+                        sel
+                    };
+                    let mut ranges = use_sel.scan_ranges(locs);
+                    if !ranges.is_empty()
+                        && let Some(dict) = dictionary_range(start, locs)
+                    {
+                        if ranges[0].start == dict.end {
+                            ranges[0].start = dict.start;
+                        } else {
+                            ranges.insert(0, dict);
+                        }
+                    }
+                    ranges
+                } else {
+                    std::iter::once(start..(start + len)).collect()
+                };
+                if leaf_ranges.is_empty() {
+                    continue;
                 }
-                if all_leaves(leaf_idx) {
-                    all.push(r);
-                    any_ranges = true;
+                any_ranges = true;
+                if in_p1 {
+                    p1.extend(leaf_ranges.iter().cloned());
+                }
+                if in_all {
+                    all.extend(leaf_ranges);
                 }
             }
             rg_phase1.push(p1);
@@ -10562,7 +10667,7 @@ mod tests {
 
         let four = ParquetSplitConfig::adaptive(4);
         assert!(four.enabled);
-        assert_eq!(four.max_surviving_row_groups, Some(4));
+        assert_eq!(four.max_surviving_row_groups, Some(3));
         assert_eq!(four.target_slices_per_rg, Some(16));
         assert!(four.allow_unindexed);
         // <= 256 Ki rows stays below threshold
@@ -10574,7 +10679,7 @@ mod tests {
         );
 
         let sixteen = ParquetSplitConfig::adaptive(16);
-        assert_eq!(sixteen.max_surviving_row_groups, Some(16));
+        assert_eq!(sixteen.max_surviving_row_groups, Some(12));
         assert_eq!(sixteen.target_slices_per_rg, Some(64));
         // 8 surviving RGs x 2M rows on 16 workers -> ceil(64 / 8) = 8 slices/RG
         // (250K rows/slice, ~64 total morsels = 4 * workers, not 512 morsels!).
@@ -10585,7 +10690,7 @@ mod tests {
 
         let thirty = ParquetSplitConfig::adaptive(30);
         assert!(thirty.enabled);
-        assert_eq!(thirty.max_surviving_row_groups, Some(30));
+        assert_eq!(thirty.max_surviving_row_groups, Some(22));
         assert_eq!(thirty.target_slices_per_rg, Some(120));
         // 25.6M rows, 1 surviving RG on 30 workers -> 25.6M / 120 = 213,334 rows/slice
         let target_tsbs_one = thirty.effective_target_slice_rows_for_rgs(25_600_000, 1);
@@ -10602,9 +10707,10 @@ mod tests {
 
     #[tokio::test]
     async fn split_gate_adaptive_threshold_wave_settlement_and_abort() {
-        // Case 1: 12 files on 4 workers (threshold=8), 10 pruned -> 2 survive -> splits.
-        let info = ParquetSplitScanInfo::new(4, 12, 4, true, false, true);
-        let cfg = ParquetSplitConfig::adaptive(4);
+        // Case 1: 12 files on 8 workers (threshold=6), first 4 files: 3 pruned,
+        // 1 surviving -> projected = 1 + ceil(8 * 1/4) = 3 < 6 -> splits.
+        let info = ParquetSplitScanInfo::new(8, 12, 4, true, false, true);
+        let cfg = ParquetSplitConfig::adaptive(8);
         let ctx = Arc::new(SplitContext::new_with_scan_info(
             cfg,
             Some(&info),
