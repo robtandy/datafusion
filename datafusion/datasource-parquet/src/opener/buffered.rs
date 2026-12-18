@@ -1345,8 +1345,10 @@ impl ParquetSplitConfig {
     /// [`ParquetSplitConfig`] extension is attached to `SessionConfig`.
     ///
     /// Splits large surviving row groups (`> 256 Ki` rows) only when the scan
-    /// has fewer than `2 * workers` surviving row groups, targeting `~4 * workers`
-    /// slices with at least `128 Ki` rows per slice.
+    /// has fewer than `workers` projected surviving row groups, targeting
+    /// `~4 * workers` total morsels across the scan (`ceil(4 * workers /
+    /// projected_surviving_rgs)` slices per RG) with at least `128 Ki` rows per
+    /// slice.
     pub fn adaptive(workers: usize) -> Self {
         Self::adaptive_for_store(workers, true)
     }
@@ -1363,7 +1365,7 @@ impl ParquetSplitConfig {
             enabled: workers > 1,
             min_row_group_rows: DEFAULT_AUTO_MIN_ROW_GROUP_ROWS,
             target_slice_rows: DEFAULT_TARGET_SLICE_ROWS,
-            max_surviving_row_groups: Some(workers.saturating_mul(2)),
+            max_surviving_row_groups: Some(workers),
             target_slices_per_rg: Some(workers.saturating_mul(4)),
             allow_unindexed: true,
             prefetch_rg_ranges: true,
@@ -1372,11 +1374,18 @@ impl ParquetSplitConfig {
         }
     }
 
-    pub(super) fn effective_target_slice_rows(&self, total_rows: usize) -> usize {
+    pub(super) fn effective_target_slice_rows_for_rgs(
+        &self,
+        total_rows: usize,
+        projected_surviving_rgs: usize,
+    ) -> usize {
         let base = self.target_slice_rows;
         match self.target_slices_per_rg {
-            Some(target_slices) if target_slices > 0 && base > 0 => {
-                total_rows.div_ceil(target_slices).max(base)
+            Some(scan_target_slices) if scan_target_slices > 0 && base > 0 => {
+                let per_rg_slices = scan_target_slices
+                    .div_ceil(projected_surviving_rgs.max(1))
+                    .max(1);
+                total_rows.div_ceil(per_rg_slices).max(base)
             }
             _ => base,
         }
@@ -1751,6 +1760,22 @@ impl SplitGate {
         }
     }
 
+    fn projected_surviving_rgs(&self) -> usize {
+        let surviving = self.surviving_rgs.load(Ordering::Acquire);
+        if self.lanes_exhausted.load(Ordering::Acquire) {
+            return surviving;
+        }
+        let pruned = self.files_pruned.load(Ordering::Acquire);
+        if pruned >= self.total_files {
+            return surviving;
+        }
+        if pruned == 0 {
+            return self.total_files;
+        }
+        let remaining = self.total_files - pruned;
+        surviving.saturating_add(remaining.saturating_mul(surviving).div_ceil(pruned))
+    }
+
     fn should_split_scan(&self) -> bool {
         let surviving = self.surviving_rgs.load(Ordering::Acquire);
         if surviving >= self.threshold {
@@ -1766,13 +1791,7 @@ impl SplitGate {
         if !self.may_prune_row_groups && self.total_files >= self.threshold {
             return false;
         }
-        if pruned == 0 {
-            return self.total_files < self.threshold;
-        }
-        let remaining = self.total_files - pruned;
-        let projected = surviving
-            .saturating_add(remaining.saturating_mul(surviving).div_ceil(pruned));
-        projected < self.threshold
+        self.projected_surviving_rgs() < self.threshold
     }
 }
 
@@ -1855,6 +1874,20 @@ impl SplitContext {
         self.gate.as_ref().is_none_or(SplitGate::should_split_scan)
     }
 
+    pub(super) fn projected_surviving_rgs(&self) -> usize {
+        self.gate
+            .as_ref()
+            .map_or(1, SplitGate::projected_surviving_rgs)
+            .max(1)
+    }
+
+    pub(super) fn effective_target_slice_rows(&self, total_rows: usize) -> usize {
+        self.config.effective_target_slice_rows_for_rgs(
+            total_rows,
+            self.projected_surviving_rgs(),
+        )
+    }
+
     /// True when `WorkUnitPrefetcher` can safely run alongside split execution
     /// (requires `prefetch_rg_ranges`, a non-tiny split buffer cap, and either
     /// an unbounded or >= 128 MiB memory pool so bounded-pool tests keep exact
@@ -1898,7 +1931,7 @@ impl SplitContext {
             let Ok(num_rows) = usize::try_from(rg.num_rows()) else {
                 continue;
             };
-            let effective_target = self.config.effective_target_slice_rows(num_rows);
+            let effective_target = self.effective_target_slice_rows(num_rows);
             if num_rows < self.config.min_row_group_rows || num_rows <= effective_target {
                 continue;
             }
@@ -2943,6 +2976,7 @@ struct RowGroupSplitPlan {
     pool_frontier_bytes: usize,
 }
 
+#[cfg(test)]
 #[expect(clippy::too_many_arguments)]
 fn plan_row_group_splits(
     metadata: &ParquetMetaData,
@@ -2963,6 +2997,7 @@ fn plan_row_group_splits(
         is_cached_leaf,
         |_| false,
         config,
+        1,
         enable_page_index,
         batch_size,
         pool_limit,
@@ -2978,6 +3013,7 @@ fn plan_row_group_splits_with_pred(
     is_cached_leaf: impl Fn(usize) -> bool,
     is_pred_leaf: impl Fn(usize) -> bool,
     config: &ParquetSplitConfig,
+    projected_surviving_rgs: usize,
     enable_page_index: bool,
     batch_size: usize,
     pool_limit: Option<usize>,
@@ -2992,7 +3028,8 @@ fn plan_row_group_splits_with_pred(
     let Ok(total_rows) = usize::try_from(rg_meta.num_rows()) else {
         return Err(UnsplitReason::BelowThreshold);
     };
-    let effective_target = config.effective_target_slice_rows(total_rows);
+    let effective_target =
+        config.effective_target_slice_rows_for_rgs(total_rows, projected_surviving_rgs);
     if total_rows < config.min_row_group_rows || total_rows <= effective_target {
         return Err(UnsplitReason::BelowThreshold);
     }
@@ -4714,14 +4751,17 @@ impl BufferedReaders {
         let mut work = VecDeque::with_capacity(config.pending.len());
         let mut any_split = false;
 
+        let projected_surviving_rgs = config.split_context.projected_surviving_rgs();
         for (selection, entry) in &config.pending {
-            match plan_row_group_splits(
+            match plan_row_group_splits_with_pred(
                 metadata,
                 entry.rg_index,
                 selection.selection(),
                 |leaf_idx| proj_mask.leaf_included(leaf_idx),
                 |_| false,
+                |_| false,
                 &config.split_context.config,
+                projected_surviving_rgs,
                 config.enable_page_index,
                 config.batch_size,
                 config.split_context.budget.pool_limit(),
@@ -4826,6 +4866,7 @@ impl BufferedReaders {
                     };
                 }
                 let multi_pred = config.row_filter_context.num_predicates() > 1;
+                let projected_surviving_rgs = split_ctx.projected_surviving_rgs();
                 match plan_row_group_splits_with_pred(
                     metadata,
                     entry.rg_index,
@@ -4843,6 +4884,7 @@ impl BufferedReaders {
                     },
                     |leaf_idx| config.row_filter_context.reads_leaf(leaf_idx),
                     &split_ctx.config,
+                    projected_surviving_rgs,
                     config.enable_page_index,
                     config.batch_size,
                     split_ctx.budget.pool_limit(),
@@ -10520,24 +10562,40 @@ mod tests {
 
         let four = ParquetSplitConfig::adaptive(4);
         assert!(four.enabled);
-        assert_eq!(four.max_surviving_row_groups, Some(8));
+        assert_eq!(four.max_surviving_row_groups, Some(4));
         assert_eq!(four.target_slices_per_rg, Some(16));
         assert!(four.allow_unindexed);
         // <= 256 Ki rows stays below threshold
         assert!((1 << 18) < four.min_row_group_rows);
-        // 1M rows on 4 workers -> target clamped to 128 Ki -> ~8 slices
-        assert_eq!(four.effective_target_slice_rows(1_000_000), 1 << 17);
+        // 1M rows, 1 surviving RG on 4 workers -> target clamped to 128 Ki -> ~8 slices
+        assert_eq!(
+            four.effective_target_slice_rows_for_rgs(1_000_000, 1),
+            1 << 17
+        );
+
+        let sixteen = ParquetSplitConfig::adaptive(16);
+        assert_eq!(sixteen.max_surviving_row_groups, Some(16));
+        assert_eq!(sixteen.target_slices_per_rg, Some(64));
+        // 8 surviving RGs x 2M rows on 16 workers -> ceil(64 / 8) = 8 slices/RG
+        // (250K rows/slice, ~64 total morsels = 4 * workers, not 512 morsels!).
+        assert_eq!(
+            sixteen.effective_target_slice_rows_for_rgs(2_000_000, 8),
+            250_000
+        );
 
         let thirty = ParquetSplitConfig::adaptive(30);
         assert!(thirty.enabled);
-        assert_eq!(thirty.max_surviving_row_groups, Some(60));
+        assert_eq!(thirty.max_surviving_row_groups, Some(30));
         assert_eq!(thirty.target_slices_per_rg, Some(120));
-        // 25.6M rows on 30 workers -> 25.6M / 120 = 213,334 rows/slice (~120 slices)
-        let target_tsbs = thirty.effective_target_slice_rows(25_600_000);
-        assert_eq!(target_tsbs, 25_600_000usize.div_ceil(120));
-        // 100M rows on 30 workers -> scaled up to ~833K rows/slice (~120 slices, not 800)
+        // 25.6M rows, 1 surviving RG on 30 workers -> 25.6M / 120 = 213,334 rows/slice
+        let target_tsbs_one = thirty.effective_target_slice_rows_for_rgs(25_600_000, 1);
+        assert_eq!(target_tsbs_one, 25_600_000usize.div_ceil(120));
+        // 25.6M rows, 2 surviving RGs on 30 workers -> ceil(120 / 2) = 60 slices/RG (~427K rows/slice)
+        let target_tsbs_two = thirty.effective_target_slice_rows_for_rgs(25_600_000, 2);
+        assert_eq!(target_tsbs_two, 25_600_000usize.div_ceil(60));
+        // 100M rows, 1 surviving RG on 30 workers -> scaled up to ~833K rows/slice
         assert_eq!(
-            thirty.effective_target_slice_rows(100_000_000),
+            thirty.effective_target_slice_rows_for_rgs(100_000_000, 1),
             100_000_000usize.div_ceil(120)
         );
     }

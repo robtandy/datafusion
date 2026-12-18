@@ -7796,8 +7796,9 @@ async fn adaptive_intra_rg_splitting_pruned_multi_file_and_many_rg_guardrail()
     assert_eq!(metric(plan.as_ref(), "parquet_morsels_claimed"), 1);
 
     // 4. TSBS pruned multi-file scan: 12 files x 1 large RG (300K rows),
-    //    filter prunes 10 files so only 2 RGs survive on workers=4 (2 < 2*4)
-    //    -> MUST adaptively split the 2 surviving RGs!
+    //    filter prunes 10 files so only 2 RGs survive on workers=12 (2 < 12,
+    //    mirroring TSBS cpu's 12 files on 30 workers) -> MUST adaptively split
+    //    the 2 surviving RGs!
     let tsbs_dir = TempDir::new()?;
     for f in 0..12usize {
         write_tsbs_like_parquet(
@@ -7806,9 +7807,25 @@ async fn adaptive_intra_rg_splitting_pruned_multi_file_and_many_rg_guardrail()
             true,
         )?;
     }
+    let make_tsbs_ctx = |mode: &str, pushdown: bool| {
+        let dir_path = tsbs_dir.path().to_str().unwrap().to_owned();
+        let mode = mode.to_owned();
+        async move {
+            let mut cfg = SessionConfig::new().with_target_partitions(12);
+            cfg.options_mut().execution.parquet.pushdown_filters = pushdown;
+            cfg.options_mut().execution.parquet.enable_page_index = true;
+            cfg.options_mut().execution.collect_statistics = false;
+            let ctx = SessionContext::new_with_config(cfg);
+            ctx.register_parquet("t", &dir_path, ParquetReadOptions::default())
+                .await?;
+            ctx.sql(&format!("SET datafusion.execution.morsel_mode = '{mode}'"))
+                .await?;
+            Ok::<_, datafusion::error::DataFusionError>(ctx)
+        }
+    };
     for pushdown in [false, true] {
-        let stock = make_default_ctx(tsbs_dir.path(), "off", pushdown).await?;
-        let native = make_default_ctx(tsbs_dir.path(), "required", pushdown).await?;
+        let stock = make_tsbs_ctx("off", pushdown).await?;
+        let native = make_tsbs_ctx("required", pushdown).await?;
         // Files 0 and 1 cover id in [0, 600_000), ts_sec in [1451606400, 1452206400).
         // Filtering ts_sec < 1452150000 matches only files 0 and 1 (pruning files 2..11).
         let sql = "SELECT (ts_sec / 60) * 60 AS minute, MAX(usage_user) AS max_u \
@@ -8606,7 +8623,9 @@ async fn adaptive_intra_rg_splitting_remote_latency_store_batches_requests() -> 
                 get_requests: Arc::clone(&get_requests),
                 fetched_ranges: Arc::clone(&fetched_ranges),
             });
-            let mut cfg = SessionConfig::new().with_target_partitions(4);
+            // Use 8 workers so 4 RGs in `multi_rg` (< 8 workers) still split
+            // adaptively while 8+ RGs would stay unsplit.
+            let mut cfg = SessionConfig::new().with_target_partitions(8);
             cfg.options_mut().execution.parquet.pushdown_filters = pushdown;
             cfg.options_mut().execution.parquet.enable_page_index = true;
             cfg.options_mut().execution.collect_statistics = false;
@@ -8815,7 +8834,7 @@ async fn adaptive_intra_rg_splitting_filtered_prefetch_tight_cap_multi_lane_no_f
         let dir_path = dir.path().to_str().unwrap().to_owned();
         let mode = mode.to_owned();
         async move {
-            let mut cfg = SessionConfig::new().with_target_partitions(4);
+            let mut cfg = SessionConfig::new().with_target_partitions(8);
             cfg.options_mut().execution.parquet.pushdown_filters = true;
             cfg.options_mut().execution.parquet.enable_page_index = true;
             cfg.options_mut().execution.collect_statistics = false;
@@ -8838,12 +8857,12 @@ async fn adaptive_intra_rg_splitting_filtered_prefetch_tight_cap_multi_lane_no_f
 
     // Run multiple rounds across tight split_buffer_cap_bytes (4 MiB & 8 MiB:
     // smaller than WorkUnitPrefetcher threshold so AsyncRangeBroker::prefetch_ranges
-    // actively runs across 4 concurrent file lanes on all 6 files!).
+    // actively runs across concurrent file lanes on all 6 files < 8 workers!).
     for cap_mib in [4usize, 8] {
         let split_cfg = ParquetSplitConfig {
             split_buffer_cap_bytes: cap_mib << 20,
             target_slice_rows: 65_536,
-            ..ParquetSplitConfig::adaptive(4)
+            ..ParquetSplitConfig::adaptive(8)
         };
         for round in 0..3 {
             let native = make_ctx("required", Some(split_cfg.clone())).await?;
@@ -9180,6 +9199,79 @@ async fn adaptive_intra_rg_splitting_uncompressed_utf8_view_collect_releases_bud
             assert_eq!(metric(plan_cap.as_ref(), "parquet_split_row_groups"), 1);
             assert!(metric(plan_cap.as_ref(), "parquet_morsels_claimed") > 1);
         }
+    }
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn adaptive_intra_rg_splitting_equal_rgs_and_workers_guardrail() -> Result<()> {
+    // Regression guardrail: when surviving row groups >= workers (e.g. 1 file
+    // x 8 RGs x 1M rows on target_partitions=8), default auto-splitting must
+    // NOT split (0% overhead). When workers > surviving RGs (target_partitions=16,
+    // 8 < 16), it splits using the scan-wide slice budget (<= 4 * workers total
+    // morsels rather than 4 * workers per RG).
+    let dir = TempDir::new()?;
+    let eight_rgs: Vec<(i64, usize)> =
+        (0..8).map(|i| (i as i64 * 1_000_000, 1_000_000)).collect();
+    write_tsbs_like_parquet(&dir.path().join("eight_1m_rgs.parquet"), &eight_rgs, true)?;
+
+    let make_ctx = |mode: &str, workers: usize, pushdown: bool| {
+        let dir_path = dir.path().to_str().unwrap().to_owned();
+        let mode = mode.to_owned();
+        async move {
+            let mut cfg = SessionConfig::new().with_target_partitions(workers);
+            cfg.options_mut().execution.parquet.pushdown_filters = pushdown;
+            cfg.options_mut().execution.parquet.enable_page_index = true;
+            cfg.options_mut().execution.collect_statistics = false;
+            let ctx = SessionContext::new_with_config(cfg);
+            ctx.register_parquet("t", &dir_path, ParquetReadOptions::default())
+                .await?;
+            ctx.sql(&format!("SET datafusion.execution.morsel_mode = '{mode}'"))
+                .await?;
+            Ok::<_, datafusion::error::DataFusionError>(ctx)
+        }
+    };
+
+    let sql = "SELECT SUM(CAST(usage_user * 100.0 AS BIGINT)) AS s, COUNT(*) AS n \
+               FROM t WHERE usage_system > 10";
+
+    for pushdown in [false, true] {
+        let stock = make_ctx("off", 8, pushdown).await?;
+        let expected = stock.sql(sql).await?.collect().await?;
+
+        // 1. 8 surviving RGs on 8 workers -> must NOT split (parquet_split_row_groups == 0).
+        let native_8 = make_ctx("required", 8, pushdown).await?;
+        let plan_8 = native_8.sql(sql).await?.create_physical_plan().await?;
+        let actual_8 = collect(Arc::clone(&plan_8), native_8.task_ctx()).await?;
+        assert_eq!(
+            batches_to_sort_string(&actual_8),
+            batches_to_sort_string(&expected),
+            "8 RGs on 8 workers parity mismatch (pushdown={pushdown})"
+        );
+        assert_eq!(
+            metric(plan_8.as_ref(), "parquet_split_row_groups"),
+            0,
+            "8 RGs >= 8 workers must not auto-split (pushdown={pushdown})"
+        );
+        assert_eq!(metric(plan_8.as_ref(), "parquet_morsels_claimed"), 8);
+
+        // 2. 8 surviving RGs on 16 workers (8 < 16) -> splits with scan-wide
+        //    morsel cap <= 4 * 16 (64), NOT 4 * 16 per RG!
+        let native_16 = make_ctx("required", 16, pushdown).await?;
+        let plan_16 = native_16.sql(sql).await?.create_physical_plan().await?;
+        let actual_16 = collect(Arc::clone(&plan_16), native_16.task_ctx()).await?;
+        assert_eq!(
+            batches_to_sort_string(&actual_16),
+            batches_to_sort_string(&expected),
+            "8 RGs on 16 workers parity mismatch (pushdown={pushdown})"
+        );
+        assert_eq!(metric(plan_16.as_ref(), "parquet_split_row_groups"), 8);
+        let claimed_16 = metric(plan_16.as_ref(), "parquet_morsels_claimed");
+        assert!(
+            claimed_16 > 8 && claimed_16 <= 4 * 16,
+            "expected 8 < parquet_morsels_claimed <= 64 for 8 RGs on 16 workers (got {claimed_16}, pushdown={pushdown})"
+        );
     }
 
     Ok(())

@@ -1467,7 +1467,7 @@ impl RowGroupsPrunedParquetOpen {
                 usize::try_from(parquet_metadata.row_group(idx).num_rows()).is_ok_and(
                     |n| {
                         n >= split_ctx.config.min_row_group_rows
-                            && n > split_ctx.config.effective_target_slice_rows(n)
+                            && n > split_ctx.effective_target_slice_rows(n)
                     },
                 )
             });
