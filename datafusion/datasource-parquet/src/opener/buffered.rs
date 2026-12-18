@@ -15,7 +15,7 @@ use arrow::datatypes::{
     DataType, Int8Type, Int16Type, Int32Type, Int64Type, Schema, SchemaRef, UInt8Type,
     UInt16Type, UInt32Type, UInt64Type,
 };
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use datafusion_common::instant::Instant;
 use datafusion_common::{
     DataFusionError, Result, internal_datafusion_err, resources_datafusion_err,
@@ -1345,10 +1345,10 @@ impl ParquetSplitConfig {
     /// [`ParquetSplitConfig`] extension is attached to `SessionConfig`.
     ///
     /// Splits large surviving row groups (`> 256 Ki` rows) only when the scan
-    /// has fewer than `workers` projected surviving row groups, targeting
-    /// `~4 * workers` total morsels across the scan (`ceil(4 * workers /
-    /// projected_surviving_rgs)` slices per RG) with at least `128 Ki` rows per
-    /// slice.
+    /// has fewer than `(3 * workers / 4).max(2)` projected surviving row groups,
+    /// targeting `~4 * workers` total morsels across the scan (`ceil(4 * workers
+    /// / projected_surviving_rgs)` slices per RG) with at least `128 Ki` rows
+    /// per slice.
     pub fn adaptive(workers: usize) -> Self {
         Self::adaptive_for_store(workers, true)
     }
@@ -4969,6 +4969,7 @@ impl BufferedReaders {
                         && (multi_pred || proj_mask.leaf_included(leaf_idx))
                 },
                 config.batch_size,
+                any_split,
                 prefetcher_controller,
             ) {
                 has_prefetcher = true;
@@ -5168,6 +5169,7 @@ impl SplitPlainBufferedReaders {
             |leaf_idx| proj_mask.leaf_included(leaf_idx),
             |_| false,
             self.batch_size,
+            true,
             None,
         ) {
             let inner = self.reader;
@@ -6198,6 +6200,10 @@ pub(super) struct WorkUnitPrefetcher {
     store: Arc<dyn ObjectStore>,
     location: Path,
     cfg: PrefetchSettings,
+    /// When `true` (split scans), Phase-2 miss fallback merges only strictly
+    /// adjacent ranges (`gap = 0`) so one slice's miss cannot bridge a gap
+    /// across another slice's pages and cause duplicate downloads.
+    strict_miss_coalesce: bool,
     controller: Option<Arc<PrefetchModeController>>,
     rg_phase1: Vec<Vec<Range<u64>>>,
     rg_all: Vec<Vec<Range<u64>>>,
@@ -6256,6 +6262,7 @@ impl WorkUnitPrefetcher {
             all_leaves,
             |_| false,
             0,
+            false,
             controller,
         )
     }
@@ -6275,6 +6282,7 @@ impl WorkUnitPrefetcher {
         all_leaves: impl Fn(usize) -> bool,
         cached_leaves: impl Fn(usize) -> bool,
         batch_size: usize,
+        strict_miss_coalesce: bool,
         controller: Option<Arc<PrefetchModeController>>,
     ) -> Option<Arc<Self>> {
         let cfg = prefetch_settings();
@@ -6356,6 +6364,7 @@ impl WorkUnitPrefetcher {
             store,
             location,
             cfg,
+            strict_miss_coalesce,
             controller,
             rg_phase1,
             rg_all,
@@ -6468,9 +6477,15 @@ impl WorkUnitPrefetcher {
             return Ok(Vec::new());
         }
 
+        enum RangeHit {
+            Single(usize, usize),
+            Multi(Vec<(usize, usize)>),
+            Miss,
+        }
+
         let (assignments, needed_futs, misses, max_chunk_hit) = {
             let st = self.state.lock();
-            let mut assignments: Vec<Option<usize>> = Vec::with_capacity(ranges.len());
+            let mut assignments: Vec<RangeHit> = Vec::with_capacity(ranges.len());
             let mut needed_ids: Vec<usize> = Vec::new();
             let mut needed_futs: Vec<(usize, PrefetchChunkFuture)> = Vec::new();
             let mut misses: Vec<(usize, Range<u64>)> = Vec::new();
@@ -6478,26 +6493,56 @@ impl WorkUnitPrefetcher {
 
             for (i, req) in ranges.iter().enumerate() {
                 let pos = st.chunks.partition_point(|c| c.max_offset <= req.start);
-                let hit_idx = st.chunks.get(pos).and_then(|chunk| {
-                    if req.start < chunk.min_offset || req.end > chunk.max_offset {
-                        return None;
+                // Walk contiguous prefetched spans (within one chunk or across
+                // adjacent chunks) covering `req.start..req.end` so requests
+                // straddling a 16 MiB `chunk_bytes` span boundary are served
+                // by joining adjacent spans instead of re-fetching from storage.
+                let mut cursor = req.start;
+                let mut pieces: Vec<(usize, usize)> = Vec::new();
+                let mut c_idx = pos;
+                while cursor < req.end {
+                    let Some(chunk) = st.chunks.get(c_idx) else {
+                        break;
+                    };
+                    if cursor < chunk.min_offset {
+                        break;
                     }
-                    let sp = chunk.spans.partition_point(|s| s.end <= req.start);
-                    chunk
-                        .spans
-                        .get(sp)
-                        .filter(|s| s.start <= req.start && req.end <= s.end)
-                        .map(|_| pos)
-                });
-                if let Some(chunk_idx) = hit_idx {
-                    assignments.push(Some(chunk_idx));
-                    if !needed_ids.contains(&chunk_idx) {
-                        needed_ids.push(chunk_idx);
-                        needed_futs.push((chunk_idx, st.chunks[chunk_idx].fut.clone()));
+                    let mut s_idx = chunk.spans.partition_point(|s| s.end <= cursor);
+                    let mut progressed = false;
+                    while let Some(span) = chunk.spans.get(s_idx) {
+                        if span.start > cursor {
+                            break;
+                        }
+                        pieces.push((c_idx, s_idx));
+                        cursor = span.end.min(req.end);
+                        progressed = true;
+                        if cursor >= req.end {
+                            break;
+                        }
+                        s_idx += 1;
                     }
-                    max_hit = Some(max_hit.map_or(chunk_idx, |m| m.max(chunk_idx)));
+                    if cursor >= req.end || !progressed {
+                        break;
+                    }
+                    c_idx += 1;
+                }
+                if cursor >= req.end && !pieces.is_empty() {
+                    for &(chunk_idx, _) in &pieces {
+                        if !needed_ids.contains(&chunk_idx) {
+                            needed_ids.push(chunk_idx);
+                            needed_futs
+                                .push((chunk_idx, st.chunks[chunk_idx].fut.clone()));
+                        }
+                        max_hit = Some(max_hit.map_or(chunk_idx, |m| m.max(chunk_idx)));
+                    }
+                    if pieces.len() == 1 {
+                        let (chunk_idx, span_idx) = pieces[0];
+                        assignments.push(RangeHit::Single(chunk_idx, span_idx));
+                    } else {
+                        assignments.push(RangeHit::Multi(pieces));
+                    }
                 } else {
-                    assignments.push(None);
+                    assignments.push(RangeHit::Miss);
                     misses.push((i, req.clone()));
                 }
             }
@@ -6528,9 +6573,15 @@ impl WorkUnitPrefetcher {
         let mut miss_results: HashMap<usize, Bytes> =
             HashMap::with_capacity(misses.len());
         if !misses.is_empty() {
-            // Coalesce lazy Phase-2 misses using the same `gap_bytes` (default 256 KiB)
-            // and `chunk_bytes` cap as Phase-1 prefetch, fetching disjoint spans in parallel.
+            // Coalesce lazy Phase-2 misses. For split scans (`strict_miss_coalesce`),
+            // merge only strictly adjacent ranges (`gap = 0`) so one slice's miss
+            // cannot bridge across a sibling slice's pages and cause duplicate reads.
             let cfg = prefetch_settings();
+            let miss_gap = if self.strict_miss_coalesce {
+                0
+            } else {
+                cfg.gap_bytes
+            };
             let mut sorted_misses: Vec<Range<u64>> =
                 misses.iter().map(|(_, r)| r.clone()).collect();
             sorted_misses.sort_unstable_by_key(|r| (r.start, r.end));
@@ -6539,7 +6590,7 @@ impl WorkUnitPrefetcher {
             for r in sorted_misses {
                 if let Some(last) = spans.last_mut() {
                     let merged_end = last.end.max(r.end);
-                    if r.start <= last.end.saturating_add(cfg.gap_bytes)
+                    if r.start <= last.end.saturating_add(miss_gap)
                         && merged_end.saturating_sub(last.start) <= cfg.chunk_bytes
                     {
                         last.end = merged_end;
@@ -6580,15 +6631,31 @@ impl WorkUnitPrefetcher {
 
         let mut out = Vec::with_capacity(ranges.len());
         for (i, (req, assignment)) in ranges.iter().zip(assignments).enumerate() {
-            if let Some(chunk_idx) = assignment {
-                let segs = &loaded[&chunk_idx];
-                let seg_pos = segs.partition_point(|(s, _)| s.end <= req.start);
-                let (seg, buf) = &segs[seg_pos];
-                let rel_start = (req.start - seg.start) as usize;
-                let rel_end = (req.end - seg.start) as usize;
-                out.push(buf.slice(rel_start..rel_end));
-            } else {
-                out.push(miss_results.remove(&i).unwrap());
+            match assignment {
+                RangeHit::Single(chunk_idx, span_idx) => {
+                    let (seg, buf) = &loaded[&chunk_idx][span_idx];
+                    let rel_start = (req.start - seg.start) as usize;
+                    let rel_end = (req.end - seg.start) as usize;
+                    out.push(buf.slice(rel_start..rel_end));
+                }
+                RangeHit::Multi(pieces) => {
+                    let mut joined =
+                        BytesMut::with_capacity((req.end - req.start) as usize);
+                    let mut cursor = req.start;
+                    for (chunk_idx, span_idx) in pieces {
+                        let (seg, buf) = &loaded[&chunk_idx][span_idx];
+                        let piece_end = seg.end.min(req.end);
+                        let rel_start = (cursor - seg.start) as usize;
+                        let rel_end = (piece_end - seg.start) as usize;
+                        joined.extend_from_slice(&buf[rel_start..rel_end]);
+                        cursor = piece_end;
+                    }
+                    debug_assert_eq!(cursor, req.end);
+                    out.push(joined.freeze());
+                }
+                RangeHit::Miss => {
+                    out.push(miss_results.remove(&i).unwrap());
+                }
             }
         }
         Ok(out)
