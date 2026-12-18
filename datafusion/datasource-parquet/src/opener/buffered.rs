@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -681,6 +682,30 @@ impl AdaptiveRowFilterContext {
         self.config.mode == AdaptiveRowFilterMode::ForceBulk
     }
 
+    fn allows_narrow_bulk_split(&self) -> bool {
+        self.config.mode == AdaptiveRowFilterMode::Adaptive
+            && self.config.test_mode_costs_ns_per_row.is_none()
+            && !self.skip_bulk_probe
+            && !self.prefer_rf_wave1
+            && !self.has_dynamic_join_filter
+    }
+
+    fn assign_bulk_split_rg(self: &Arc<Self>, input_rows: u64) -> RgProbeHandle {
+        self.metrics.bulk_decode_rgs.add(1);
+        RgProbeHandle {
+            controller: Arc::clone(self),
+            mode: RgFilterMode::BulkDecode,
+            input_rows,
+            output_rows: 0,
+            has_output_rows: false,
+            cpu_ns: 0,
+            bytes_fetched: 0,
+            track_mode_epoch: None,
+            rf_order_key: None,
+            finished: false,
+        }
+    }
+
     fn assign_rg(
         self: &Arc<Self>,
         can_skip_columns: bool,
@@ -1252,6 +1277,9 @@ pub fn capture_rg_handle<R>(f: impl FnOnce() -> R) -> (R, Option<RgProbeHandle>)
 const DEFAULT_MIN_ROW_GROUP_ROWS: usize = 1 << 20;
 const DEFAULT_AUTO_MIN_ROW_GROUP_ROWS: usize = (1 << 18) + 1;
 const DEFAULT_TARGET_SLICE_ROWS: usize = 1 << 17;
+const DEFAULT_REMOTE_TWO_PHASE_MIN_ROW_GROUP_ROWS: usize = 1_000_000;
+const DEFAULT_REMOTE_TWO_PHASE_MIN_SLICE_ROWS: usize = 1 << 19; // 512 Ki
+const DEFAULT_NARROW_BULK_SPLIT_MAX_PAYLOAD_BYTES: usize = 32;
 const DEFAULT_SPLIT_BUFFER_CAP_BYTES: usize = 256 << 20;
 const DEFAULT_MAX_SLICE_COMPRESSED_BYTES: usize = 16 << 20;
 const DEFAULT_MAX_COALESCED_REQUEST_BYTES: usize = 1 << 20;
@@ -1314,10 +1342,26 @@ pub struct ParquetSplitConfig {
     pub prefetch_rg_ranges: bool,
     /// Allow splitting row groups that require two-phase `RowFilter` execution
     /// (Phase-1 predicate decode + Phase-2 payload fetches). Enabled by default
-    /// for local `file://` stores and explicit configs; disabled by default in
-    /// adaptive mode for remote stores so Phase-2 payload columns are not
-    /// fragmented into per-slice remote GETs.
+    /// for both local and remote stores; on remote stores, two-phase splits use
+    /// coarser minimum row-group/slice thresholds (`two_phase_min_row_group_rows`,
+    /// `two_phase_min_slice_rows`, `two_phase_target_slices_per_rg`) so Phase-2
+    /// requests stay well-coalesced while eliminating 1-core starvation on giant
+    /// row groups.
     pub split_two_phase_filter: bool,
+    /// Optional minimum row-group row count specifically for two-phase
+    /// `RowFilter` splits (when `None`, falls back to `min_row_group_rows`).
+    pub two_phase_min_row_group_rows: Option<usize>,
+    /// Optional minimum rows per slice specifically for two-phase `RowFilter`
+    /// splits (when `None`, falls back to `target_slice_rows`).
+    pub two_phase_min_slice_rows: Option<usize>,
+    /// Optional scan-wide target slice budget specifically for two-phase
+    /// `RowFilter` splits (when `None`, falls back to `target_slices_per_rg`).
+    pub two_phase_target_slices_per_rg: Option<usize>,
+    /// Prefer 1-phase `BulkDecode` splitting for large partially-matched row
+    /// groups whose Phase-2 payload is narrow and fixed-width (<= 32 bytes/row),
+    /// eliminating Phase-2 remote GET amplification while parallelizing decode,
+    /// filter, and downstream operators across all workers.
+    pub prefer_bulk_decode_narrow_split: bool,
 }
 
 impl Default for ParquetSplitConfig {
@@ -1336,6 +1380,10 @@ impl Default for ParquetSplitConfig {
             allow_unindexed: false,
             prefetch_rg_ranges: false,
             split_two_phase_filter: true,
+            two_phase_min_row_group_rows: None,
+            two_phase_min_slice_rows: None,
+            two_phase_target_slices_per_rg: None,
+            prefer_bulk_decode_narrow_split: false,
         }
     }
 }
@@ -1356,10 +1404,16 @@ impl ParquetSplitConfig {
     /// Store-aware adaptive intra-row-group splitting policy.
     ///
     /// On local `file://` stores (`is_local == true`), splits both plain and
-    /// two-phase `RowFilter` row groups. On remote stores (`is_local == false`),
-    /// splits plain, predicate-only, and `fully_matched` row groups while
-    /// keeping two-phase `RowFilter` row groups with Phase-2 payload columns
-    /// unsplit so remote stores avoid per-slice Phase-2 request amplification.
+    /// two-phase `RowFilter` row groups with standard `128 Ki`-row slices.
+    /// On remote stores (`is_local == false`):
+    /// - Plain, predicate-only, `fully_matched`, `ForceBulk`, and narrow
+    ///   fixed-width partially-matched row groups (Case A) split in 1-phase
+    ///   mode (`BulkDecode` for partially-matched narrow payloads) with
+    ///   coalesced RG-level range prefetching and zero Phase-2 GET amplification.
+    /// - Giant (`>= 1M` rows) wide/variable-length two-phase `RowFilter` row
+    ///   groups (Case B) split with coarse slices (`>= 512 Ki` rows, bounded to
+    ///   `~2 * workers` scan-wide slices) so Phase-2 remote GETs stay
+    ///   well-coalesced while eliminating 1-core starvation.
     pub fn adaptive_for_store(workers: usize, is_local: bool) -> Self {
         let max_rgs = (workers.saturating_mul(3) / 4).max(2);
         Self {
@@ -1370,9 +1424,40 @@ impl ParquetSplitConfig {
             target_slices_per_rg: Some(workers.saturating_mul(4)),
             allow_unindexed: true,
             prefetch_rg_ranges: true,
-            split_two_phase_filter: is_local,
+            split_two_phase_filter: true,
+            two_phase_min_row_group_rows: (!is_local)
+                .then_some(DEFAULT_REMOTE_TWO_PHASE_MIN_ROW_GROUP_ROWS),
+            two_phase_min_slice_rows: (!is_local)
+                .then_some(DEFAULT_REMOTE_TWO_PHASE_MIN_SLICE_ROWS),
+            two_phase_target_slices_per_rg: (!is_local)
+                .then_some(workers.saturating_mul(2)),
+            prefer_bulk_decode_narrow_split: !is_local,
             ..Self::default()
         }
+    }
+
+    pub(super) fn for_two_phase_filter(&self) -> Self {
+        let mut cfg = self.clone();
+        if let Some(min_rg) = self.two_phase_min_row_group_rows {
+            cfg.min_row_group_rows = cfg.min_row_group_rows.max(min_rg);
+        }
+        if let Some(min_slice) = self.two_phase_min_slice_rows {
+            cfg.target_slice_rows = cfg.target_slice_rows.max(min_slice);
+            let scale = min_slice.div_ceil(DEFAULT_TARGET_SLICE_ROWS).max(1);
+            let scaled_cap = cfg
+                .max_slice_compressed_bytes
+                .saturating_mul(scale)
+                .min(cfg.split_buffer_cap_bytes / 4);
+            cfg.max_slice_compressed_bytes =
+                cfg.max_slice_compressed_bytes.max(scaled_cap);
+        }
+        if let Some(two_phase_slices) = self.two_phase_target_slices_per_rg {
+            cfg.target_slices_per_rg = Some(match cfg.target_slices_per_rg {
+                Some(existing) => existing.min(two_phase_slices),
+                None => two_phase_slices,
+            });
+        }
+        cfg
     }
 
     pub(super) fn effective_target_slice_rows_for_rgs(
@@ -4672,6 +4757,12 @@ enum FilteredRgWork {
         original_selection: RowGroupSelection,
         entry: RgPlanEntry,
         plan: RowGroupSplitPlan,
+        /// True when Case A selected 1-phase `BulkDecode` splitting for a large
+        /// partially-matched RG with narrow fixed-width Phase-2 payload.
+        force_bulk_decode: bool,
+        /// True when `WorkUnitPrefetcher` prefetched all projected/bulk columns
+        /// (not only Phase-1 predicate columns) for this row group.
+        prefetched_combined: bool,
     },
 }
 
@@ -4684,6 +4775,7 @@ struct ActiveSplitFilteredRg {
     slices_published: usize,
     install_filter: bool,
     use_bulk_projection: bool,
+    prefetched_combined: bool,
     first_slice_handle: Option<RgProbeHandle>,
     frontier_guard: Option<FrontierGuard>,
     broker: Arc<AsyncRangeBroker>,
@@ -4830,6 +4922,11 @@ impl BufferedReaders {
             .adaptive_context
             .as_deref()
             .is_some_and(AdaptiveRowFilterContext::is_force_bulk);
+        let allows_narrow_bulk = config.row_group_pruner.is_none()
+            && config
+                .adaptive_context
+                .as_deref()
+                .is_some_and(AdaptiveRowFilterContext::allows_narrow_bulk_split);
         let should_split_scan = config
             .split_context
             .as_ref()
@@ -4839,7 +4936,7 @@ impl BufferedReaders {
                 proj_mask.leaf_included(leaf_idx)
                     && !config.row_filter_context.reads_leaf(leaf_idx)
             });
-        let pending: VecDeque<FilteredRgWork> = config
+        let mut pending: VecDeque<FilteredRgWork> = config
             .pending
             .into_iter()
             .map(|(selection, entry)| {
@@ -4855,17 +4952,33 @@ impl BufferedReaders {
                 };
                 let install_filter =
                     !entry.fully_matched || config.row_group_pruner.is_some();
-                if install_filter
+                let narrow_bulk_split = install_filter
                     && !force_bulk
                     && has_phase2_payload
-                    && !split_ctx.config.split_two_phase_filter
-                {
+                    && split_ctx.config.prefer_bulk_decode_narrow_split
+                    && allows_narrow_bulk
+                    && is_narrow_fixed_width_phase2_payload(
+                        metadata,
+                        entry.rg_index,
+                        proj_mask,
+                        &config.row_filter_context,
+                    );
+                let is_two_phase_candidate = install_filter
+                    && !force_bulk
+                    && !narrow_bulk_split
+                    && has_phase2_payload;
+                if is_two_phase_candidate && !split_ctx.config.split_two_phase_filter {
                     return FilteredRgWork::Unsplit {
                         selection,
                         entry,
                         preassigned: None,
                     };
                 }
+                let effective_cfg = if is_two_phase_candidate {
+                    Cow::Owned(split_ctx.config.for_two_phase_filter())
+                } else {
+                    Cow::Borrowed(&split_ctx.config)
+                };
                 let multi_pred = config.row_filter_context.num_predicates() > 1;
                 let projected_surviving_rgs = split_ctx.projected_surviving_rgs();
                 match plan_row_group_splits_with_pred(
@@ -4879,12 +4992,13 @@ impl BufferedReaders {
                     },
                     |leaf_idx| {
                         !force_bulk
+                            && !narrow_bulk_split
                             && !entry.fully_matched
                             && config.row_filter_context.reads_leaf(leaf_idx)
                             && (multi_pred || proj_mask.leaf_included(leaf_idx))
                     },
                     |leaf_idx| config.row_filter_context.reads_leaf(leaf_idx),
-                    &split_ctx.config,
+                    &effective_cfg,
                     projected_surviving_rgs,
                     config.enable_page_index,
                     config.batch_size,
@@ -4895,6 +5009,8 @@ impl BufferedReaders {
                         original_selection: selection,
                         entry,
                         plan,
+                        force_bulk_decode: narrow_bulk_split,
+                        prefetched_combined: false,
                     },
                     Err(reason) => {
                         split_ctx.metrics.record_unsplit_rg(reason);
@@ -4911,12 +5027,23 @@ impl BufferedReaders {
         let any_split = pending
             .iter()
             .any(|work| matches!(work, FilteredRgWork::Split { .. }));
-        let all_combined = force_bulk
-            || (config.row_group_pruner.is_none()
-                && pending.iter().all(|work| match work {
-                    FilteredRgWork::Unsplit { entry, .. }
-                    | FilteredRgWork::Split { entry, .. } => entry.fully_matched,
-                }));
+        let rg_is_combined = |work: &FilteredRgWork| -> bool {
+            force_bulk
+                || match work {
+                    FilteredRgWork::Unsplit { entry, .. } => {
+                        entry.fully_matched && config.row_group_pruner.is_none()
+                    }
+                    FilteredRgWork::Split {
+                        entry,
+                        force_bulk_decode,
+                        ..
+                    } => {
+                        *force_bulk_decode
+                            || (entry.fully_matched && config.row_group_pruner.is_none())
+                    }
+                }
+        };
+        let all_combined = pending.iter().all(rg_is_combined);
         let allow_prefetch = !any_split
             || config
                 .split_context
@@ -4926,17 +5053,20 @@ impl BufferedReaders {
         let mut direct_fetcher = direct_fetcher;
         let mut has_prefetcher = false;
         if allow_prefetch && let Some(store) = config.direct_store {
-            let surviving_rgs: Vec<(usize, Option<&RowSelection>)> = pending
+            let surviving_rgs: Vec<(usize, Option<&RowSelection>, bool)> = pending
                 .iter()
-                .map(|work| match work {
-                    FilteredRgWork::Unsplit {
-                        selection, entry, ..
-                    } => (entry.rg_index, selection.selection()),
-                    FilteredRgWork::Split {
-                        rg_index,
-                        original_selection,
-                        ..
-                    } => (*rg_index, original_selection.selection()),
+                .map(|work| {
+                    let combined = rg_is_combined(work);
+                    match work {
+                        FilteredRgWork::Unsplit {
+                            selection, entry, ..
+                        } => (entry.rg_index, selection.selection(), combined),
+                        FilteredRgWork::Split {
+                            rg_index,
+                            original_selection,
+                            ..
+                        } => (*rg_index, original_selection.selection(), combined),
+                    }
                 })
                 .collect();
             let prefetcher_controller = if all_combined {
@@ -4973,6 +5103,16 @@ impl BufferedReaders {
                 prefetcher_controller,
             ) {
                 has_prefetcher = true;
+                for work in &mut pending {
+                    let combined = rg_is_combined(work);
+                    if let FilteredRgWork::Split {
+                        prefetched_combined,
+                        ..
+                    } = work
+                    {
+                        *prefetched_combined = combined;
+                    }
+                }
                 reader = Box::new(PrefetchingAsyncFileReader {
                     inner: reader,
                     prefetcher: Arc::clone(&prefetcher),
@@ -5145,18 +5285,18 @@ impl SplitPlainBufferedReaders {
         if !self.split_context.allow_work_unit_prefetch() {
             return self;
         }
-        let surviving_rgs: Vec<(usize, Option<&RowSelection>)> = self
+        let surviving_rgs: Vec<(usize, Option<&RowSelection>, bool)> = self
             .pending
             .iter()
             .map(|work| match work {
                 PlainRgWork::Unsplit { selection, entry } => {
-                    (entry.rg_index, selection.selection())
+                    (entry.rg_index, selection.selection(), true)
                 }
                 PlainRgWork::Split {
                     rg_index,
                     original_selection,
                     ..
-                } => (*rg_index, original_selection.selection()),
+                } => (*rg_index, original_selection.selection(), true),
             })
             .collect();
         let proj_mask = self.projection.projection_mask();
@@ -6251,8 +6391,10 @@ impl WorkUnitPrefetcher {
         all_leaves: impl Fn(usize) -> bool,
         controller: Option<Arc<PrefetchModeController>>,
     ) -> Option<Arc<Self>> {
-        let rgs: Vec<(usize, Option<&RowSelection>)> =
-            surviving_rgs.iter().map(|&idx| (idx, None)).collect();
+        let rgs: Vec<(usize, Option<&RowSelection>, bool)> = surviving_rgs
+            .iter()
+            .map(|&idx| (idx, None, false))
+            .collect();
         Self::try_new_with_selections(
             store,
             location,
@@ -6272,12 +6414,18 @@ impl WorkUnitPrefetcher {
     /// page-index selections with an `OffsetIndex` prefetches only the
     /// surviving data pages (+ dictionary page) so pruned pages are never
     /// downloaded on remote stores.
+    ///
+    /// Each entry in `surviving_rgs` is `(rg_index, selection, rg_combined)`.
+    /// When `rg_combined` is `true` (e.g. `fully_matched`, `ForceBulk`, or
+    /// Case-A 1-phase `BulkDecode` split RGs), Phase-1 prefetching includes
+    /// all projected/bulk leaves for that row group even when sibling RGs in
+    /// the same file remain in two-phase `Phase1Only` mode.
     #[expect(clippy::too_many_arguments)]
     pub(super) fn try_new_with_selections(
         store: Arc<dyn ObjectStore>,
         location: Path,
         metadata: &ParquetMetaData,
-        surviving_rgs: &[(usize, Option<&RowSelection>)],
+        surviving_rgs: &[(usize, Option<&RowSelection>, bool)],
         phase1_leaves: impl Fn(usize) -> bool,
         all_leaves: impl Fn(usize) -> bool,
         cached_leaves: impl Fn(usize) -> bool,
@@ -6297,20 +6445,24 @@ impl WorkUnitPrefetcher {
         let mut rg_phase1 = Vec::with_capacity(surviving_rgs.len());
         let mut rg_all = Vec::with_capacity(surviving_rgs.len());
         let mut any_ranges = false;
-        for &(rg_idx, selection) in surviving_rgs {
+        for &(rg_idx, selection, rg_combined) in surviving_rgs {
             let rg = metadata.row_group(rg_idx);
             let rg_rows = usize::try_from(rg.num_rows()).unwrap_or(0);
             let effective_sel = selection.filter(|s| s.skipped_row_count() > 0);
             let expanded_sel = effective_sel.and_then(|s| {
-                (batch_size > 0 && rg_rows > 0)
+                (!rg_combined && batch_size > 0 && rg_rows > 0)
                     .then(|| expand_selection_to_batch_boundaries(s, batch_size, rg_rows))
             });
             let rg_oi = offset_indexes.and_then(|idx| idx.get(rg_idx));
             let mut p1 = Vec::new();
             let mut all = Vec::new();
             for (leaf_idx, col) in rg.columns().iter().enumerate() {
-                let in_p1 = phase1_leaves(leaf_idx);
                 let in_all = all_leaves(leaf_idx);
+                let in_p1 = if rg_combined {
+                    in_all
+                } else {
+                    phase1_leaves(leaf_idx)
+                };
                 if !in_p1 && !in_all {
                     continue;
                 }
@@ -6323,7 +6475,7 @@ impl WorkUnitPrefetcher {
                     && validate_offset_index(oi.page_locations(), rg_rows, start, len)
                 {
                     let locs = oi.page_locations().as_slice();
-                    let use_sel = if cached_leaves(leaf_idx) {
+                    let use_sel = if !rg_combined && cached_leaves(leaf_idx) {
                         expanded_sel.as_ref().unwrap_or(sel)
                     } else {
                         sel
@@ -6810,6 +6962,76 @@ impl MorselPlanner for EmptyDonePlanner {
     fn plan(self: Box<Self>) -> Result<Option<MorselPlan>> {
         Ok(None)
     }
+}
+
+/// Returns `true` when every non-predicate projected leaf in `rg_index` is a
+/// flat fixed-width column whose combined row width is narrow (`<= 32` bytes),
+/// there is no variable-length predicate leaf in a multi-predicate chain, and
+/// the payload is not dominated by wide non-predicate column bytes.
+///
+/// Used by Case-A remote splitting to execute large partially-matched row
+/// groups in 1-phase `BulkDecode` mode with coalesced RG-level GETs instead of
+/// two-phase `RowFilter` fetches.
+fn is_narrow_fixed_width_phase2_payload(
+    metadata: &ParquetMetaData,
+    rg_index: usize,
+    proj_mask: &parquet::arrow::ProjectionMask,
+    row_filter_context: &RowFilterContext,
+) -> bool {
+    let schema_descr = metadata.file_metadata().schema_descr();
+    let rg_meta = metadata.row_group(rg_index);
+    let num_preds = row_filter_context.num_predicates();
+    let mut pred_leaves = 0usize;
+    let mut non_pred_leaves = 0usize;
+    let mut non_pred_fixed_bytes = 0usize;
+    let mut pred_compressed_bytes = 0u64;
+    let mut non_pred_compressed_bytes = 0u64;
+    let mut pred_uncompressed_bytes = 0u64;
+    let mut non_pred_uncompressed_bytes = 0u64;
+
+    for leaf_idx in 0..schema_descr.num_columns() {
+        let is_pred = row_filter_context.reads_leaf(leaf_idx);
+        let is_proj = proj_mask.leaf_included(leaf_idx);
+        if !is_pred && !is_proj {
+            continue;
+        }
+        let col_desc = schema_descr.column(leaf_idx);
+        let col_meta = rg_meta.column(leaf_idx);
+        let comp = col_meta.compressed_size().max(0) as u64;
+        let uncomp = col_meta.uncompressed_size().max(0) as u64;
+        if is_pred {
+            if num_preds >= 2 && col_desc.physical_type() == PhysicalType::BYTE_ARRAY {
+                return false;
+            }
+            pred_leaves += 1;
+            pred_compressed_bytes = pred_compressed_bytes.saturating_add(comp);
+            pred_uncompressed_bytes = pred_uncompressed_bytes.saturating_add(uncomp);
+        } else {
+            let Some(LeafByteWidth::Fixed(width)) = classify_flat_leaf(&col_desc) else {
+                return false;
+            };
+            non_pred_leaves += 1;
+            non_pred_fixed_bytes = non_pred_fixed_bytes.saturating_add(width);
+            non_pred_compressed_bytes = non_pred_compressed_bytes.saturating_add(comp);
+            non_pred_uncompressed_bytes =
+                non_pred_uncompressed_bytes.saturating_add(uncomp);
+        }
+    }
+
+    if pred_leaves == 0 || non_pred_leaves == 0 {
+        return false;
+    }
+    if non_pred_fixed_bytes > DEFAULT_NARROW_BULK_SPLIT_MAX_PAYLOAD_BYTES {
+        return false;
+    }
+    let wide_column_count = non_pred_leaves >= WIDE_NON_PRED_LEAF_THRESHOLD
+        && non_pred_leaves >= pred_leaves.saturating_mul(2);
+    let dominant_payload_bytes = non_pred_leaves >= WIDE_BYTE_RATIO_MIN_NON_PRED_LEAVES
+        && (non_pred_compressed_bytes
+            >= pred_compressed_bytes.saturating_mul(WIDE_NON_PRED_BYTE_MULTIPLIER)
+            || non_pred_uncompressed_bytes
+                >= pred_uncompressed_bytes.saturating_mul(WIDE_NON_PRED_BYTE_MULTIPLIER));
+    !(wide_column_count || dominant_payload_bytes)
 }
 
 impl FilteredBufferedReaders {
@@ -7464,22 +7686,50 @@ impl FilteredBufferedReaders {
                         let prefetch_batch: Vec<(u64, u64)> = if split_context
                             .config
                             .prefetch_rg_ranges
-                            && !self.has_prefetcher
-                            && broker.has_uncached(&ranges)
                             && let Some(active_rg) = self.active_split.as_ref()
+                            && !(self.has_prefetcher
+                                && (install_filter || active_rg.prefetched_combined))
+                            && broker.has_uncached(&ranges)
                             && !active_rg.plan.slices.is_empty()
                         {
+                            // When `WorkUnitPrefetcher` already prefetched Phase-1
+                            // predicate leaves (e.g. a dynamic `BulkDecode` switch on
+                            // a non-combined RG), only batch non-predicate payload
+                            // ranges into the broker so predicate ranges remain
+                            // zero-copy hits in `WorkUnitPrefetcher`.
+                            let skip_pred_ranges = self.has_prefetcher && !install_filter;
+                            let cur_pred_set: HashSet<(u64, u64)> = if skip_pred_ranges {
+                                slice.pred_ranges.iter().copied().collect()
+                            } else {
+                                HashSet::new()
+                            };
                             let headroom = split_context.budget.prefetch_headroom_bytes();
-                            let cur_bytes: usize =
-                                ranges.iter().map(|r| (r.end - r.start) as usize).sum();
+                            let initial_batch: Vec<(u64, u64)> = ranges
+                                .iter()
+                                .map(|r| (r.start, r.end))
+                                .filter(|k| !cur_pred_set.contains(k))
+                                .collect();
+                            let cur_bytes: usize = initial_batch
+                                .iter()
+                                .map(|&(s, e)| (e - s) as usize)
+                                .sum();
                             if headroom > cur_bytes {
-                                let mut batch: Vec<(u64, u64)> =
-                                    ranges.iter().map(|r| (r.start, r.end)).collect();
+                                let mut batch = initial_batch;
                                 let mut seen: HashSet<(u64, u64)> =
                                     batch.iter().copied().collect();
                                 let mut total_batch_bytes = cur_bytes;
                                 let mut included_future = false;
                                 for future_slice in &active_rg.plan.slices {
+                                    let future_pred_set: HashSet<(u64, u64)> =
+                                        if skip_pred_ranges {
+                                            future_slice
+                                                .pred_ranges
+                                                .iter()
+                                                .copied()
+                                                .collect()
+                                        } else {
+                                            HashSet::new()
+                                        };
                                     let future_keys = if install_filter {
                                         &future_slice.pred_ranges
                                     } else {
@@ -7489,7 +7739,9 @@ impl FilteredBufferedReaders {
                                     let mut slice_new_bytes = 0usize;
                                     for &(s, e) in future_keys {
                                         let key = (s, e);
-                                        if seen.contains(&key) {
+                                        if seen.contains(&key)
+                                            || future_pred_set.contains(&key)
+                                        {
                                             continue;
                                         }
                                         slice_new_bytes = slice_new_bytes
@@ -7729,6 +7981,8 @@ impl FilteredBufferedReaders {
                     original_selection,
                     entry,
                     plan,
+                    force_bulk_decode,
+                    prefetched_combined,
                 } => {
                     let rg_rows = self
                         .reader_metadata
@@ -7739,6 +7993,13 @@ impl FilteredBufferedReaders {
                     let (install_filter, use_bulk_projection, first_slice_handle) =
                         if entry.fully_matched && self.row_group_pruner.is_none() {
                             (false, false, None)
+                        } else if force_bulk_decode {
+                            let handle = self
+                                .adaptive_context
+                                .as_ref()
+                                .expect("force_bulk_decode requires adaptive_context")
+                                .assign_bulk_split_rg(rg_rows);
+                            (false, true, Some(handle))
                         } else if let Some(adaptive) = &self.adaptive_context {
                             let can_skip = self.can_row_filter_skip_columns();
                             let skip_bulk_probe_rg =
@@ -7779,6 +8040,7 @@ impl FilteredBufferedReaders {
                         slices_published: 0,
                         install_filter,
                         use_bulk_projection,
+                        prefetched_combined,
                         first_slice_handle,
                         frontier_guard,
                         broker,
@@ -10770,6 +11032,179 @@ mod tests {
             thirty.effective_target_slice_rows_for_rgs(100_000_000, 1),
             100_000_000usize.div_ceil(120)
         );
+        assert!(thirty.split_two_phase_filter);
+        assert!(!thirty.prefer_bulk_decode_narrow_split);
+        assert_eq!(thirty.two_phase_min_row_group_rows, None);
+        assert_eq!(thirty.two_phase_min_slice_rows, None);
+
+        // Remote store policy: enables both Case A (narrow BulkDecode split) and
+        // Case B (coarse >= 512 Ki two-phase split for >= 1M-row RGs).
+        let remote16 = ParquetSplitConfig::adaptive_for_store(16, false);
+        assert!(remote16.enabled);
+        assert!(remote16.split_two_phase_filter);
+        assert!(remote16.prefer_bulk_decode_narrow_split);
+        assert_eq!(
+            remote16.two_phase_min_row_group_rows,
+            Some(DEFAULT_REMOTE_TWO_PHASE_MIN_ROW_GROUP_ROWS)
+        );
+        assert_eq!(
+            remote16.two_phase_min_slice_rows,
+            Some(DEFAULT_REMOTE_TWO_PHASE_MIN_SLICE_ROWS)
+        );
+        assert_eq!(remote16.two_phase_target_slices_per_rg, Some(32));
+        let remote16_two_phase = remote16.for_two_phase_filter();
+        assert_eq!(
+            remote16_two_phase.min_row_group_rows,
+            DEFAULT_REMOTE_TWO_PHASE_MIN_ROW_GROUP_ROWS
+        );
+        assert_eq!(
+            remote16_two_phase.target_slice_rows,
+            DEFAULT_REMOTE_TWO_PHASE_MIN_SLICE_ROWS
+        );
+        assert_eq!(remote16_two_phase.target_slices_per_rg, Some(32));
+        assert!(remote16_two_phase.max_slice_compressed_bytes >= 64 << 20);
+        // 2M rows, 1 RG -> coarse 512 Ki slices (~4 slices, not 16)
+        assert_eq!(
+            remote16_two_phase.effective_target_slice_rows_for_rgs(2_000_000, 1),
+            1 << 19
+        );
+        // 25.6M rows, 1 RG on 16 workers -> 25.6M / 32 = 800K rows/slice
+        assert_eq!(
+            remote16_two_phase.effective_target_slice_rows_for_rgs(25_600_000, 1),
+            800_000
+        );
+    }
+
+    #[test]
+    fn narrow_fixed_width_phase2_payload_classification() {
+        use datafusion_common::ScalarValue;
+        use datafusion_expr::Operator;
+        use datafusion_physical_expr::expressions::{BinaryExpr, Column, Literal};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("ts", DataType::Int64, false),
+            Field::new("u1", DataType::Float64, false),
+            Field::new("u2", DataType::Float64, false),
+            Field::new("u3", DataType::Float64, false),
+            Field::new("u4", DataType::Float64, false),
+            Field::new("u5", DataType::Float64, false),
+            Field::new("title", DataType::Utf8, false),
+        ]));
+        let n = 64usize;
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values(0..n as i64)),
+                Arc::new(arrow::array::Float64Array::from_iter_values(
+                    (0..n).map(|i| i as f64),
+                )),
+                Arc::new(arrow::array::Float64Array::from_iter_values(
+                    (0..n).map(|i| (i * 2) as f64),
+                )),
+                Arc::new(arrow::array::Float64Array::from_iter_values(
+                    (0..n).map(|i| (i * 3) as f64),
+                )),
+                Arc::new(arrow::array::Float64Array::from_iter_values(
+                    (0..n).map(|i| (i * 4) as f64),
+                )),
+                Arc::new(arrow::array::Float64Array::from_iter_values(
+                    (0..n).map(|i| (i * 5) as f64),
+                )),
+                Arc::new(StringArray::from_iter_values(
+                    (0..n).map(|i| format!("wide-title-value-{i:04}")),
+                )),
+            ],
+        )
+        .unwrap();
+        let data = write_parquet_bytes(&batch, WriterProperties::builder().build());
+        let meta = load_metadata(&data, false);
+        let parquet_schema = meta.metadata().file_metadata().schema_descr();
+
+        let ts_pred: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("ts", 0)),
+            Operator::Lt,
+            Arc::new(Literal::new(ScalarValue::Int64(Some(32)))),
+        ));
+        let metrics = ExecutionPlanMetricsSet::new();
+        let file_metrics = ParquetFileMetrics::new(0, "narrow_test.parquet", &metrics);
+        let rf_single = RowFilterContext::try_new(
+            &ts_pred,
+            &schema,
+            meta.metadata(),
+            false,
+            file_metrics.clone(),
+            None,
+            true,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        // 1. Narrow fixed-width payload (ts + u1 = 8B non-pred) -> true (Case A)
+        let proj_narrow = parquet::arrow::ProjectionMask::leaves(parquet_schema, [0, 1]);
+        assert!(is_narrow_fixed_width_phase2_payload(
+            meta.metadata(),
+            0,
+            &proj_narrow,
+            &rf_single,
+        ));
+
+        // 2. Predicate-only (0 non-pred leaves) -> false (handled by fast-path)
+        let proj_pred_only = parquet::arrow::ProjectionMask::leaves(parquet_schema, [0]);
+        assert!(!is_narrow_fixed_width_phase2_payload(
+            meta.metadata(),
+            0,
+            &proj_pred_only,
+            &rf_single,
+        ));
+
+        // 3. Variable-length string payload (ts + title) -> false (Case B)
+        let proj_string = parquet::arrow::ProjectionMask::leaves(parquet_schema, [0, 6]);
+        assert!(!is_narrow_fixed_width_phase2_payload(
+            meta.metadata(),
+            0,
+            &proj_string,
+            &rf_single,
+        ));
+
+        // 4. Wide fixed-width payload (5 x 8B = 40B > 32B) -> false (Case B)
+        let proj_wide_fixed =
+            parquet::arrow::ProjectionMask::leaves(parquet_schema, [0, 1, 2, 3, 4, 5]);
+        assert!(!is_narrow_fixed_width_phase2_payload(
+            meta.metadata(),
+            0,
+            &proj_wide_fixed,
+            &rf_single,
+        ));
+
+        // 5. Multi-predicate with varlen second predicate (ts < 32 AND title <> '') -> false
+        let title_pred: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("title", 6)),
+            Operator::NotEq,
+            Arc::new(Literal::new(ScalarValue::Utf8(Some(String::new())))),
+        ));
+        let multi_pred: Arc<dyn PhysicalExpr> =
+            Arc::new(BinaryExpr::new(ts_pred, Operator::And, title_pred));
+        let rf_multi_varlen = RowFilterContext::try_new(
+            &multi_pred,
+            &schema,
+            meta.metadata(),
+            false,
+            file_metrics,
+            None,
+            true,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!is_narrow_fixed_width_phase2_payload(
+            meta.metadata(),
+            0,
+            &proj_narrow,
+            &rf_multi_varlen,
+        ));
     }
 
     #[tokio::test]
