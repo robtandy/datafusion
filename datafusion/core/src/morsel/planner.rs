@@ -790,29 +790,13 @@ fn estimate_open_cse_materialization_async<'a>(
                     }
                 }
                 Operator::Projection(_) => {}
-                Operator::HashProbe(probe) => match probe.kind {
-                    ProbeJoinKind::Cross => return None,
-                    ProbeJoinKind::ProbeSemi => {
-                        let (_, build_sel) = estimate_open_cse_materialization_async(
-                            &probe.build_pipeline.source,
-                            &probe.build_pipeline.operators,
-                            probe.build_pipeline.source.schema(),
-                            stages,
-                            session,
-                            false,
-                        )
-                        .await?;
-                        let s = build_sel.clamp(1e-6, 1.0);
-                        est_rows *= s;
-                        eff_sel *= s;
+                Operator::HashProbe(probe) => {
+                    if probe.is_cross() {
+                        return None;
                     }
-                    ProbeJoinKind::ProbeAnti { .. } | ProbeJoinKind::ProbeMark { .. } => {
-                    }
-                    ProbeJoinKind::BuildSemi
-                    | ProbeJoinKind::BuildAnti
-                    | ProbeJoinKind::BuildMark => {
-                        let (build_bytes, build_sel) =
-                            estimate_open_cse_materialization_async(
+                    match probe.kind {
+                        ProbeJoinKind::ProbeSemi => {
+                            let (_, build_sel) = estimate_open_cse_materialization_async(
                                 &probe.build_pipeline.source,
                                 &probe.build_pipeline.operators,
                                 probe.build_pipeline.source.schema(),
@@ -821,55 +805,77 @@ fn estimate_open_cse_materialization_async<'a>(
                                 false,
                             )
                             .await?;
-                        let build_row_w = estimate_schema_row_bytes(
-                            probe.build_pipeline.source.schema(),
-                        ) as f64;
-                        let build_rows = (build_bytes as f64) / build_row_w.max(1.0);
-                        est_rows = est_rows.min(build_rows);
-                        eff_sel = (est_rows / base_rows).min(build_sel.clamp(1e-6, 1.0));
-                    }
-                    ProbeJoinKind::Inner
-                    | ProbeJoinKind::ProbeOuter
-                    | ProbeJoinKind::BuildOuter
-                    | ProbeJoinKind::FullOuter => {
-                        let Sink::HashJoinBuild(build_sink) = &probe.build_pipeline.sink
-                        else {
-                            return None;
-                        };
-                        let (build_rows_after_filter, build_sel, per_key_fanout) =
-                            estimate_equijoin_build_fanout(
-                                &probe.build_pipeline,
-                                build_sink,
-                                stages,
-                                session,
-                                require_exact_fanout,
-                            )
-                            .await?;
-                        let join_factor = build_sel * per_key_fanout;
-                        match probe.kind {
-                            ProbeJoinKind::Inner => {
-                                est_rows *= join_factor;
-                                eff_sel *= join_factor;
+                            let s = build_sel.clamp(1e-6, 1.0);
+                            est_rows *= s;
+                            eff_sel *= s;
+                        }
+                        ProbeJoinKind::ProbeAnti { .. }
+                        | ProbeJoinKind::ProbeMark { .. } => {}
+                        ProbeJoinKind::BuildSemi
+                        | ProbeJoinKind::BuildAnti
+                        | ProbeJoinKind::BuildMark => {
+                            let (build_bytes, build_sel) =
+                                estimate_open_cse_materialization_async(
+                                    &probe.build_pipeline.source,
+                                    &probe.build_pipeline.operators,
+                                    probe.build_pipeline.source.schema(),
+                                    stages,
+                                    session,
+                                    false,
+                                )
+                                .await?;
+                            let build_row_w = estimate_schema_row_bytes(
+                                probe.build_pipeline.source.schema(),
+                            ) as f64;
+                            let build_rows = (build_bytes as f64) / build_row_w.max(1.0);
+                            est_rows = est_rows.min(build_rows);
+                            eff_sel =
+                                (est_rows / base_rows).min(build_sel.clamp(1e-6, 1.0));
+                        }
+                        ProbeJoinKind::Inner
+                        | ProbeJoinKind::ProbeOuter
+                        | ProbeJoinKind::BuildOuter
+                        | ProbeJoinKind::FullOuter => {
+                            let Sink::HashJoinBuild(build_sink) =
+                                &probe.build_pipeline.sink
+                            else {
+                                return None;
+                            };
+                            let (build_rows_after_filter, build_sel, per_key_fanout) =
+                                estimate_equijoin_build_fanout(
+                                    &probe.build_pipeline,
+                                    build_sink,
+                                    stages,
+                                    session,
+                                    require_exact_fanout,
+                                )
+                                .await?;
+                            let join_factor = build_sel * per_key_fanout;
+                            match probe.kind {
+                                ProbeJoinKind::Inner => {
+                                    est_rows *= join_factor;
+                                    eff_sel *= join_factor;
+                                }
+                                ProbeJoinKind::ProbeOuter => {
+                                    let factor = join_factor.max(1.0);
+                                    est_rows *= factor;
+                                    eff_sel *= factor;
+                                }
+                                ProbeJoinKind::BuildOuter => {
+                                    est_rows =
+                                        est_rows * join_factor + build_rows_after_filter;
+                                    eff_sel = est_rows / base_rows;
+                                }
+                                ProbeJoinKind::FullOuter => {
+                                    est_rows = est_rows * join_factor.max(1.0)
+                                        + build_rows_after_filter;
+                                    eff_sel = est_rows / base_rows;
+                                }
+                                _ => unreachable!(),
                             }
-                            ProbeJoinKind::ProbeOuter => {
-                                let factor = join_factor.max(1.0);
-                                est_rows *= factor;
-                                eff_sel *= factor;
-                            }
-                            ProbeJoinKind::BuildOuter => {
-                                est_rows =
-                                    est_rows * join_factor + build_rows_after_filter;
-                                eff_sel = est_rows / base_rows;
-                            }
-                            ProbeJoinKind::FullOuter => {
-                                est_rows = est_rows * join_factor.max(1.0)
-                                    + build_rows_after_filter;
-                                eff_sel = est_rows / base_rows;
-                            }
-                            _ => unreachable!(),
                         }
                     }
-                },
+                }
             }
         }
 
@@ -2985,19 +2991,11 @@ impl DagBuilder<'_, '_> {
         }
 
         let is_cross = join.on.is_empty();
-        if is_cross {
-            if join.join_type != JoinType::Inner {
-                return Ok(Err(format!(
-                    "non-equi {:?} join without equi-join keys is not supported in native morsel join",
-                    join.join_type
-                )));
-            }
-            if join.null_aware {
-                return Ok(Err(
-                    "null-aware join without equi-join keys is not supported in native morsel join"
-                        .into(),
-                ));
-            }
+        if is_cross && join.null_aware {
+            return Ok(Err(
+                "null-aware join without equi-join keys is not supported in native morsel join"
+                    .into(),
+            ));
         }
 
         if join.null_aware {

@@ -203,7 +203,6 @@ pub(super) enum ProbeJoinKind {
     BuildAnti,
     ProbeMark { null_aware: bool },
     BuildMark,
-    Cross,
 }
 
 impl ProbeJoinKind {
@@ -213,11 +212,10 @@ impl ProbeJoinKind {
         null_aware: bool,
         is_cross: bool,
     ) -> Result<Self> {
-        if is_cross {
-            return match join_type {
-                JoinType::Inner if !null_aware => Ok(Self::Cross),
-                _ => internal_err!("Cross join only supported for non-null-aware Inner"),
-            };
+        if is_cross && null_aware {
+            return internal_err!(
+                "null-aware join without equi-join keys is not supported"
+            );
         }
         Ok(match (join_type, build_side) {
             (JoinType::Inner, _) => Self::Inner,
@@ -292,7 +290,6 @@ impl ProbeJoinKind {
                 | Self::BuildSemi
                 | Self::BuildAnti
                 | Self::BuildMark
-                | Self::Cross
         )
     }
 
@@ -970,7 +967,10 @@ impl HashJoinBuildSink {
                 concat_batches(&self.payload_schema, &batches)?
             };
             drop(batches);
-            let final_bytes = get_record_batch_memory_size(&payload);
+            let matched: Vec<AtomicU64> =
+                (0..matched_words).map(|_| AtomicU64::new(0)).collect();
+            let final_bytes =
+                get_record_batch_memory_size(&payload).saturating_add(matched_bytes);
             reservation.try_resize(final_bytes)?;
             return Ok(Some(Arc::new(FinalizedHashTable::from_single(
                 SingleHashTable {
@@ -982,7 +982,7 @@ impl HashJoinBuildSink {
                     buckets: Vec::new(),
                     mask: 0,
                     next: Vec::new(),
-                    matched: Vec::new(),
+                    matched,
                     reservation,
                 },
                 None,
@@ -3445,6 +3445,14 @@ impl SingleHashTable {
         }
     }
 
+    fn mark_all_matched(&self) {
+        for word in &self.matched {
+            if word.load(Ordering::Relaxed) != u64::MAX {
+                word.store(u64::MAX, Ordering::Relaxed);
+            }
+        }
+    }
+
     #[inline]
     fn is_matched(&self, row: u32) -> bool {
         let idx = row as usize;
@@ -4775,6 +4783,15 @@ impl SingleProbeCursor {
             ProbeRows::CompactedKeys { backing_rows } => self.pos >= backing_rows.len(),
         }
     }
+
+    fn exhaust(&mut self) {
+        self.pos = match &self.rows {
+            ProbeRows::All { num_rows } | ProbeRows::Mask { num_rows, .. } => *num_rows,
+            ProbeRows::BackingIndices(indices) => indices.len(),
+            ProbeRows::CompactedKeys { backing_rows } => backing_rows.len(),
+        };
+        self.next_entry = 0;
+    }
 }
 
 pub(super) struct RadixProbeCursor {
@@ -4955,6 +4972,10 @@ impl HashJoinProbe {
         self.kind.needs_build_emission()
     }
 
+    pub(super) fn is_cross(&self) -> bool {
+        self.key_kind == KeyKind::Cross
+    }
+
     #[cfg(any(feature = "parquet", test))]
     pub(super) fn probe_key_exprs(&self) -> &[Arc<dyn PhysicalExpr>] {
         &self.probe_key_exprs
@@ -4993,8 +5014,12 @@ impl HashJoinProbe {
     }
 
     pub(super) fn display_summary(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.kind == ProbeJoinKind::Cross {
-            write!(f, "CrossJoinProbe[build={:?}", self.build_side)?;
+        if self.key_kind == KeyKind::Cross {
+            write!(
+                f,
+                "CrossJoinProbe[type={:?}, build={:?}",
+                self.join_type, self.build_side
+            )?;
         } else {
             write!(
                 f,
@@ -5267,7 +5292,18 @@ impl HashJoinProbe {
         let mut cursor_reservation = probe_reservation.new_empty();
         let view = view.into_reserved_for_retention(&mut cursor_reservation)?;
 
-        if self.kind == ProbeJoinKind::Cross {
+        if self.key_kind == KeyKind::Cross {
+            if table.num_rows == 0 {
+                return if self.kind.emits_unmatched_probe() {
+                    Ok(Some(Self::start_unkeyed_view(
+                        view,
+                        ProbeKeys::EmptyBuild,
+                        cursor_reservation,
+                    )))
+                } else {
+                    Ok(None)
+                };
+            }
             return Ok(Some(Self::start_unkeyed_view(
                 view,
                 ProbeKeys::Cross,
@@ -6012,15 +6048,16 @@ impl HashJoinProbe {
     ) -> Result<OperatorStep> {
         let limit = batch_size.max(1);
 
-        if matches!(cursor.keys, ProbeKeys::Cross) {
-            return self.next_chunk_cross(cursor, table, limit, scratch);
-        }
         if matches!(cursor.keys, ProbeKeys::EmptyBuild) {
             return self.next_chunk_empty_build(cursor, table, limit, scratch);
         }
 
         if let Some(filter) = &self.filter {
             return self.next_chunk_filtered(cursor, table, filter, limit, scratch);
+        }
+
+        if matches!(cursor.keys, ProbeKeys::Cross) {
+            return self.next_chunk_cross_no_filter(cursor, table, limit, scratch);
         }
 
         match self.kind {
@@ -6042,7 +6079,6 @@ impl HashJoinProbe {
             | ProbeJoinKind::BuildMark => {
                 self.next_chunk_build_semi_or_anti_no_filter(cursor, table)
             }
-            ProbeJoinKind::Cross => unreachable!(),
         }
     }
 
@@ -7467,7 +7503,7 @@ impl HashJoinProbe {
         })
     }
 
-    fn next_chunk_cross(
+    fn next_chunk_cross_no_filter(
         &self,
         cursor: &mut SingleProbeCursor,
         table: &SingleHashTable,
@@ -7476,12 +7512,58 @@ impl HashJoinProbe {
     ) -> Result<OperatorStep> {
         let build_rows = table.num_rows;
         if build_rows == 0 {
+            cursor.exhaust();
             return Ok(OperatorStep::NeedMoreInput(None));
+        }
+
+        match self.kind {
+            ProbeJoinKind::ProbeAnti { .. } => {
+                // Non-empty build with no filter matches every probe row -> emit nothing.
+                cursor.exhaust();
+                return Ok(OperatorStep::NeedMoreInput(None));
+            }
+            ProbeJoinKind::BuildSemi
+            | ProbeJoinKind::BuildAnti
+            | ProbeJoinKind::BuildMark => {
+                // Non-empty probe with no filter matches every build row.
+                table.mark_all_matched();
+                cursor.exhaust();
+                return Ok(OperatorStep::NeedMoreInput(None));
+            }
+            ProbeJoinKind::ProbeSemi | ProbeJoinKind::ProbeMark { .. } => {
+                scratch.probe_indices.clear();
+                reserve_indices(&mut scratch.probe_indices, limit)?;
+                while !cursor.is_exhausted() && scratch.probe_indices.len() < limit {
+                    let Some((_, backing_row)) = probe_row_at(&cursor.rows, cursor.pos)
+                    else {
+                        cursor.pos += 1;
+                        continue;
+                    };
+                    cursor.pos += 1;
+                    scratch.probe_indices.push(backing_row);
+                }
+                if matches!(self.kind, ProbeJoinKind::ProbeMark { .. }) {
+                    let marks =
+                        BooleanArray::from(vec![true; scratch.probe_indices.len()]);
+                    return self.finish_probe_mark_output(cursor, scratch, marks);
+                }
+                return self.finish_probe_only_output(cursor, scratch);
+            }
+            ProbeJoinKind::Inner
+            | ProbeJoinKind::ProbeOuter
+            | ProbeJoinKind::BuildOuter
+            | ProbeJoinKind::FullOuter => {
+                if matches!(
+                    self.kind,
+                    ProbeJoinKind::BuildOuter | ProbeJoinKind::FullOuter
+                ) {
+                    table.mark_all_matched();
+                }
+            }
         }
 
         // Fast path for single-row build (e.g. decorrelated scalar subqueries) with no filter.
         if build_rows == 1
-            && self.filter.is_none()
             && cursor.pos == 0
             && cursor.next_entry == 0
             && let ProbeRows::All { num_rows } = cursor.rows
@@ -7522,59 +7604,13 @@ impl HashJoinProbe {
         reserve_indices(&mut scratch.build_indices, limit)?;
         reserve_indices(&mut scratch.probe_indices, limit)?;
 
-        if let Some(filter) = &self.filter {
-            while !cursor.is_exhausted() && scratch.build_indices.len() < limit {
-                let budget = limit - scratch.build_indices.len();
-                scratch.cand_build.clear();
-                scratch.cand_probe.clear();
-                reserve_indices(&mut scratch.cand_build, budget)?;
-                reserve_indices(&mut scratch.cand_probe, budget)?;
-                collect_cross_pairs(
-                    cursor,
-                    build_rows,
-                    budget,
-                    &mut scratch.cand_build,
-                    &mut scratch.cand_probe,
-                );
-                if scratch.cand_build.is_empty() {
-                    break;
-                }
-                let b_arr = UInt32Array::new(
-                    ScalarBuffer::from(std::mem::take(&mut scratch.cand_build)),
-                    None,
-                );
-                let p_arr = UInt32Array::new(
-                    ScalarBuffer::from(std::mem::take(&mut scratch.cand_probe)),
-                    None,
-                );
-                let bools =
-                    filter.evaluate(&table.payload, &cursor.batch, &b_arr, &p_arr)?;
-                let b_vals = b_arr.values();
-                let p_vals = p_arr.values();
-                for i in 0..bools.len() {
-                    if bools.is_valid(i) && bools.value(i) {
-                        scratch.build_indices.push(b_vals[i]);
-                        scratch.probe_indices.push(p_vals[i]);
-                    }
-                }
-                if let Ok(mut v) = b_arr.into_parts().1.into_inner().into_vec::<u32>() {
-                    v.clear();
-                    scratch.cand_build = v;
-                }
-                if let Ok(mut v) = p_arr.into_parts().1.into_inner().into_vec::<u32>() {
-                    v.clear();
-                    scratch.cand_probe = v;
-                }
-            }
-        } else {
-            collect_cross_pairs(
-                cursor,
-                build_rows,
-                limit,
-                &mut scratch.build_indices,
-                &mut scratch.probe_indices,
-            );
-        }
+        collect_cross_pairs(
+            cursor,
+            build_rows,
+            limit,
+            &mut scratch.build_indices,
+            &mut scratch.probe_indices,
+        );
 
         self.finish_non_null_output(cursor, table, scratch)
     }
@@ -7881,7 +7917,6 @@ impl HashJoinProbe {
                             }
                         }
                     }
-                    ProbeJoinKind::Cross => unreachable!(),
                 }
             }
 
@@ -9407,6 +9442,26 @@ fn probe_step_key_candidates(
         ) => chained_step!(p_hashes[key_idx], |b: usize, h: u64| {
             b_hashes[b] == h && b_rows.row(b).as_ref() == p_rows.row(key_idx).as_ref()
         }),
+        (ProbeKeys::Cross, BuildKeys::Cross) => {
+            let mut b = *next_entry as usize;
+            let mut added = 0usize;
+            while b < table.num_rows && added < max_cands {
+                let row = b as u32;
+                b += 1;
+                if !skip_already_matched || !table.is_matched(row) {
+                    cand_build.push(row);
+                    cand_probe.push(backing_row);
+                    added += 1;
+                }
+            }
+            if b >= table.num_rows {
+                *next_entry = 0;
+                Ok(true)
+            } else {
+                *next_entry = b as u32;
+                Ok(false)
+            }
+        }
         _ => internal_err!("Morsel HashJoin probe/build key representation mismatch"),
     }
 }
