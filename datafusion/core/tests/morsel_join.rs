@@ -676,13 +676,8 @@ async fn unsupported_joins_reject_in_required_and_fallback_in_prefer() -> Result
     }
 
     let unsupported_queries = [
-        // Non-equi mark join without equi-join keys
-        "SELECT a.k FROM a WHERE a.k > 0 OR EXISTS (SELECT 1 FROM b WHERE a.v < b.v)",
         // Correlated null-aware mark join
         "SELECT a.k FROM a WHERE a.k > 0 OR a.k NOT IN (SELECT b.k FROM b WHERE b.v = a.v)",
-        // Non-equi outer / semi join without equi-join keys
-        "SELECT a.k, b.v FROM a LEFT JOIN b ON a.v < b.v",
-        "SELECT a.k FROM a WHERE EXISTS (SELECT 1 FROM b WHERE a.v < b.v)",
         // Correlated null-aware NOT IN
         "SELECT a.k FROM a WHERE a.k NOT IN (SELECT b.k FROM b WHERE b.v = a.v)",
         // Unsupported Struct join key
@@ -6199,6 +6194,662 @@ async fn left_mark_radix_spill_and_bnl_skew_parity() -> Result<()> {
             "expected spill_count > 0 for `{sql}` with pool={pool_bytes}"
         );
         assert_eq!(pool.reserved(), 0, "memory leak after spill for `{sql}`");
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn keyless_non_equi_outer_semi_anti_mark_join_parity() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("v", DataType::Int32, true),
+        Field::new("flag", DataType::Int32, false),
+    ]));
+
+    // Larger table (30 rows across 3 batches, including NULLs in `v`)
+    let big_batches: Vec<RecordBatch> = (0..3)
+        .map(|chunk| {
+            let ids: Vec<i32> = (0..10).map(|i| chunk * 10 + i + 1).collect();
+            let vs: Vec<Option<i32>> = (0..10)
+                .map(|i| {
+                    let row = chunk * 10 + i;
+                    if row % 7 == 0 {
+                        None
+                    } else {
+                        Some((row % 9) * 10)
+                    }
+                })
+                .collect();
+            let flags: Vec<i32> = (0..10).map(|i| (chunk * 10 + i) % 3).collect();
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int32Array::from(ids)),
+                    Arc::new(Int32Array::from(vs)),
+                    Arc::new(Int32Array::from(flags)),
+                ],
+            )
+        })
+        .collect::<arrow::error::Result<Vec<_>>>()?;
+
+    // Smaller table (6 rows across 2 batches, including NULLs in `v`)
+    let small_batches = vec![
+        RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(vec![101, 102, 103])),
+                Arc::new(Int32Array::from(vec![Some(25), None, Some(65)])),
+                Arc::new(Int32Array::from(vec![0, 1, 0])),
+            ],
+        )?,
+        RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(vec![104, 105, 106])),
+                Arc::new(Int32Array::from(vec![Some(95), Some(5), None])),
+                Arc::new(Int32Array::from(vec![1, 0, 1])),
+            ],
+        )?,
+    ];
+
+    // Single-row table (scalar subquery shape)
+    let one_batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(vec![999])),
+            Arc::new(Int32Array::from(vec![Some(45)])),
+            Arc::new(Int32Array::from(vec![1])),
+        ],
+    )?;
+
+    // Single-row NULL value table
+    let one_null_batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(vec![888])),
+            Arc::new(Int32Array::from(vec![None::<i32>])),
+            Arc::new(Int32Array::from(vec![0])),
+        ],
+    )?;
+
+    let queries = [
+        // Keyless LEFT JOIN (both build=Right -> ProbeOuter and build=Left -> BuildOuter)
+        "SELECT b.id, b.v, s.id AS sid, s.v AS sv FROM big b LEFT JOIN small s ON b.v > s.v",
+        "SELECT s.id, s.v, b.id AS bid, b.v AS bv FROM small s LEFT JOIN big b ON s.v > b.v",
+        "SELECT b.id, b.v, s.id AS sid, s.v AS sv FROM big b LEFT JOIN small s ON TRUE",
+        "SELECT s.id, s.v, b.id AS bid, b.v AS bv FROM small s LEFT JOIN big b ON TRUE",
+        "SELECT b.id, b.v, s.id AS sid, s.v AS sv FROM big b LEFT JOIN small s ON FALSE",
+        "SELECT s.id, s.v, b.id AS bid, b.v AS bv FROM small s LEFT JOIN big b ON FALSE",
+        "SELECT b.id, b.v, s.id AS sid, s.v AS sv FROM big b LEFT JOIN small s ON CAST(NULL AS BOOLEAN)",
+        // Keyless LEFT JOIN with single-row and single-NULL-row right side
+        "SELECT b.id, b.v, o.id AS oid, o.v AS ov FROM big b LEFT JOIN one o ON TRUE",
+        "SELECT b.id, b.v, o.id AS oid, o.v AS ov FROM big b LEFT JOIN one o ON b.v > o.v",
+        "SELECT b.id, b.v, o.id AS oid, o.v AS ov FROM big b LEFT JOIN one_null o ON b.v > o.v",
+        "SELECT b.id, b.v, o.id AS oid, o.v AS ov FROM big b LEFT JOIN one_null o ON TRUE",
+        // Keyless LEFT JOIN with empty right side (MUST emit NULL-padded rows!) and empty left side
+        "SELECT b.id, b.v, e.id AS eid, e.v AS ev FROM big b LEFT JOIN empty_t e ON b.v > e.v",
+        "SELECT b.id, b.v, e.id AS eid, e.v AS ev FROM big b LEFT JOIN empty_t e ON TRUE",
+        "SELECT e.id, e.v, b.id AS bid, b.v AS bv FROM empty_t e LEFT JOIN big b ON e.v > b.v",
+        "SELECT e.id, e.v, b.id AS bid, b.v AS bv FROM empty_t e LEFT JOIN big b ON TRUE",
+        // Keyless RIGHT JOIN (both build=Left -> ProbeOuter and build=Right -> BuildOuter)
+        "SELECT s.id, s.v, b.id AS bid, b.v AS bv FROM small s RIGHT JOIN big b ON s.v < b.v",
+        "SELECT b.id, b.v, s.id AS sid, s.v AS sv FROM big b RIGHT JOIN small s ON b.v < s.v",
+        "SELECT s.id, s.v, b.id AS bid, b.v AS bv FROM small s RIGHT JOIN big b ON TRUE",
+        "SELECT b.id, b.v, s.id AS sid, s.v AS sv FROM big b RIGHT JOIN small s ON FALSE",
+        "SELECT e.id, e.v, b.id AS bid, b.v AS bv FROM empty_t e RIGHT JOIN big b ON e.v < b.v",
+        "SELECT b.id, b.v, e.id AS eid, e.v AS ev FROM big b RIGHT JOIN empty_t e ON b.v < e.v",
+        // Keyless FULL OUTER JOIN
+        "SELECT b.id, b.v, s.id AS sid, s.v AS sv FROM big b FULL OUTER JOIN small s ON b.v > s.v",
+        "SELECT s.id, s.v, b.id AS bid, b.v AS bv FROM small s FULL OUTER JOIN big b ON s.v > b.v",
+        "SELECT b.id, b.v, s.id AS sid, s.v AS sv FROM big b FULL OUTER JOIN small s ON TRUE",
+        "SELECT b.id, b.v, s.id AS sid, s.v AS sv FROM big b FULL OUTER JOIN small s ON FALSE",
+        "SELECT b.id, b.v, s.id AS sid, s.v AS sv FROM big b FULL OUTER JOIN small s ON CAST(NULL AS BOOLEAN)",
+        "SELECT b.id, b.v, e.id AS eid, e.v AS ev FROM big b FULL OUTER JOIN empty_t e ON b.v > e.v",
+        "SELECT e.id, e.v, b.id AS bid, b.v AS bv FROM empty_t e FULL OUTER JOIN big b ON e.v > b.v",
+        "SELECT e1.id, e2.id AS eid2 FROM empty_t e1 FULL OUTER JOIN empty_t e2 ON e1.v > e2.v",
+        // Keyless LEFT SEMI (EXISTS) — both build=Right (ProbeSemi) and build=Left (BuildSemi)
+        "SELECT b.id, b.v FROM big b WHERE EXISTS (SELECT 1 FROM small s WHERE b.v > s.v)",
+        "SELECT s.id, s.v FROM small s WHERE EXISTS (SELECT 1 FROM big b WHERE s.v > b.v)",
+        "SELECT b.id, b.v FROM big b WHERE EXISTS (SELECT 1 FROM small s)",
+        "SELECT s.id, s.v FROM small s WHERE EXISTS (SELECT 1 FROM big b)",
+        "SELECT b.id, b.v FROM big b WHERE EXISTS (SELECT 1 FROM empty_t e WHERE b.v > e.v)",
+        "SELECT b.id, b.v FROM big b WHERE EXISTS (SELECT 1 FROM empty_t e)",
+        "SELECT e.id, e.v FROM empty_t e WHERE EXISTS (SELECT 1 FROM big b WHERE e.v > b.v)",
+        // Keyless LEFT ANTI (NOT EXISTS) — both build=Right (ProbeAnti) and build=Left (BuildAnti)
+        "SELECT b.id, b.v FROM big b WHERE NOT EXISTS (SELECT 1 FROM small s WHERE b.v > s.v)",
+        "SELECT s.id, s.v FROM small s WHERE NOT EXISTS (SELECT 1 FROM big b WHERE s.v > b.v)",
+        "SELECT b.id, b.v FROM big b WHERE NOT EXISTS (SELECT 1 FROM small s)",
+        "SELECT s.id, s.v FROM small s WHERE NOT EXISTS (SELECT 1 FROM big b)",
+        "SELECT b.id, b.v FROM big b WHERE NOT EXISTS (SELECT 1 FROM empty_t e WHERE b.v > e.v)",
+        "SELECT b.id, b.v FROM big b WHERE NOT EXISTS (SELECT 1 FROM empty_t e)",
+        "SELECT e.id, e.v FROM empty_t e WHERE NOT EXISTS (SELECT 1 FROM big b WHERE e.v > b.v)",
+        // Keyless LEFT MARK (OR EXISTS) — both build=Right (ProbeMark) and build=Left (BuildMark)
+        "SELECT b.id, b.v FROM big b WHERE b.flag = 1 OR EXISTS (SELECT 1 FROM small s WHERE b.v > s.v)",
+        "SELECT s.id, s.v FROM small s WHERE s.flag = 1 OR EXISTS (SELECT 1 FROM big b WHERE s.v > b.v)",
+        "SELECT b.id, b.v FROM big b WHERE b.flag = 1 OR EXISTS (SELECT 1 FROM small s)",
+        "SELECT s.id, s.v FROM small s WHERE s.flag = 1 OR EXISTS (SELECT 1 FROM big b)",
+        "SELECT b.id, b.v FROM big b WHERE b.flag = 1 OR EXISTS (SELECT 1 FROM empty_t e WHERE b.v > e.v)",
+        "SELECT b.id, b.v FROM big b WHERE b.flag = 1 OR EXISTS (SELECT 1 FROM empty_t e)",
+        "SELECT e.id, e.v FROM empty_t e WHERE e.flag = 1 OR EXISTS (SELECT 1 FROM big b WHERE e.v > b.v)",
+        // Count-only (empty output_projection) over keyless outer/semi/anti/mark joins
+        "SELECT COUNT(*) FROM big b LEFT JOIN small s ON b.v > s.v",
+        "SELECT COUNT(*) FROM small s LEFT JOIN big b ON s.v > b.v",
+        "SELECT COUNT(*) FROM big b LEFT JOIN empty_t e ON b.v > e.v",
+        "SELECT COUNT(*) FROM big b FULL OUTER JOIN small s ON b.v > s.v",
+        "SELECT COUNT(*) FROM big b WHERE EXISTS (SELECT 1 FROM small s WHERE b.v > s.v)",
+        "SELECT COUNT(*) FROM big b WHERE NOT EXISTS (SELECT 1 FROM small s WHERE b.v > s.v)",
+        "SELECT COUNT(*) FROM big b WHERE b.flag = 1 OR EXISTS (SELECT 1 FROM small s WHERE b.v > s.v)",
+        // Scalar subquery shapes (TPC-H Q11 / Q15 / Q22): 1 row, 0 rows, NULL
+        "SELECT b.flag, SUM(b.v) AS total FROM big b GROUP BY b.flag HAVING SUM(b.v) > (SELECT SUM(s.v) * 1 FROM small s)",
+        "SELECT b.flag, SUM(b.v) AS total FROM big b GROUP BY b.flag HAVING SUM(b.v) > (SELECT SUM(e.v) * 1 FROM empty_t e)",
+        "SELECT b.id, b.v FROM big b WHERE b.v = (SELECT MAX(s.v) FROM small s)",
+        "SELECT b.id, b.v FROM big b WHERE b.v = (SELECT MAX(e.v) FROM empty_t e)",
+        "SELECT b.id, b.v FROM big b WHERE b.v > (SELECT AVG(s.v) FROM small s WHERE s.v > 0)",
+        "SELECT b.id, b.v FROM big b WHERE b.v > (SELECT AVG(e.v) FROM empty_t e WHERE e.v > 0)",
+        // Left join against a scalar subquery returning 0 rows (no aggregate -> empty build!)
+        "SELECT b.id, b.v, sub.sv FROM big b LEFT JOIN (SELECT v AS sv FROM small WHERE id = -1) sub ON TRUE",
+        "SELECT b.id, b.v, sub.sv FROM big b LEFT JOIN (SELECT v AS sv FROM small WHERE id = 101) sub ON TRUE",
+        "SELECT b.id, b.v, sub.sv FROM big b LEFT JOIN (SELECT v AS sv FROM small WHERE id = 102) sub ON TRUE",
+    ];
+
+    // Write parquet tables to test both MemTable and Parquet (with filter pushdown).
+    let big_dir = write_parquet_files(&big_batches, 2, 7)?;
+    let small_dir = write_parquet_files(&small_batches, 2, 3)?;
+    let one_dir = write_parquet_files(std::slice::from_ref(&one_batch), 1, 8)?;
+    let one_null_dir = write_parquet_files(std::slice::from_ref(&one_null_batch), 1, 8)?;
+
+    // Exercise tiny batch_size=3 (forces multi-chunk candidate splitting) with 4 concurrent workers!
+    for (kind, batch_size, workers) in
+        [("mem", 3usize, 4usize), ("parquet", 7usize, 4usize)]
+    {
+        let stock = stock_context(workers, batch_size);
+        let native = morsel_context(workers, batch_size, MorselMode::Required, true);
+
+        if kind == "mem" {
+            for ctx in [&stock, &native] {
+                ctx.register_table(
+                    "big",
+                    Arc::new(MemTable::try_new(
+                        Arc::clone(&schema),
+                        big_batches.iter().cloned().map(|b| vec![b]).collect(),
+                    )?),
+                )?;
+                ctx.register_table(
+                    "small",
+                    Arc::new(MemTable::try_new(
+                        Arc::clone(&schema),
+                        small_batches.iter().cloned().map(|b| vec![b]).collect(),
+                    )?),
+                )?;
+                ctx.register_table(
+                    "one",
+                    Arc::new(MemTable::try_new(
+                        Arc::clone(&schema),
+                        vec![vec![one_batch.clone()]],
+                    )?),
+                )?;
+                ctx.register_table(
+                    "one_null",
+                    Arc::new(MemTable::try_new(
+                        Arc::clone(&schema),
+                        vec![vec![one_null_batch.clone()]],
+                    )?),
+                )?;
+                ctx.register_table(
+                    "empty_t",
+                    Arc::new(MemTable::try_new(Arc::clone(&schema), vec![vec![]])?),
+                )?;
+            }
+        } else {
+            for ctx in [&stock, &native] {
+                ctx.register_parquet(
+                    "big",
+                    big_dir.path().to_str().unwrap(),
+                    ParquetReadOptions::default(),
+                )
+                .await?;
+                ctx.register_parquet(
+                    "small",
+                    small_dir.path().to_str().unwrap(),
+                    ParquetReadOptions::default(),
+                )
+                .await?;
+                ctx.register_parquet(
+                    "one",
+                    one_dir.path().to_str().unwrap(),
+                    ParquetReadOptions::default(),
+                )
+                .await?;
+                ctx.register_parquet(
+                    "one_null",
+                    one_null_dir.path().to_str().unwrap(),
+                    ParquetReadOptions::default(),
+                )
+                .await?;
+                ctx.register_table(
+                    "empty_t",
+                    Arc::new(MemTable::try_new(Arc::clone(&schema), vec![vec![]])?),
+                )?;
+            }
+        }
+
+        for sql in queries {
+            let (plan, _) = assert_native_parity(&stock, &native, sql).await?;
+            let display = displayable(plan.as_ref()).indent(true).to_string();
+            assert!(
+                display.contains("CrossJoinProbe") || display.contains("MorselExec"),
+                "{kind}: unexpected plan for `{sql}`:\n{display}"
+            );
+        }
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn keyless_all_ten_join_types_logical_plan_parity() -> Result<()> {
+    use datafusion::common::NullEquality;
+    use datafusion::logical_expr::{Join, JoinConstraint, LogicalPlan, col, lit};
+    use datafusion::scalar::ScalarValue;
+
+    let left_schema = Arc::new(Schema::new(vec![
+        Field::new("lid", DataType::Int32, false),
+        Field::new("lv", DataType::Int32, true),
+    ]));
+    let right_schema = Arc::new(Schema::new(vec![
+        Field::new("rid", DataType::Int32, false),
+        Field::new("rv", DataType::Int32, true),
+    ]));
+
+    let big_l = vec![
+        vec![RecordBatch::try_new(
+            Arc::clone(&left_schema),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3, 4, 5, 6])),
+                Arc::new(Int32Array::from(vec![
+                    Some(10),
+                    None,
+                    Some(30),
+                    Some(50),
+                    Some(70),
+                    None,
+                ])),
+            ],
+        )?],
+        vec![RecordBatch::try_new(
+            Arc::clone(&left_schema),
+            vec![
+                Arc::new(Int32Array::from(vec![7, 8, 9, 10, 11, 12])),
+                Arc::new(Int32Array::from(vec![
+                    Some(20),
+                    Some(40),
+                    Some(60),
+                    Some(80),
+                    None,
+                    Some(0),
+                ])),
+            ],
+        )?],
+    ];
+    let small_l = vec![vec![RecordBatch::try_new(
+        Arc::clone(&left_schema),
+        vec![
+            Arc::new(Int32Array::from(vec![101, 102, 103, 104])),
+            Arc::new(Int32Array::from(vec![Some(25), None, Some(55), Some(5)])),
+        ],
+    )?]];
+
+    let big_r = vec![
+        vec![RecordBatch::try_new(
+            Arc::clone(&right_schema),
+            vec![
+                Arc::new(Int32Array::from(vec![201, 202, 203, 204, 205, 206])),
+                Arc::new(Int32Array::from(vec![
+                    Some(15),
+                    None,
+                    Some(35),
+                    Some(55),
+                    Some(75),
+                    None,
+                ])),
+            ],
+        )?],
+        vec![RecordBatch::try_new(
+            Arc::clone(&right_schema),
+            vec![
+                Arc::new(Int32Array::from(vec![207, 208, 209, 210, 211, 212])),
+                Arc::new(Int32Array::from(vec![
+                    Some(25),
+                    Some(45),
+                    Some(65),
+                    Some(85),
+                    None,
+                    Some(5),
+                ])),
+            ],
+        )?],
+    ];
+    let small_r = vec![vec![RecordBatch::try_new(
+        Arc::clone(&right_schema),
+        vec![
+            Arc::new(Int32Array::from(vec![301, 302, 303, 304])),
+            Arc::new(Int32Array::from(vec![Some(25), None, Some(65), Some(15)])),
+        ],
+    )?]];
+
+    let workers = 4usize;
+    let batch_size = 3usize;
+    let stock = stock_context(workers, batch_size);
+    let native = morsel_context(workers, batch_size, MorselMode::Required, true);
+
+    for ctx in [&stock, &native] {
+        ctx.register_table(
+            "big_l",
+            Arc::new(MemTable::try_new(Arc::clone(&left_schema), big_l.clone())?),
+        )?;
+        ctx.register_table(
+            "small_l",
+            Arc::new(MemTable::try_new(
+                Arc::clone(&left_schema),
+                small_l.clone(),
+            )?),
+        )?;
+        ctx.register_table(
+            "empty_l",
+            Arc::new(MemTable::try_new(Arc::clone(&left_schema), vec![vec![]])?),
+        )?;
+        ctx.register_table(
+            "big_r",
+            Arc::new(MemTable::try_new(Arc::clone(&right_schema), big_r.clone())?),
+        )?;
+        ctx.register_table(
+            "small_r",
+            Arc::new(MemTable::try_new(
+                Arc::clone(&right_schema),
+                small_r.clone(),
+            )?),
+        )?;
+        ctx.register_table(
+            "empty_r",
+            Arc::new(MemTable::try_new(Arc::clone(&right_schema), vec![vec![]])?),
+        )?;
+    }
+
+    let join_types = [
+        JoinType::Inner,
+        JoinType::Left,
+        JoinType::Right,
+        JoinType::Full,
+        JoinType::LeftSemi,
+        JoinType::RightSemi,
+        JoinType::LeftAnti,
+        JoinType::RightAnti,
+        JoinType::LeftMark,
+        JoinType::RightMark,
+    ];
+
+    let filters = [
+        ("none", None),
+        ("gt", Some(col("lv").gt(col("rv")))),
+        ("false", Some(lit(false))),
+        ("null", Some(lit(ScalarValue::Boolean(None)))),
+    ];
+
+    let pairs = [
+        ("big_l", "small_r"),   // build = Right
+        ("small_l", "big_r"),   // build = Left
+        ("big_l", "empty_r"),   // empty right
+        ("empty_l", "big_r"),   // empty left
+        ("empty_l", "empty_r"), // both empty
+    ];
+
+    for join_type in join_types {
+        for (filter_name, filter) in &filters {
+            for (l_name, r_name) in pairs {
+                let l_plan = native.table(l_name).await?.into_unoptimized_plan();
+                let r_plan = native.table(r_name).await?.into_unoptimized_plan();
+                let join = Join::try_new(
+                    Arc::new(l_plan),
+                    Arc::new(r_plan),
+                    vec![],
+                    filter.clone(),
+                    join_type,
+                    JoinConstraint::On,
+                    NullEquality::NullEqualsNothing,
+                    false,
+                )?;
+                let logical_plan = LogicalPlan::Join(join);
+
+                let stock_state = stock.state();
+                let stock_plan = stock_state
+                    .query_planner()
+                    .create_physical_plan(&logical_plan, &stock_state)
+                    .await?;
+                let expected = collect(Arc::clone(&stock_plan), stock.task_ctx()).await?;
+
+                let native_state = native.state();
+                let native_plan = native_state
+                    .query_planner()
+                    .create_physical_plan(&logical_plan, &native_state)
+                    .await?;
+                let display = displayable(native_plan.as_ref()).indent(true).to_string();
+                assert_eq!(
+                    native_plan.name(),
+                    "MorselExec",
+                    "join_type={join_type:?}, filter={filter_name}, ({l_name}, {r_name}): expected MorselExec, got:\n{display}"
+                );
+                assert!(
+                    display.contains(&format!("CrossJoinProbe[type={join_type:?}")),
+                    "join_type={join_type:?}, filter={filter_name}, ({l_name}, {r_name}): expected CrossJoinProbe[type={join_type:?}, got:\n{display}"
+                );
+                assert_eq!(
+                    native_plan.schema().fields().len(),
+                    stock_plan.schema().fields().len(),
+                    "column count mismatch for join_type={join_type:?}, filter={filter_name}, ({l_name}, {r_name})"
+                );
+                for (nf, sf) in native_plan
+                    .schema()
+                    .fields()
+                    .iter()
+                    .zip(stock_plan.schema().fields().iter())
+                {
+                    assert_eq!(
+                        nf.data_type(),
+                        sf.data_type(),
+                        "type mismatch for join_type={join_type:?}, filter={filter_name}, ({l_name}, {r_name})"
+                    );
+                }
+                let actual = collect(Arc::clone(&native_plan), native.task_ctx()).await?;
+
+                assert_eq!(
+                    sorted_rows(&actual)?,
+                    sorted_rows(&expected)?,
+                    "row mismatch for join_type={join_type:?}, filter={filter_name}, ({l_name}, {r_name})"
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn keyless_join_multi_worker_visited_prefilter_scalar_and_cancel() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("v", DataType::Int32, true),
+        Field::new("grp", DataType::Int32, false),
+    ]));
+
+    // 8 partitions x 25 rows = 200 rows for build-side visited stress,
+    // 8 partitions x 50 rows = 400 rows for concurrent multi-worker probing.
+    let make_partitions = |parts: usize,
+                           rows_per_part: usize,
+                           offset: i32|
+     -> Result<Vec<Vec<RecordBatch>>> {
+        let mut out = Vec::with_capacity(parts);
+        for p in 0..parts {
+            let mut ids = Vec::with_capacity(rows_per_part);
+            let mut vs = Vec::with_capacity(rows_per_part);
+            let mut grps = Vec::with_capacity(rows_per_part);
+            for r in 0..rows_per_part {
+                let n = (p * rows_per_part + r) as i32;
+                ids.push(offset + n);
+                vs.push(if n % 11 == 0 {
+                    None
+                } else {
+                    Some((n * 7) % 100)
+                });
+                grps.push(n % 5);
+            }
+            out.push(vec![RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int32Array::from(ids)),
+                    Arc::new(Int32Array::from(vs)),
+                    Arc::new(Int32Array::from(grps)),
+                ],
+            )?]);
+        }
+        Ok(out)
+    };
+
+    let t_small = Arc::new(MemTable::try_new(
+        Arc::clone(&schema),
+        make_partitions(8, 25, 0)?,
+    )?);
+    let t_large = Arc::new(MemTable::try_new(
+        Arc::clone(&schema),
+        make_partitions(8, 50, 1000)?,
+    )?);
+    let t_empty = Arc::new(MemTable::try_new(Arc::clone(&schema), vec![vec![]])?);
+
+    let workers = 4usize;
+    let batch_size = 17usize;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&pool))
+        .build_arc()?;
+    let mut cfg = SessionConfig::new()
+        .with_target_partitions(workers)
+        .with_batch_size(batch_size);
+    cfg.options_mut().execution.morsel_mode = MorselMode::Required;
+    let state = SessionStateBuilder::new_with_default_features()
+        .with_config(cfg)
+        .with_runtime_env(runtime)
+        .with_query_planner(Arc::new(MorselQueryPlanner::new(
+            NonZeroUsize::new(workers).unwrap(),
+        )))
+        .build();
+    let native = SessionContext::new_with_state(state);
+    let stock = stock_context(workers, batch_size);
+
+    for ctx in [&stock, &native] {
+        ctx.register_table("t_small", Arc::clone(&t_small) as _)?;
+        ctx.register_table("t_large", Arc::clone(&t_large) as _)?;
+        ctx.register_table("t_empty", Arc::clone(&t_empty) as _)?;
+    }
+
+    let queries = [
+        // Concurrent visited-bitmap marking + parallel build emission (build=t_small, probe=t_large)
+        "SELECT s.id, l.id AS lid FROM t_small s LEFT JOIN t_large l ON s.v > l.v + 70",
+        "SELECT l.id, s.id AS sid FROM t_large l RIGHT JOIN t_small s ON l.v > s.v + 70",
+        "SELECT s.id, l.id AS lid FROM t_small s FULL OUTER JOIN t_large l ON s.v > l.v + 85",
+        "SELECT s.id FROM t_small s WHERE EXISTS (SELECT 1 FROM t_large l WHERE s.v > l.v + 70)",
+        "SELECT s.id FROM t_small s WHERE NOT EXISTS (SELECT 1 FROM t_large l WHERE s.v > l.v + 70)",
+        "SELECT s.id FROM t_small s WHERE s.grp = 0 OR EXISTS (SELECT 1 FROM t_large l WHERE s.v > l.v + 70)",
+        // Pre-filtered probe side (partial selection mask AND empty selection mask!)
+        "SELECT s.id, l.id AS lid FROM t_small s LEFT JOIN (SELECT * FROM t_large WHERE grp = 2) l ON s.v > l.v + 70",
+        "SELECT s.id, l.id AS lid FROM t_small s LEFT JOIN (SELECT * FROM t_large WHERE grp = 999) l ON TRUE",
+        "SELECT s.id, l.id AS lid FROM t_small s FULL OUTER JOIN (SELECT * FROM t_large WHERE grp = 999) l ON s.v > l.v",
+        // Uncorrelated scalar subqueries using LIMIT 1 (ScalarSubqueryToJoin emits keyless LEFT JOIN!)
+        "SELECT l.id, (SELECT s.v FROM t_small s WHERE s.id = 1 LIMIT 1) AS sv FROM t_large l",
+        "SELECT l.id, (SELECT s.v FROM t_small s WHERE s.id = -1 LIMIT 1) AS sv FROM t_large l",
+        "SELECT l.id, (SELECT s.v FROM t_small s WHERE s.id = 0 LIMIT 1) AS sv FROM t_large l",
+        "SELECT l.id FROM t_large l WHERE l.v > (SELECT s.v FROM t_small s WHERE s.id = 1 LIMIT 1)",
+        "SELECT l.id FROM t_large l WHERE l.v > (SELECT e.v FROM t_empty e LIMIT 1)",
+        // Early-stop LIMIT over keyless outer join
+        "SELECT COUNT(*) FROM (SELECT s.id, l.id AS lid FROM t_small s LEFT JOIN t_large l ON s.v > l.v LIMIT 15)",
+        "SELECT COUNT(*) FROM (SELECT s.id, l.id AS lid FROM t_small s FULL OUTER JOIN t_large l ON s.v > l.v LIMIT 15)",
+    ];
+
+    for sql in queries {
+        assert_native_parity(&stock, &native, sql).await?;
+        assert_eq!(pool.reserved(), 0, "memory leaked after `{sql}`");
+    }
+
+    // Cancellation safety: drop stream after pulling 1 batch from a keyless FULL OUTER JOIN.
+    let cancel_sql =
+        "SELECT s.id, l.id AS lid FROM t_small s FULL OUTER JOIN t_large l ON s.v > l.v";
+    let plan = physical(&native, cancel_sql).await?;
+    let mut stream = execute_stream(Arc::clone(&plan), native.task_ctx())?;
+    let first = timeout(Duration::from_secs(10), stream.next())
+        .await
+        .expect("timed out waiting for first batch")
+        .expect("expected at least one batch")?;
+    assert!(first.num_rows() > 0);
+    drop(stream);
+    drop(plan);
+    // Give cancelled background tasks a moment to unwind and release reservations.
+    for _ in 0..50 {
+        if pool.reserved() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(pool.reserved(), 0, "memory leaked after mid-stream cancel");
+
+    // Memory-pool accounting & OOM cleanup on keyless outer joins (including matched bitset).
+    for oom_sql in [
+        "SELECT s.id, l.id AS lid FROM t_small s LEFT OUTER JOIN t_large l ON s.v > l.v",
+        "SELECT l.id, s.id AS sid FROM t_large l LEFT OUTER JOIN t_small s ON l.v > s.v",
+        "SELECT l.id, s.id AS sid FROM t_large l RIGHT OUTER JOIN t_small s ON l.v > s.v",
+        "SELECT s.id, l.id AS lid FROM t_small s FULL OUTER JOIN t_large l ON s.v > l.v",
+    ] {
+        for limit_bytes in [256usize, 4096usize] {
+            let tight_pool: Arc<dyn MemoryPool> =
+                Arc::new(GreedyMemoryPool::new(limit_bytes));
+            let tight_rt = RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::clone(&tight_pool))
+                .build_arc()?;
+            let mut tight_cfg = SessionConfig::new()
+                .with_target_partitions(workers)
+                .with_batch_size(batch_size);
+            tight_cfg.options_mut().execution.morsel_mode = MorselMode::Required;
+            let tight_state = SessionStateBuilder::new_with_default_features()
+                .with_config(tight_cfg)
+                .with_runtime_env(tight_rt)
+                .with_query_planner(Arc::new(MorselQueryPlanner::new(
+                    NonZeroUsize::new(workers).unwrap(),
+                )))
+                .build();
+            let tight_ctx = SessionContext::new_with_state(tight_state);
+            tight_ctx.register_table("t_small", Arc::clone(&t_small) as _)?;
+            tight_ctx.register_table("t_large", Arc::clone(&t_large) as _)?;
+
+            let oom_plan = physical(&tight_ctx, oom_sql).await?;
+            assert_eq!(oom_plan.name(), "MorselExec");
+            let err = collect(Arc::clone(&oom_plan), tight_ctx.task_ctx())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, DataFusionError::ResourcesExhausted(_)),
+                "sql={oom_sql}, limit={limit_bytes}: expected ResourcesExhausted, got {err}"
+            );
+            drop(oom_plan);
+            for _ in 0..50 {
+                if tight_pool.reserved() == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                tight_pool.reserved(),
+                0,
+                "sql={oom_sql}, limit={limit_bytes}: memory leaked after OOM"
+            );
+        }
     }
 
     Ok(())
