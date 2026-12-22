@@ -402,10 +402,12 @@ fn pipeline_filter_shift(source: &Source, operators: &[Operator]) -> u32 {
                 record_conjunct_groups(&mut distinct_groups, predicate);
             }
             Operator::HashProbe(probe)
-                if matches!(
-                    probe.kind,
-                    hash_join::ProbeJoinKind::Inner | hash_join::ProbeJoinKind::ProbeSemi
-                ) =>
+                if !probe.is_cross()
+                    && matches!(
+                        probe.kind,
+                        hash_join::ProbeJoinKind::Inner
+                            | hash_join::ProbeJoinKind::ProbeSemi
+                    ) =>
             {
                 join_shift = join_shift.saturating_add(pipeline_filter_shift(
                     &probe.build_pipeline.source,
@@ -464,11 +466,12 @@ fn estimate_join_side_size(
                         record_conjunct_groups(&mut distinct_groups, predicate);
                     }
                     Operator::HashProbe(probe)
-                        if matches!(
-                            probe.kind,
-                            hash_join::ProbeJoinKind::Inner
-                                | hash_join::ProbeJoinKind::ProbeSemi
-                        ) =>
+                        if !probe.is_cross()
+                            && matches!(
+                                probe.kind,
+                                hash_join::ProbeJoinKind::Inner
+                                    | hash_join::ProbeJoinKind::ProbeSemi
+                            ) =>
                     {
                         join_shift = join_shift.saturating_add(pipeline_filter_shift(
                             &probe.build_pipeline.source,

@@ -2447,14 +2447,16 @@ fn build_pipeline_is_filtered(pipeline: &Pipeline) -> bool {
         matches!(
             op,
             Operator::HashProbe(probe)
-                if matches!(
-                    probe.kind,
-                    ProbeJoinKind::Inner
-                        | ProbeJoinKind::ProbeSemi
-                        | ProbeJoinKind::BuildSemi
-                        | ProbeJoinKind::BuildAnti
-                        | ProbeJoinKind::BuildMark
-                ) && build_pipeline_is_filtered(&probe.build_pipeline)
+                if !probe.is_cross()
+                    && matches!(
+                        probe.kind,
+                        ProbeJoinKind::Inner
+                            | ProbeJoinKind::ProbeSemi
+                            | ProbeJoinKind::BuildSemi
+                            | ProbeJoinKind::BuildAnti
+                            | ProbeJoinKind::BuildMark
+                    )
+                    && build_pipeline_is_filtered(&probe.build_pipeline)
         )
     })
 }
